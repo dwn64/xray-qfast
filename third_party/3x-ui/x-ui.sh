@@ -887,7 +887,7 @@ update_menu() {
 }
 
 legacy_version() {
-    echo -n "Enter the panel version (like 2.4.0):"
+    echo -n "Enter the panel version (like 1.0.0):"
     read -r tag_version
 
     if [ -z "$tag_version" ]; then
@@ -900,7 +900,7 @@ legacy_version() {
     fi
 
     echo "Downloading and installing panel version ${tag_version}..."
-    bash <(curl -Ls "https://raw.githubusercontent.com/mhsanaei/3x-ui/v${tag_version}/install.sh") "v${tag_version}"
+    bash <(curl -Ls "https://raw.githubusercontent.com/dwn64/xray-qfast/v${tag_version}/third_party/3x-ui/install.sh") "v${tag_version}"
 }
 
 # Function to handle the deletion of the script file
@@ -968,7 +968,7 @@ uninstall() {
     echo ""
     echo -e "Uninstalled Successfully.\n"
     echo "If you need to install this panel again, you can use below command:"
-    echo -e "${green}bash <(curl -Ls https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh)${plain}"
+    echo -e "${green}bash <(curl -Ls https://raw.githubusercontent.com/dwn64/xray-qfast/main/third_party/3x-ui/install.sh)${plain}"
     echo ""
     # Trap the SIGTERM signal
     trap delete_script SIGTERM

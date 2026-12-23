@@ -446,6 +446,8 @@ func fetchPanelRelease(tag string) (*service.Release, error) {
 	if reqErr != nil {
 		return nil, reqErr
 	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "xray-qfast-3x-ui/"+config.GetPanelVersion())
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

@@ -10,7 +10,7 @@ plugins {
 val qfastVersionName = (findProperty("qfastVersionName") as? String)
     ?.removePrefix("v")
     ?.takeIf { it.isNotBlank() }
-    ?: "1.2.0"
+    ?: "1.0.0"
 
 fun qfastVersionCodeFor(name: String): Int {
     val parts = name.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }

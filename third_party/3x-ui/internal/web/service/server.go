@@ -1014,6 +1014,8 @@ func (s *ServerService) fetchXrayReleases() ([]Release, error) {
 	if reqErr != nil {
 		return nil, reqErr
 	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "xray-qfast-3x-ui/"+config.GetPanelVersion())
 	resp, err := s.settingService.NewProxiedHTTPClient(10 * time.Second).Do(req)
 	if err != nil {
 		return nil, err

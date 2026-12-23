@@ -710,7 +710,7 @@ public class Global
     {
         { ECoreType.v2fly, "v2fly/v2ray-core" },
         { ECoreType.v2fly_v5, "v2fly/v2ray-core" },
-        { ECoreType.Xray, "XTLS/Xray-core" },
+        { ECoreType.Xray, "dwn64/xray-qfast" },
         { ECoreType.sing_box, "SagerNet/sing-box" },
         { ECoreType.mihomo, "MetaCubeX/mihomo" },
         { ECoreType.hysteria, "HyNetworks/hysteria" },
@@ -722,7 +722,7 @@ public class Global
         { ECoreType.overtls, "ShadowsocksR-Live/overtls" },
         { ECoreType.shadowquic, "spongebob888/shadowquic" },
         { ECoreType.mieru, "enfein/mieru" },
-        { ECoreType.v2rayN, "2dust/v2rayN" },
+        { ECoreType.v2rayN, "dwn64/xray-qfast" },
     };
 
     public static readonly List<string> OtherGeoUrls =

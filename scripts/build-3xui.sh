@@ -86,11 +86,14 @@ package_target() {
     rm -rf -- "$WORK/3x-ui-${goos}-${goarch}"
     ensure_dir "$stage/bin"
 
-    log "编译 3x-ui (${goos}/${goarch}, CGO_ENABLED=1, CC=${cc_bin})"
+    local ver
+    ver="$(version)"
+    log "编译 3x-ui (${goos}/${goarch}, version=${ver}, CGO_ENABLED=1, CC=${cc_bin})"
     (
         cd "$XUI_DIR"
         CGO_ENABLED=1 GOOS="$goos" GOARCH="$goarch" CC="$cc_bin" \
-            go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" \
+            go build -trimpath -buildvcs=false \
+            -ldflags="-s -w -buildid= -X github.com/mhsanaei/3x-ui/v3/internal/config.buildVersion=${ver}" \
             -o "$stage/x-ui" .
     )
     [ -s "$stage/x-ui" ] || die "3x-ui 编译失败"

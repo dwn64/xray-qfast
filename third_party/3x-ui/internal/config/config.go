@@ -20,13 +20,13 @@ var version string
 //go:embed name
 var name string
 
-// buildCommit and buildDate are injected at build time via `-ldflags -X` for
-// CI per-commit (dev channel) builds; see .github/workflows/release.yml. They
-// stay empty for a plain `go build` and for stable tagged releases, which is how
-// IsDevBuild tells a rolling dev build apart from a stable/local one.
+// buildVersion, buildCommit and buildDate are injected at build time via
+// `-ldflags -X`; see scripts/build-3xui.sh. When buildVersion is empty,
+// GetBaseVersion falls back to the embedded version file.
 var (
-	buildCommit string
-	buildDate   string
+	buildVersion string
+	buildCommit  string
+	buildDate    string
 )
 
 // LogLevel represents the logging level for the application.
@@ -41,12 +41,15 @@ const (
 	Error   LogLevel = "error"
 )
 
-// GetBaseVersion returns the raw embedded release version of the 3x-ui panel
-// (e.g. "3.4.0"). This is the panel's own version, not the Xray version. For the
-// version a panel advertises/displays (which adds a "dev+<sha>" label on dev
-// builds), use GetPanelVersion.
+// GetBaseVersion returns the release version of the 3x-ui panel (e.g. "1.0.0").
+// If buildVersion was injected via -ldflags, it takes precedence over the
+// embedded version file. For the version a panel advertises/displays (which
+// adds a "dev+<sha>" label on dev builds), use GetPanelVersion.
 func GetBaseVersion() string {
-	return strings.TrimSpace(version)
+	if v := strings.TrimPrefix(strings.TrimSpace(buildVersion), "v"); v != "" {
+		return v
+	}
+	return strings.TrimPrefix(strings.TrimSpace(version), "v")
 }
 
 // GetName returns the name of the 3x-ui application.

@@ -525,20 +525,31 @@ require_repo_files() {
     done
 }
 
-# Legacy pinned releases may genuinely lack a checksum. Bound the numeric
-# components before bash arithmetic to avoid accepting overflowing tags.
+# Resolve latest release tag via GitHub redirect first (avoids unauthenticated API rate limits),
+# falling back to GitHub Releases API.
+resolve_latest_tag() {
+    local url tag
+    url=$("${curl_cmd[@]}" -sSLI -o /dev/null -w '%{url_effective}' --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://github.com/dwn64/xray-qfast/releases/latest" 2>/dev/null)
+    tag=${url##*/tag/}
+    if [[ "$tag" != "$url" && -n "$tag" && "$tag" != "latest" ]]; then
+        echo "$tag"
+        return 0
+    fi
+    "${curl_cmd[@]}" -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/dwn64/xray-qfast/releases/latest" 2>/dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
+}
+
+# All dwn64/xray-qfast releases publish SHA256SUMS; never bypass verification by tag number.
 is_legacy_checksum_tag() {
-    [[ "$1" =~ ^v?([0-9]{1,6})\.([0-9]{1,6})(\.[0-9]{1,6})?([.-][0-9A-Za-z.-]+)?$ ]] &&
-        (( 10#${BASH_REMATCH[1]} < 3 || (10#${BASH_REMATCH[1]} == 3 && 10#${BASH_REMATCH[2]} < 8) ))
+    return 1
 }
 
 verify_release_checksum() {
     local url="$1" file="$2" tag="${3:-}" sums="$2.sha256" code expected actual curl_rc=0 asset_name
     asset_name="$(basename "${url}")"
     rm -f "${sums}"
-    code=$("${curl_cmd[@]}" -sL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 60 -o "${sums}" -w '%{http_code}' "${url}.sha256") || curl_rc=$?
+    code=$("${curl_cmd[@]}" -sL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 60 -o "${sums}" -w '%{http_code}' "${url%/*}/SHA256SUMS") || curl_rc=$?
     if [[ "${code}" == "200" ]] && { [[ "$curl_rc" -eq 0 ]] || [[ -s "${sums}" ]]; }; then
-        expected=$(awk 'NR == 1 {print $1}' "${sums}")
+        expected=$(awk -v target="${asset_name}" '{name=$2; sub(/^(\*|\.\/)/, "", name); if (name == target) {print tolower($1); exit}}' "${sums}")
         actual=$(sha256sum "${file}" | awk '{print $1}')
         if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ || "${expected}" != "${actual}" ]]; then
             rm -f "${sums}" "${file}"
@@ -553,17 +564,17 @@ verify_release_checksum() {
     fi
     if [[ "$curl_rc" -eq 0 && "${code}" == "404" ]]; then
         rm -f "${sums}"
-        local sums_code sums_rc=0
-        sums_code=$("${curl_cmd[@]}" -sL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 60 -o "${sums}" -w '%{http_code}' "${url%/*}/SHA256SUMS") || sums_rc=$?
-        if [[ "${sums_code}" == "200" ]] && { [[ "$sums_rc" -eq 0 ]] || [[ -s "${sums}" ]]; }; then
-            expected=$(awk -v target="${asset_name}" '{name=$2; sub(/^(\*|\.\/)/, "", name); if (name == target) {print tolower($1); exit}}' "${sums}")
+        local sidecar_code sidecar_rc=0
+        sidecar_code=$("${curl_cmd[@]}" -sL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 60 -o "${sums}" -w '%{http_code}' "${url}.sha256") || sidecar_rc=$?
+        if [[ "${sidecar_code}" == "200" ]] && { [[ "$sidecar_rc" -eq 0 ]] || [[ -s "${sums}" ]]; }; then
+            expected=$(awk 'NR == 1 {print tolower($1)}' "${sums}")
             actual=$(sha256sum "${file}" | awk '{print $1}')
             if [[ ! "${expected}" =~ ^[0-9a-f]{64}$ || "${expected}" != "${actual}" ]]; then
                 rm -f "${sums}" "${file}"
                 echo -e "${red}Checksum mismatch for $(basename "${file}"): expected ${expected:-<none>}, got ${actual}${plain}"
                 return 1
             fi
-            if [[ "$sums_rc" -eq 0 ]]; then
+            if [[ "$sidecar_rc" -eq 0 ]]; then
                 rm -f "${sums}"
                 echo -e "${green}Checksum verified: ${actual}${plain}"
                 return 0
@@ -571,10 +582,6 @@ verify_release_checksum() {
         fi
     fi
     rm -f "${sums}"
-    if [[ "$curl_rc" -eq 0 && "${code}" == "404" ]] && is_legacy_checksum_tag "${tag}"; then
-        echo -e "${yellow}No checksum published for legacy release ${tag} (pre-v3.8.0), skipping verification${plain}"
-        return 0
-    fi
     if [[ "${XUI_ALLOW_UNVERIFIED_UPDATE:-}" == "true" ]]; then
         echo -e "${yellow}Could not verify checksum for $(basename "${file}") (HTTP ${code}, curl exit ${curl_rc}); proceeding because XUI_ALLOW_UNVERIFIED_UPDATE=true${plain}"
         return 0
@@ -606,7 +613,7 @@ update_x-ui() {
         requested_tag="${XUI_UPDATE_TAG}"
         echo -e "${green}Using update tag: ${tag_version}${plain}"
     else
-        tag_version=$("${curl_cmd[@]}" -Ls "https://api.github.com/repos/dwn64/xray-qfast/releases/latest" 2> /dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        tag_version=$(resolve_latest_tag)
         if [[ -z "$tag_version" ]]; then
             _fail "ERROR: Failed to fetch x-ui version, it may be due to GitHub API restrictions, please try it later"
         fi
