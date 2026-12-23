@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint & Updater Tests
+    name: Lint & Script Checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -36,12 +36,9 @@ jobs:
 
       - name: Shellcheck scripts
         run: |
-          shellcheck -x scripts/*.sh tools/verify-release.sh tools/qfast-updater/*.sh
+          shellcheck -x scripts/*.sh tools/verify-release.sh
           bash -n third_party/3x-ui/install.sh third_party/3x-ui/update.sh third_party/3x-ui/x-ui.sh
           sh -n third_party/3x-ui/DockerInit.sh
-
-      - name: Test qfast-updater
-        run: bash tools/qfast-updater/test_updater.sh
 
       - name: Actionlint workflows
         run: |

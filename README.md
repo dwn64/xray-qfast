@@ -8,7 +8,7 @@
 - **连续自适应 FEC × 动态 Brutal/BBR**：双尺寸桶 + 原包直发 + 超时结算 + 首包双发，贝叶斯物理线损后验 + Gilbert-Elliott 突发模型实时求解 `(D, P)`，干净大流自动降至 `P = 0`（0% 冗余 + `UDP_SEGMENT` GSO），弱网高丢包自动切换交错 `sendmmsg` 保护。
 - **彻底无状态 + 静态外层 IP MTU**：外层 IP MTU 默认 `1280`（可配置 `860..1500`，双端须一致），动态 BDP 接收窗口自动扩容。
 - **内置定制 `3x-ui` 面板**：在 `third_party/3x-ui` 中直接打补丁支持 `qfast` 协议可视化配置、分享链接/订阅导出，并将面板与 Xray 核心升级源全部指向本仓库 GitHub Releases。
-- **全端 GitHub Releases 自动更新**：Windows（`v2rayN`）、Android（`v2rayNG`）、Linux（`3x-ui` 与 `tools/qfast-updater`）均直接通过 `dwn64/xray-qfast` GitHub Releases 拉取更新，开箱即用。
+- **全端 GitHub Releases 自动更新**：Windows（`v2rayN`）、Android（`v2rayNG`）、Linux 服务端（`3x-ui` 面板及内置核心）均直接通过 `dwn64/xray-qfast` GitHub Releases 拉取更新，开箱即用。
 
 ### 文档索引
 
@@ -64,13 +64,11 @@ qfast://change-me-strong-password@your.server.ip:443?priority=bandwidth#MyQFast-
 
 ## 二、服务端一键部署（定制 3x-ui）
 
-在发布首个 GitHub Release 后，可直接在 Linux VPS 上执行定制版 `3x-ui` 安装脚本（自动拉取本仓库带 `qfast` 的 `3x-ui` 与 `xray-qfast`）：
+可直接在 Linux VPS 上执行定制版 `3x-ui` 安装脚本（自动拉取本仓库带 `qfast` 的 `3x-ui` 与 `xray-qfast`）：
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/dwn64/xray-qfast/main/third_party/3x-ui/install.sh)
 ```
-
-若仅运行独立 `xray-qfast` systemd 服务，可使用 [tools/qfast-updater/install.sh](tools/qfast-updater/install.sh) 配置基于 GitHub Releases 的自动校验升级与崩溃回滚。
 
 ---
 
@@ -91,7 +89,6 @@ scripts/
   build-android.sh                            gomobile AAR + v2rayNG APK
   build-v2rayn.sh                             v2rayN win-x64 自包含包 → zip
 tools/
-  qfast-updater/                              Linux 服务端 GitHub Releases 自动更新器（含回滚）
   qfast-bench/                                Linux netns/netem 单变量基准测试套件
   verify-release.sh                           发布资产校验脚本
 third_party/
@@ -108,7 +105,7 @@ third_party/
 
 ```bash
 make geo                 # 下载 geoip / geosite 数据
-make test                # 全量单测（Xray-core / AndroidLibXrayLite / 3x-ui / v2rayN / updater）
+make test                # 全量单测（Xray-core / AndroidLibXrayLite / 3x-ui / v2rayN）
 make xray                # dist/xray-qfast-{linux,windows}-{amd64,arm64}
 make 3xui                # dist/xray-qfast-3x-ui-linux-amd64.tar.gz
 make android-debug       # AAR + 免签名 debug APK（本地验证）

@@ -59,7 +59,7 @@ XUI_TARGETS="linux/amd64 linux/arm64" BUILD_DEPS=1 bash scripts/build-3xui.sh
 
 每次 `push` 到 `main`、提交 `pull_request` 或手动触发 `workflow_dispatch` 都会自动并行运行 5 个任务（已开启 Go / npm / Gradle / NuGet 依赖缓存，并上传 7 天有效期的构建产物）：
 
-- **`lint`**：`shellcheck`、`3x-ui` 脚本语法检查、`qfast-updater` 端到端测试、`actionlint`
+- **`lint`**：`shellcheck`、`3x-ui` 脚本语法检查、`actionlint`
 - **`xray`**：4 平台 Xray 构建 + 单测 + `qfast` 配置冒烟
 - **`xui`**：3x-ui 前端 `typecheck` / `lint` / `format:check` / `vitest` / `vite build` + Go 单测 + `linux/{amd64,arm64}` 打包
 - **`android`**：`AndroidLibXrayLite` `-race` 单测 + `arm64-v8a` AAR/Debug APK + `v2rayNG` Kotlin 单测
@@ -85,4 +85,4 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-`.github/workflows/release.yml` 会自动构建 `xray`（4 平台）、`3x-ui`（Linux `amd64`/`arm64`）、`android`（4 ABI + universal）、`v2rayn`（Windows x64），执行资产校验、生成 `SHA256SUMS` 并正式发布 GitHub Release；所有客户端与服务端自动更新工具均直接从该 Release 拉取更新。
+`.github/workflows/release.yml` 会自动构建 `xray`（4 平台）、`3x-ui`（Linux `amd64`/`arm64`）、`android`（4 ABI + universal）、`v2rayn`（Windows x64），执行资产校验、生成 `SHA256SUMS` 并正式发布 GitHub Release；`v2rayN`、`v2rayNG` 与 `3x-ui` 均直接从该 Release 拉取更新。

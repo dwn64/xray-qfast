@@ -8,7 +8,7 @@
 #   make android-debug # gomobile AAR + v2rayNG debug APK（免签名，本地验证）
 #   make v2rayn        # v2rayN Windows zip → dist/
 #   make all           # 全部产物
-#   make test          # 单元测试（Xray-core + AndroidLibXrayLite + 3x-ui + v2rayN + updater）
+#   make test          # 单元测试（Xray-core + AndroidLibXrayLite + 3x-ui + v2rayN）
 #   make lint          # shellcheck + actionlint
 #   make clean         # 清掉 dist/、work/ 与生成文件（不动 third_party 源码）
 
@@ -69,10 +69,6 @@ test: ## 运行全量单元测试
 		echo "==> cd third_party/3x-ui && go test (qfast & core packages)"; \
 		go test -count=1 ./internal/database/model/... ./internal/sub/... ./internal/xray/...; \
 	fi; \
-	if [ -x '$(ROOT)/tools/qfast-updater/test_updater.sh' ]; then \
-		echo "==> bash tools/qfast-updater/test_updater.sh"; \
-		bash '$(ROOT)/tools/qfast-updater/test_updater.sh'; \
-	fi; \
 	DOTNET_BIN="$$(source '$(ROOT)/scripts/lib.sh' && find_dotnet || true)"; \
 	if [ -n "$$DOTNET_BIN" ] && [ -f '$(ROOT)/third_party/v2rayN/v2rayN/ServiceLib.Tests/ServiceLib.Tests.csproj' ]; then \
 		DOTNET_DIR="$$(dirname -- "$$DOTNET_BIN")"; \
@@ -86,7 +82,7 @@ test: ## 运行全量单元测试
 lint: ## shellcheck + actionlint
 	@set -e; \
 	if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck -x '$(ROOT)'/scripts/*.sh '$(ROOT)/tools/verify-release.sh' '$(ROOT)'/tools/qfast-updater/*.sh; \
+		shellcheck -x '$(ROOT)'/scripts/*.sh '$(ROOT)/tools/verify-release.sh'; \
 	else \
 		echo "shellcheck 未安装，跳过"; \
 	fi; \
