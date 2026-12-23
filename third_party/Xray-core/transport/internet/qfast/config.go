@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/internal/quicpsk"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/qfast/congestion/bbr"
@@ -263,8 +262,4 @@ func stopStatsCh(stop *chan struct{}, done *<-chan struct{}) {
 			*done = nil
 		}
 	}
-}
-
-func init() {
-	common.Must(internet.RegisterProtocolConfigCreator(protocolName, func() interface{} { return new(Config) }))
 }

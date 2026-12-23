@@ -10,7 +10,7 @@
 #ifndef __HEV_SOCKS5_MISC_PRIV_H__
 #define __HEV_SOCKS5_MISC_PRIV_H__
 
-#include <netinet/in.h>
+#include <hev-sys.h>
 
 #include <hev-task.h>
 #include <hev-task-io.h>
@@ -30,6 +30,7 @@ const char *hev_socks5_addr_into_str (const HevSocks5Addr *addr, char *buf,
 int hev_socks5_get_connect_timeout (void);
 int hev_socks5_get_tcp_timeout (void);
 int hev_socks5_get_udp_timeout (void);
+int hev_socks5_get_udp_new_timeout (void);
 
 int hev_socks5_get_task_stack_size (void);
 int hev_socks5_get_udp_copy_buffer_nums (void);

@@ -1,12 +1,4 @@
-using ServiceLib;
-using ServiceLib.Common;
-using ServiceLib.Enums;
-using ServiceLib.Handler;
 using ServiceLib.Helper;
-using ServiceLib.Manager;
-using ServiceLib.Models.Configs;
-using ServiceLib.Models.CoreConfigs;
-using ServiceLib.Models.Entities;
 using ServiceLib.Services;
 using v2rayN.WebAPI.Contracts;
 
@@ -27,6 +19,7 @@ public sealed partial class V2rayRuntime
         EConfigType.Trojan,
         EConfigType.Hysteria2,
         EConfigType.WireGuard,
+        EConfigType.MASQUE,
     ];
 
     public Task<WebSettingsView> GetSettingsAsync()
@@ -51,11 +44,13 @@ public sealed partial class V2rayRuntime
                 Config.CoreBasicItem.DefUserAgent,
                 Config.CoreBasicItem.SendThrough,
                 Config.CoreBasicItem.BindInterface,
-                Config.Mux4RayItem.Concurrency,
-                Config.Mux4RayItem.XudpConcurrency,
-                Config.Mux4RayItem.XudpProxyUDP443,
-                Config.Mux4SboxItem.Protocol,
-                Config.Mux4SboxItem.Padding,
+                Config.Mux4RayUIItem.MaxInnerConns,
+                Config.Mux4RayUIItem.XudpMaxInnerConns,
+                Config.Mux4RayUIItem.XudpProxyUDP443,
+                Config.Mux4RayUIItem.MaxReuseTimes,
+                Config.Mux4RayUIItem.XudpMaxReuseTimes,
+                Config.Mux4SboxUIItem.Protocol,
+                Config.Mux4SboxUIItem.Padding,
                 Config.CoreBasicItem.EnableCacheFile4Sbox,
                 Config.HysteriaItem.UpMbps,
                 Config.HysteriaItem.DownMbps,
@@ -69,12 +64,12 @@ public sealed partial class V2rayRuntime
                 Config.GuiItem.EnableStatistics,
                 Config.GuiItem.DisplayRealTimeSpeed,
                 Config.GuiItem.KeepOlderDedupl,
-                Config.GuiItem.AutoUpdateInterval,
+                Config.RoutingBasicItem.AutoUpdateInterval,
                 Config.GuiItem.RootCertProvider,
-                Config.ConstItem.GeoSourceUrl,
-                Config.ConstItem.SrsSourceUrl,
-                Config.ConstItem.RouteRulesTemplateSourceUrl,
-                Config.ConstItem.SubConvertUrl),
+                Config.RoutingBasicItem.GeoSourceUrl,
+                Config.RoutingBasicItem.SrsSourceUrl,
+                Config.RoutingBasicItem.RouteRulesTemplateSourceUrl,
+                Config.GuiItem.SubConvertUrl),
             new SpeedTestSettingsView(
                 Config.SpeedTestItem.SpeedTestTimeout,
                 Config.SpeedTestItem.SpeedTestUrl,
@@ -98,7 +93,7 @@ public sealed partial class V2rayRuntime
         Global.Fingerprints.ToArray(),
         Global.UserAgent.ToArray(),
         Global.SingboxMuxs.ToArray(),
-        ["reject", "skip"],
+        Global.XudpProxyUDP443Options.ToArray(),
         Global.FragmentPacketsOptions.ToArray(),
         Global.destOverrideProtocols.ToArray(),
         Global.DomainStrategies.ToArray(),
@@ -119,7 +114,8 @@ public sealed partial class V2rayRuntime
     public static WebEditorOptionsView GetEditorOptions() => new(
         new SubscriptionEditorOptionsView(
             Global.SubConvertTargets.ToArray(),
-            Enum.GetValues<ECoreType>().Where(coreType => coreType != ECoreType.v2rayN).Select(coreType => coreType.ToString()).ToArray()),
+            Enum.GetValues<ECoreType>().Where(coreType => coreType != ECoreType.v2rayN).Select(coreType => coreType.ToString()).ToArray(),
+            Global.DomainDNS4PreResolveAddress.ToArray()),
         ProfileEditorOptionsValue.Value,
         GetDnsEditorOptions());
 
@@ -161,7 +157,9 @@ public sealed partial class V2rayRuntime
             Global.Alpns.ToArray(),
             shadowsocksMethods,
             [string.Empty, Global.StreamSecurity, Global.StreamSecurityReality],
-            Enum.GetNames<EMultipleLoad>());
+            Enum.GetNames<EMultipleLoad>(),
+            Global.XdriveProviders.ToArray(),
+            Global.XdriveServices.ToArray());
     }
 
     public static DnsEditorOptionsView GetDnsEditorOptions() => new(
@@ -216,7 +214,11 @@ public sealed partial class V2rayRuntime
         }
 
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var coreFingerprintBefore = GetCoreConfigurationFingerprint();
         var oldConfig = applyContext.OldConfig;
         var statisticsChanged = Config.GuiItem.EnableStatistics != application.EnableStatistics
@@ -231,12 +233,12 @@ public sealed partial class V2rayRuntime
                 Config.GuiItem.EnableStatistics = application.EnableStatistics;
                 Config.GuiItem.DisplayRealTimeSpeed = application.DisplayRealTimeSpeed;
                 Config.GuiItem.KeepOlderDedupl = application.KeepOlderDedupl;
-                Config.GuiItem.AutoUpdateInterval = Math.Max(0, application.GeoAutoUpdateInterval);
+                Config.RoutingBasicItem.AutoUpdateInterval = Math.Max(0, application.GeoAutoUpdateInterval);
                 Config.GuiItem.RootCertProvider = application.RootCertProvider;
-                Config.ConstItem.GeoSourceUrl = application.GeoSourceUrl;
-                Config.ConstItem.SrsSourceUrl = application.SrsSourceUrl;
-                Config.ConstItem.RouteRulesTemplateSourceUrl = application.RouteRulesTemplateSourceUrl;
-                Config.ConstItem.SubConvertUrl = application.SubConvertUrl;
+                Config.RoutingBasicItem.GeoSourceUrl = application.GeoSourceUrl;
+                Config.RoutingBasicItem.SrsSourceUrl = application.SrsSourceUrl;
+                Config.RoutingBasicItem.RouteRulesTemplateSourceUrl = application.RouteRulesTemplateSourceUrl;
+                Config.GuiItem.SubConvertUrl = application.SubConvertUrl;
 
                 Config.SpeedTestItem.SpeedTestTimeout = speed.SpeedTestTimeout;
                 Config.SpeedTestItem.SpeedTestUrl = speed.SpeedTestUrl;
@@ -256,7 +258,7 @@ public sealed partial class V2rayRuntime
                 }
                 Config.RoutingBasicItem.DomainStrategy = input.DomainStrategy!;
                 Config.RoutingBasicItem.DomainStrategy4Singbox = input.DomainStrategy4Singbox!;
-                await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+                await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
             });
         }
         catch (Exception exception)
@@ -264,7 +266,7 @@ public sealed partial class V2rayRuntime
             RestoreConfigValues(Config, oldConfig);
             try
             {
-                await _mutations.RunAsync(() => EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config)));
+                await _mutations.RunAsync(() => EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig()));
             }
             catch (Exception rollbackException)
             {
@@ -309,12 +311,16 @@ public sealed partial class V2rayRuntime
         }
 
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var fingerprint = GetCoreConfigurationFingerprint();
         await _mutations.RunAsync(async () =>
         {
             ApplyInboundSettings(Config.Inbound[0], input);
-            await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+            await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
         });
 
         return await CompleteCoreAffectingChangeAsync("inbound", fingerprint != GetCoreConfigurationFingerprint(), applyContext);
@@ -330,7 +336,8 @@ public sealed partial class V2rayRuntime
         {
             return OperationView.Fail("core_log_level_invalid", ApiMessageKeys.SettingsInvalidCoreLogLevel);
         }
-        if (input.Mux4RayConcurrency is < 0 or > 1024 || input.Mux4RayXudpConcurrency is < 0 or > 1024
+        if (input.Mux4RayMaxInnerConns is < 0 or > 1024 || input.Mux4RayXudpMaxInnerConns is < 0 or > 1024
+            || input.Mux4RayMaxReuseTimes is < 0 or > 65535 || input.Mux4RayXudpMaxReuseTimes is < 0 or > 65535
             || input.Hy2UpMbps < 0 || input.Hy2DownMbps < 0)
         {
             return OperationView.Fail("core_setting_out_of_range", ApiMessageKeys.SettingsInvalidCoreValue);
@@ -346,7 +353,11 @@ public sealed partial class V2rayRuntime
         }
 
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var fingerprint = GetCoreConfigurationFingerprint();
         await _mutations.RunAsync(async () =>
         {
@@ -356,11 +367,13 @@ public sealed partial class V2rayRuntime
             Config.CoreBasicItem.DefUserAgent = input.DefUserAgent?.Trim() ?? string.Empty;
             Config.CoreBasicItem.SendThrough = input.SendThrough?.Trim();
             Config.CoreBasicItem.BindInterface = input.BindInterface?.Trim();
-            Config.Mux4RayItem.Concurrency = input.Mux4RayConcurrency is > 0 ? input.Mux4RayConcurrency : null;
-            Config.Mux4RayItem.XudpConcurrency = input.Mux4RayXudpConcurrency is > 0 ? input.Mux4RayXudpConcurrency : null;
-            Config.Mux4RayItem.XudpProxyUDP443 = input.Mux4RayXudpProxyUDP443;
-            Config.Mux4SboxItem.Protocol = input.Mux4SboxProtocol ?? string.Empty;
-            Config.Mux4SboxItem.Padding = input.Mux4SboxPadding;
+            Config.Mux4RayUIItem.MaxInnerConns = input.Mux4RayMaxInnerConns is > 0 ? input.Mux4RayMaxInnerConns : null;
+            Config.Mux4RayUIItem.XudpMaxInnerConns = input.Mux4RayXudpMaxInnerConns is > 0 ? input.Mux4RayXudpMaxInnerConns : null;
+            Config.Mux4RayUIItem.XudpProxyUDP443 = input.Mux4RayXudpProxyUDP443;
+            Config.Mux4RayUIItem.MaxReuseTimes = input.Mux4RayMaxReuseTimes is > 0 ? input.Mux4RayMaxReuseTimes : null;
+            Config.Mux4RayUIItem.XudpMaxReuseTimes = input.Mux4RayXudpMaxReuseTimes is > 0 ? input.Mux4RayXudpMaxReuseTimes : null;
+            Config.Mux4SboxUIItem.Protocol = input.Mux4SboxProtocol.NullIfEmpty();
+            Config.Mux4SboxUIItem.Padding = input.Mux4SboxPadding;
             Config.CoreBasicItem.EnableCacheFile4Sbox = input.EnableCacheFile4Sbox;
             Config.HysteriaItem.UpMbps = input.Hy2UpMbps;
             Config.HysteriaItem.DownMbps = input.Hy2DownMbps;
@@ -371,7 +384,7 @@ public sealed partial class V2rayRuntime
             Config.Fragment4RayItem.Lengths = fragmentLengths.ToList();
             Config.Fragment4RayItem.Delays = fragmentDelays.ToList();
             Config.Fragment4RayItem.MaxSplit = input.FragmentMaxSplit;
-            await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+            await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
         });
 
         return await CompleteCoreAffectingChangeAsync("core", fingerprint != GetCoreConfigurationFingerprint(), applyContext);
@@ -392,13 +405,13 @@ public sealed partial class V2rayRuntime
             Config.GuiItem.EnableStatistics = input.EnableStatistics;
             Config.GuiItem.DisplayRealTimeSpeed = input.DisplayRealTimeSpeed;
             Config.GuiItem.KeepOlderDedupl = input.KeepOlderDedupl;
-            Config.GuiItem.AutoUpdateInterval = Math.Max(0, input.GeoAutoUpdateInterval);
+            Config.RoutingBasicItem.AutoUpdateInterval = Math.Max(0, input.GeoAutoUpdateInterval);
             Config.GuiItem.RootCertProvider = input.RootCertProvider;
-            Config.ConstItem.GeoSourceUrl = input.GeoSourceUrl;
-            Config.ConstItem.SrsSourceUrl = input.SrsSourceUrl;
-            Config.ConstItem.RouteRulesTemplateSourceUrl = input.RouteRulesTemplateSourceUrl;
-            Config.ConstItem.SubConvertUrl = input.SubConvertUrl;
-            await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+            Config.RoutingBasicItem.GeoSourceUrl = input.GeoSourceUrl;
+            Config.RoutingBasicItem.SrsSourceUrl = input.SrsSourceUrl;
+            Config.RoutingBasicItem.RouteRulesTemplateSourceUrl = input.RouteRulesTemplateSourceUrl;
+            Config.GuiItem.SubConvertUrl = input.SubConvertUrl;
+            await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
         });
 
         if (statisticsChanged)
@@ -431,7 +444,7 @@ public sealed partial class V2rayRuntime
             Config.SpeedTestItem.MixedConcurrencyCount = Math.Max(input.MixedConcurrencyCount, Global.SpeedTestConcurrencyCountMin);
             Config.SpeedTestItem.IPAPIUrl = input.IPAPIUrl;
             Config.SpeedTestItem.UdpTestTarget = input.UdpTestTarget;
-            await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+            await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
         });
         _events.Publish("settings-changed", new { section = "speedtest", restartRequired = false });
         return OperationView.Ok(ApiMessageKeys.SpeedTestSettingsSaved);
@@ -446,7 +459,11 @@ public sealed partial class V2rayRuntime
         }
 
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var fingerprint = GetCoreConfigurationFingerprint();
         await _mutations.RunAsync(async () =>
         {
@@ -459,7 +476,7 @@ public sealed partial class V2rayRuntime
                     item.CoreType = mapping.CoreType;
                 }
             }
-            await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+            await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
         });
         return await CompleteCoreAffectingChangeAsync("core-types", fingerprint != GetCoreConfigurationFingerprint(), applyContext);
     }
@@ -485,13 +502,17 @@ public sealed partial class V2rayRuntime
         }
 
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var fingerprint = GetCoreConfigurationFingerprint();
         await _mutations.RunAsync(async () =>
         {
             Config.RoutingBasicItem.DomainStrategy = input.DomainStrategy!;
             Config.RoutingBasicItem.DomainStrategy4Singbox = input.DomainStrategy4Singbox!;
-            await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+            await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
         });
         return await CompleteCoreAffectingChangeAsync("routing", fingerprint != GetCoreConfigurationFingerprint(), applyContext);
     }
@@ -501,18 +522,22 @@ public sealed partial class V2rayRuntime
     public async Task<OperationView> UpdateSimpleDNSAsync(SimpleDNSItem input)
     {
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var fingerprint = GetCoreConfigurationFingerprint();
         await _mutations.RunAsync(async () =>
         {
             Config.SimpleDNSItem = input;
-            await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+            await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
         });
         return await CompleteCoreAffectingChangeAsync("dns", fingerprint != GetCoreConfigurationFingerprint(), applyContext);
     }
 
     public async Task<IReadOnlyList<DnsProfileView>> GetDnsProfilesAsync() =>
-        (await AppManager.Instance.DNSItems() ?? [])
+        (await ConfigDbQuery.DNSItems() ?? [])
             .Select(ToDnsProfileView)
             .ToArray();
 
@@ -527,10 +552,14 @@ public sealed partial class V2rayRuntime
         }
 
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var result = await _mutations.RunAsync(async () =>
         {
-            var current = await AppManager.Instance.GetDNSItem(coreType);
+            var current = await ConfigDbQuery.GetDNSItem(coreType);
             if (current is null)
             {
                 return (Result: -2, Changed: false);
@@ -543,7 +572,7 @@ public sealed partial class V2rayRuntime
                 || current.DomainDNSAddress != input.DomainDNSAddress
                 || current.Remarks != (input.Remarks ?? current.Remarks);
             var item = ApplyDnsProfileInput(current, coreType, input);
-            return (Result: await ConfigHandler.SaveDNSItems(Config, item), Changed: changed);
+            return (Result: await ConfigDbHandler.SaveDNSItems(item), Changed: changed);
         });
         if (result.Result == -2)
         {
@@ -582,7 +611,11 @@ public sealed partial class V2rayRuntime
 
     internal static bool IsValidCustomDns(ECoreType coreType, string? content)
     {
-        if (string.IsNullOrEmpty(content)) return true;
+        if (string.IsNullOrEmpty(content))
+        {
+            return true;
+        }
+
         if (coreType == ECoreType.sing_box)
         {
             var parsed = JsonUtils.Deserialize<Dns4Sbox>(content);
@@ -598,7 +631,7 @@ public sealed partial class V2rayRuntime
         return json is not null && json["servers"] is not null;
     }
 
-    public async Task<IReadOnlyList<RoutingItem>> GetRoutingProfilesAsync() => await AppManager.Instance.RoutingItems() ?? [];
+    public async Task<IReadOnlyList<RoutingItem>> GetRoutingProfilesAsync() => await ConfigDbQuery.RoutingItems() ?? [];
 
     public async Task<OperationView> SaveRoutingProfileAsync(RoutingItem input, string? routingId = null)
     {
@@ -618,7 +651,11 @@ public sealed partial class V2rayRuntime
             return OperationView.Fail("routing_rules_json_invalid", ApiMessageKeys.RoutingRulesInvalid);
         }
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var save = await _mutations.RunAsync(async () =>
         {
             RoutingItem item;
@@ -628,34 +665,35 @@ public sealed partial class V2rayRuntime
                 item = input;
                 item.Id = string.Empty;
                 item.IsActive = false;
-                var existing = await AppManager.Instance.RoutingItems() ?? [];
+                item.RuleVersion = RoutingItem.CurrentRuleVersion;
+                var existing = await ConfigDbQuery.RoutingItems() ?? [];
                 item.Sort = item.Sort > 0 ? item.Sort : (existing.MaxBy(route => route.Sort)?.Sort ?? 0) + 1;
             }
             else
             {
-                var existingItem = await AppManager.Instance.GetRoutingItem(routingId);
+                var existingItem = await ConfigDbQuery.GetRoutingItem(routingId);
                 if (existingItem is null)
                 {
-                    return (Result: -2, Item: (RoutingItem?)null, Changed: false);
+                    return (Result: -2, Item: null, Changed: false);
                 }
                 item = existingItem;
                 changed = item.Remarks != input.Remarks
                     || item.Url != input.Url
                     || item.Enabled != input.Enabled
-                    || item.Locked != input.Locked
                     || item.CustomIcon != input.CustomIcon
                     || item.CustomRulesetPath4Singbox != input.CustomRulesetPath4Singbox
                     || item.DomainStrategy != input.DomainStrategy
                     || item.DomainStrategy4Singbox != input.DomainStrategy4Singbox
+                    || item.FinalOutboundTag != input.FinalOutboundTag
                     || item.RuleSet != ruleJson;
                 item.Remarks = input.Remarks;
                 item.Url = input.Url;
                 item.Enabled = input.Enabled;
-                item.Locked = input.Locked;
                 item.CustomIcon = input.CustomIcon;
                 item.CustomRulesetPath4Singbox = input.CustomRulesetPath4Singbox;
                 item.DomainStrategy = input.DomainStrategy;
                 item.DomainStrategy4Singbox = input.DomainStrategy4Singbox;
+                item.FinalOutboundTag = input.FinalOutboundTag;
             }
 
             if (parsedRules.Count == 0)
@@ -668,8 +706,8 @@ public sealed partial class V2rayRuntime
                 item.RuleNum = parsedRules.Count;
             }
             var result = parsedRules.Count == 0
-                ? await ConfigHandler.SaveRoutingItem(Config, item)
-                : await ConfigHandler.AddBatchRoutingRules(item, JsonUtils.Serialize(parsedRules, false));
+                ? await ConfigDbHandler.SaveRoutingItem(item)
+                : await ConfigDbHandler.AddBatchRoutingRules(item, JsonUtils.Serialize(parsedRules, false));
             return (Result: result, Item: (RoutingItem?)item, Changed: changed);
         });
         if (save.Result == -2)
@@ -688,30 +726,29 @@ public sealed partial class V2rayRuntime
     public async Task<OperationView> DeleteRoutingProfileAsync(string id)
     {
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var removed = await _mutations.RunAsync(async () =>
         {
-            var item = await AppManager.Instance.GetRoutingItem(id);
+            var item = await ConfigDbQuery.GetRoutingItem(id);
             if (item is null)
             {
                 return (Removed: false, AffectsCore: false);
             }
-            await ConfigHandler.RemoveRoutingItem(item);
+            await ConfigDbHandler.RemoveRoutingItem(item);
             if (item.IsActive)
             {
-                var remaining = await AppManager.Instance.RoutingItems() ?? [];
+                var remaining = await ConfigDbQuery.RoutingItems() ?? [];
                 var fallback = remaining.FirstOrDefault();
                 if (fallback is not null)
                 {
-                    if (await ConfigHandler.SetDefaultRouting(Config, fallback) != 0)
+                    if (await ConfigDbHandler.SetDefaultRouting(fallback) != 0)
                     {
                         throw new IOException("ServiceLib could not select the fallback routing profile.");
                     }
-                }
-                else
-                {
-                    Config.RoutingBasicItem.RoutingIndexId = string.Empty;
-                    await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
                 }
             }
             return (Removed: true, AffectsCore: item.IsActive);
@@ -727,16 +764,20 @@ public sealed partial class V2rayRuntime
     public async Task<OperationView> ActivateRoutingProfileAsync(string id)
     {
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var result = await _mutations.RunAsync(async () =>
         {
-            var item = await AppManager.Instance.GetRoutingItem(id);
+            var item = await ConfigDbQuery.GetRoutingItem(id);
             if (item is null)
             {
                 return (Result: -2, Changed: false);
             }
             var changed = !item.IsActive;
-            return (Result: changed ? await ConfigHandler.SetDefaultRouting(Config, item) : 0, Changed: changed);
+            return (Result: changed ? await ConfigDbHandler.SetDefaultRouting(item) : 0, Changed: changed);
         });
         if (result.Result == -2)
         {
@@ -752,16 +793,20 @@ public sealed partial class V2rayRuntime
 
     public async Task<IReadOnlyList<RulesItem>> GetRoutingRulesAsync(string routingId)
     {
-        var item = await AppManager.Instance.GetRoutingItem(routingId);
+        var item = await ConfigDbQuery.GetRoutingItem(routingId);
         return JsonUtils.Deserialize<List<RulesItem>>(item?.RuleSet ?? "[]") ?? [];
     }
 
     public async Task<OperationView> SaveRoutingRulesAsync(string routingId, IEnumerable<RulesItem> rules)
     {
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var items = rules.ToArray();
-        var before = await AppManager.Instance.GetRoutingItem(routingId);
+        var before = await ConfigDbQuery.GetRoutingItem(routingId);
         var changed = before is not null && before.IsActive
             && before.RuleSet != JsonUtils.Serialize(items, false);
         var saved = await _mutations.RunAsync(() => SaveRoutingRulesLockedAsync(routingId, items));
@@ -778,17 +823,17 @@ public sealed partial class V2rayRuntime
 
     private static async Task<int> SaveRoutingRulesLockedAsync(string routingId, IReadOnlyList<RulesItem> rules)
     {
-        var item = await AppManager.Instance.GetRoutingItem(routingId);
+        var item = await ConfigDbQuery.GetRoutingItem(routingId);
         if (item is null)
         {
             return -2;
         }
-        return await ConfigHandler.AddBatchRoutingRules(item, JsonUtils.Serialize(rules, false));
+        return await ConfigDbHandler.AddBatchRoutingRules(item, JsonUtils.Serialize(rules, false));
     }
 
     private async Task<string> GetActiveRoutingSignatureAsync()
     {
-        var active = (await AppManager.Instance.RoutingItems() ?? []).FirstOrDefault(item => item.IsActive);
+        var active = (await ConfigDbQuery.RoutingItems() ?? []).FirstOrDefault(item => item.IsActive);
         return active is null
             ? string.Empty
             : System.Text.Json.JsonSerializer.Serialize(new
@@ -798,6 +843,7 @@ public sealed partial class V2rayRuntime
                 active.Enabled,
                 active.DomainStrategy,
                 active.DomainStrategy4Singbox,
+                active.FinalOutboundTag,
                 active.CustomRulesetPath4Singbox,
             });
     }
@@ -810,14 +856,18 @@ public sealed partial class V2rayRuntime
             return OperationView.Fail("routing_rules_json_invalid", ApiMessageKeys.RoutingRulesInvalid);
         }
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
-        var activeBefore = await AppManager.Instance.GetRoutingItem(routingId);
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
+        var activeBefore = await ConfigDbQuery.GetRoutingItem(routingId);
         var beforeRuleSet = activeBefore?.RuleSet;
         var saved = await _mutations.RunAsync(async () =>
         {
             if (request.Append)
             {
-                var item = await AppManager.Instance.GetRoutingItem(routingId);
+                var item = await ConfigDbQuery.GetRoutingItem(routingId);
                 if (item is null)
                 {
                     return -2;
@@ -836,14 +886,14 @@ public sealed partial class V2rayRuntime
         {
             return OperationView.Fail("routing_rules_save_failed", ApiMessageKeys.RoutingSaveFailed);
         }
-        var activeAfter = await AppManager.Instance.GetRoutingItem(routingId);
+        var activeAfter = await ConfigDbQuery.GetRoutingItem(routingId);
         var changed = activeBefore?.IsActive == true && activeAfter?.RuleSet != beforeRuleSet;
         return await CompleteCoreAffectingChangeAsync("routing-rules", changed, applyContext, data: new { routingId });
     }
 
     public async Task<OperationView> ImportRoutingRulesFromUrlAsync(string routingId, bool append, CancellationToken cancellationToken)
     {
-        var item = await AppManager.Instance.GetRoutingItem(routingId);
+        var item = await ConfigDbQuery.GetRoutingItem(routingId);
         if (item is null)
         {
             return OperationView.Fail("routing_profile_not_found", ApiMessageKeys.RoutingProfileNotFound);
@@ -854,8 +904,8 @@ public sealed partial class V2rayRuntime
             return OperationView.Fail("routing_url_invalid", "routing.urlInvalid");
         }
 
-        var download = new DownloadService();
-        var content = await download.TryDownloadString(uri.AbsoluteUri, true, string.Empty, cancellationToken);
+        using var download = await DownloadService.CreateDownloadServiceWithCheck();
+        var content = await download.TryDownloadString(uri.AbsoluteUri, cancellationToken);
         if (string.IsNullOrWhiteSpace(content))
         {
             return OperationView.Fail("routing_url_download_failed", "routing.urlImportFailedGeneric");
@@ -867,11 +917,15 @@ public sealed partial class V2rayRuntime
     public async Task<OperationView> MoveRoutingRuleAsync(string routingId, string ruleId, EMove direction, int position)
     {
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
-        var routeWasActive = (await AppManager.Instance.GetRoutingItem(routingId))?.IsActive == true;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
+        var routeWasActive = (await ConfigDbQuery.GetRoutingItem(routingId))?.IsActive == true;
         var result = await _mutations.RunAsync(async () =>
         {
-            var item = await AppManager.Instance.GetRoutingItem(routingId);
+            var item = await ConfigDbQuery.GetRoutingItem(routingId);
             if (item is null)
             {
                 return -2;
@@ -882,7 +936,7 @@ public sealed partial class V2rayRuntime
             {
                 return -3;
             }
-            if (await ConfigHandler.MoveRoutingRule(rules, index, direction, position) != 0)
+            if (await ConfigDbHandler.MoveRoutingRule(rules, index, direction, position) != 0)
             {
                 return -4;
             }
@@ -904,11 +958,15 @@ public sealed partial class V2rayRuntime
     public async Task<OperationView> DeleteRoutingRuleAsync(string routingId, string ruleId)
     {
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
-        var routeWasActive = (await AppManager.Instance.GetRoutingItem(routingId))?.IsActive == true;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
+        var routeWasActive = (await ConfigDbQuery.GetRoutingItem(routingId))?.IsActive == true;
         var result = await _mutations.RunAsync(async () =>
         {
-            var item = await AppManager.Instance.GetRoutingItem(routingId);
+            var item = await ConfigDbQuery.GetRoutingItem(routingId);
             if (item is null)
             {
                 return -2;
@@ -935,9 +993,13 @@ public sealed partial class V2rayRuntime
     public async Task<OperationView> ImportRoutingProfilesAsync()
     {
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
         var before = await GetActiveRoutingSignatureAsync();
-        var result = await _mutations.RunAsync(() => ConfigHandler.InitRouting(Config, true));
+        var result = await _mutations.RunAsync(() => ConfigDbHandler.InitRouting(true));
         if (result != 0)
         {
             return OperationView.Fail("routing_import_failed", ApiMessageKeys.RoutingSaveFailed);
@@ -947,7 +1009,7 @@ public sealed partial class V2rayRuntime
     }
 
     public async Task<IReadOnlyList<CoreConfigTemplateView>> GetFullConfigTemplatesAsync() =>
-        (await AppManager.Instance.FullConfigTemplateItem() ?? [])
+        (await ConfigDbQuery.FullConfigTemplateItem() ?? [])
             .Select(ToCoreConfigTemplateView)
             .ToArray();
 
@@ -958,22 +1020,26 @@ public sealed partial class V2rayRuntime
         FullConfigTemplateItem current,
         ECoreType coreType,
         CoreConfigTemplateInput input) => new()
-    {
-        Id = current.Id,
-        Remarks = input.Remarks ?? current.Remarks,
-        Enabled = input.Enabled,
-        CoreType = coreType,
-        Config = input.Config,
-        TunConfig = input.TunConfig,
-        AddProxyOnly = input.AddProxyOnly,
-        ProxyDetour = input.ProxyDetour,
-    };
+        {
+            Id = current.Id,
+            Remarks = input.Remarks ?? current.Remarks,
+            Enabled = input.Enabled,
+            CoreType = coreType,
+            Config = input.Config,
+            TunConfig = input.TunConfig,
+            AddProxyOnly = input.AddProxyOnly,
+            ProxyDetour = input.ProxyDetour,
+        };
 
     public async Task<OperationView> SaveFullConfigTemplateAsync(ECoreType coreType, CoreConfigTemplateInput input)
     {
         await using var applyContext = await BeginCoreSettingsApplyAsync();
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
-        var existingBefore = await AppManager.Instance.GetFullConfigTemplateItem(coreType);
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
+
+        var existingBefore = await ConfigDbQuery.GetFullConfigTemplateItem(coreType);
         var changed = existingBefore is not null
             && (existingBefore.Remarks != (input.Remarks ?? existingBefore.Remarks)
                 || existingBefore.Enabled != input.Enabled
@@ -982,13 +1048,13 @@ public sealed partial class V2rayRuntime
                 || existingBefore.ProxyDetour != input.ProxyDetour);
         var result = await _mutations.RunAsync(async () =>
         {
-            var current = await AppManager.Instance.GetFullConfigTemplateItem(coreType);
+            var current = await ConfigDbQuery.GetFullConfigTemplateItem(coreType);
             if (current is null)
             {
                 return -2;
             }
             var item = ApplyCoreConfigTemplateInput(current, coreType, input);
-            return await ConfigHandler.SaveFullConfigTemplate(Config, item);
+            return await ConfigDbHandler.SaveFullConfigTemplate(item);
         });
         if (result == -2)
         {
@@ -1014,15 +1080,23 @@ public sealed partial class V2rayRuntime
         await _regionalPresetGate.WaitAsync(cancellationToken);
         try
         {
-            var existingDnsItems = await AppManager.Instance.DNSItems() ?? [];
-            var existingRoutingItems = await AppManager.Instance.RoutingItems() ?? [];
+            var existingDnsItems = await ConfigDbQuery.DNSItems() ?? [];
+            var existingRoutingItems = await ConfigDbQuery.RoutingItems() ?? [];
             var proxy = preset == EPresetType.Default
                 ? null
                 : await GetRegionalPresetProxyAsync(cancellationToken);
+            // TODO
             var stager = new RegionalPresetStager(async (url, webProxy, token) =>
             {
-                var download = new DownloadService();
-                return await download.TryDownloadString(url, webProxy, string.Empty, token);
+                var handler = webProxy is null
+                    ? HttpClientHelper.CreateSocketsHttpHandler(false, new())
+                    : HttpClientHelper.CreateProxySocketsHttpHandler(webProxy, new());
+                using var download = new DownloadService
+                {
+                    Handler = handler,
+                    DisposeHandler = true,
+                };
+                return await download.TryDownloadString(url, token);
             });
 
             return await RegionalPresetWorkflow.RunAsync(
@@ -1031,8 +1105,7 @@ public sealed partial class V2rayRuntime
                     existingDnsItems,
                     existingRoutingItems,
                     proxy,
-                    token,
-                    Config.RoutingBasicItem.RoutingIndexId),
+                    token),
                 ApplyStagedRegionalPresetAsync,
                 cancellationToken);
         }
@@ -1065,7 +1138,10 @@ public sealed partial class V2rayRuntime
             allowReadOnlyObservations: true);
         var operationToken = maintenance.Token;
         await using var applyContext = await BeginCoreSettingsApplyAsync(operationToken);
-        if (applyContext.Failure is { } applyFailure) return applyFailure;
+        if (applyContext.Failure is { } applyFailure)
+        {
+            return applyFailure;
+        }
 
         RegionalPresetApplyResult? applyResult = null;
         OperationView? coreApplyResult = null;
@@ -1079,9 +1155,9 @@ public sealed partial class V2rayRuntime
                         () => _mutations.RunAsync(async () =>
                         {
                             token.ThrowIfCancellationRequested();
-                            Config.ConstItem.GeoSourceUrl = stage.GeoSourceUrl;
-                            Config.ConstItem.SrsSourceUrl = stage.SrsSourceUrl;
-                            Config.ConstItem.RouteRulesTemplateSourceUrl = stage.RouteRulesTemplateSourceUrl;
+                            Config.RoutingBasicItem.GeoSourceUrl = stage.GeoSourceUrl;
+                            Config.RoutingBasicItem.SrsSourceUrl = stage.SrsSourceUrl;
+                            Config.RoutingBasicItem.RouteRulesTemplateSourceUrl = stage.RouteRulesTemplateSourceUrl;
                             Config.SimpleDNSItem = stage.SimpleDnsItem;
 
                             if (stage.Preset == EPresetType.Default)
@@ -1089,7 +1165,7 @@ public sealed partial class V2rayRuntime
                                 await SQLiteHelper.Instance.DeleteAllAsync<DNSItem>();
                                 foreach (var item in stage.DnsItems)
                                 {
-                                    if (await ConfigHandler.SaveDNSItems(Config, item) != 0)
+                                    if (await ConfigDbHandler.SaveDNSItems(item) != 0)
                                     {
                                         throw new IOException($"The {item.CoreType} DNS profile could not be saved.");
                                     }
@@ -1097,7 +1173,7 @@ public sealed partial class V2rayRuntime
 
                                 // Default routing uses embedded data only; this call performs no network I/O
                                 // because the route template source was cleared in the staged plan.
-                                if (await ConfigHandler.InitRouting(Config, false) != 0)
+                                if (await ConfigDbHandler.InitRouting(false) != 0)
                                 {
                                     throw new IOException("The built-in routing profiles could not be initialized.");
                                 }
@@ -1106,27 +1182,13 @@ public sealed partial class V2rayRuntime
                             {
                                 foreach (var item in stage.DnsItems)
                                 {
-                                    if (await ConfigHandler.SaveDNSItems(Config, item) != 0)
+                                    if (await ConfigDbHandler.SaveDNSItems(item) != 0)
                                     {
                                         throw new IOException($"The {item.CoreType} DNS profile could not be saved.");
                                     }
                                 }
 
-                                foreach (var itemId in stage.Routing.RemoveItemIds ?? [])
-                                {
-                                    var item = await AppManager.Instance.GetRoutingItem(itemId);
-                                    if (item is not null)
-                                    {
-                                        await ConfigHandler.RemoveRoutingItem(item);
-                                    }
-                                }
-
-                                if (stage.Routing.ClearLegacyRoutingIndex)
-                                {
-                                    Config.RoutingBasicItem.RoutingIndexId = string.Empty;
-                                }
-
-                                var currentRoutes = await AppManager.Instance.RoutingItems() ?? [];
+                                var currentRoutes = await ConfigDbQuery.RoutingItems() ?? [];
                                 var hasVersion = stage.Routing.TemplateVersion is { Length: > 0 } version
                                     && currentRoutes.Any(item => item.Remarks?.StartsWith(version, StringComparison.Ordinal) == true);
                                 var builtinFallbackAlreadyInitialized = stage.Routing.IsBuiltinFallback && currentRoutes.Count > 0;
@@ -1136,7 +1198,7 @@ public sealed partial class V2rayRuntime
                                     foreach (var item in stage.Routing.Items)
                                     {
                                         item.Sort = ++nextSort;
-                                        if (await ConfigHandler.AddBatchRoutingRules(item, item.RuleSet ?? "[]") != 0)
+                                        if (await ConfigDbHandler.AddBatchRoutingRules(item, item.RuleSet ?? "[]") != 0)
                                         {
                                             throw new IOException($"The routing profile '{item.Remarks}' could not be saved.");
                                         }
@@ -1145,25 +1207,15 @@ public sealed partial class V2rayRuntime
                                     var defaultItem = stage.Routing.DefaultRemarks is { } remarks
                                         ? stage.Routing.Items.FirstOrDefault(item => item.Remarks == remarks)
                                         : null;
-                                    if (defaultItem is not null && await ConfigHandler.SetDefaultRouting(Config, defaultItem) != 0)
+                                    if (defaultItem is not null && await ConfigDbHandler.SetDefaultRouting(defaultItem) != 0)
                                     {
                                         throw new IOException("The first staged routing profile could not be activated.");
-                                    }
-                                }
-
-                                if (stage.Routing.ExistingDefaultItemId is { } existingDefaultId)
-                                {
-                                    var existingDefault = currentRoutes.FirstOrDefault(item => item.Id == existingDefaultId);
-                                    if (existingDefault is not null && !existingDefault.IsActive
-                                        && await ConfigHandler.SetDefaultRouting(Config, existingDefault) != 0)
-                                    {
-                                        throw new IOException("The migrated default routing profile could not be activated.");
                                     }
                                 }
                             }
 
                             token.ThrowIfCancellationRequested();
-                            await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+                            await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
                             token.ThrowIfCancellationRequested();
                         }, token),
                         () => RestoreRegionalPresetSnapshotAsync(applyContext));
@@ -1186,7 +1238,6 @@ public sealed partial class V2rayRuntime
                         }
                         throw new RegionalPresetConfigApplyException();
                     }
-
                 },
                 updateGeoFilesTransaction: (beforeCommit, token) => ApplyGeoFilesUpdateAsync(
                     Config.CheckUpdateItem.UpdateViaProxy,
@@ -1279,7 +1330,7 @@ public sealed partial class V2rayRuntime
             await _mutations.RunAsync(async () =>
             {
                 RestoreConfigValues(Config, context.OldConfig);
-                await EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config));
+                await EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig());
 
                 await SQLiteHelper.Instance.DeleteAllAsync<RoutingItem>();
                 if (context.OldRoutingItems.Length > 0
@@ -1378,7 +1429,7 @@ public sealed partial class V2rayRuntime
         && (string.IsNullOrEmpty(input.DefUserAgent) || Global.UserAgent.Contains(input.DefUserAgent))
         && Global.SingboxMuxs.Contains(input.Mux4SboxProtocol ?? string.Empty)
         && (string.IsNullOrEmpty(input.Mux4RayXudpProxyUDP443)
-            || input.Mux4RayXudpProxyUDP443 is "reject" or "skip")
+            || Global.XudpProxyUDP443Options.Contains(input.Mux4RayXudpProxyUDP443))
         && (string.IsNullOrEmpty(input.FragmentPackets)
             || Global.FragmentPacketsOptions.Contains(input.FragmentPackets));
 
@@ -1416,15 +1467,17 @@ public sealed partial class V2rayRuntime
         },
         Mux4Ray = new
         {
-            Config.Mux4RayItem.Concurrency,
-            Config.Mux4RayItem.XudpConcurrency,
-            XudpProxyUDP443 = Config.Mux4RayItem.XudpProxyUDP443 ?? string.Empty,
+            Config.Mux4RayUIItem.MaxInnerConns,
+            Config.Mux4RayUIItem.XudpMaxInnerConns,
+            XudpProxyUDP443 = Config.Mux4RayUIItem.XudpProxyUDP443 ?? string.Empty,
+            Config.Mux4RayUIItem.MaxReuseTimes,
+            Config.Mux4RayUIItem.XudpMaxReuseTimes,
         },
         Mux4Sbox = new
         {
-            Protocol = Config.Mux4SboxItem.Protocol ?? string.Empty,
-            Config.Mux4SboxItem.MaxConnections,
-            Config.Mux4SboxItem.Padding,
+            Protocol = Config.Mux4SboxUIItem.Protocol ?? string.Empty,
+            Config.Mux4SboxUIItem.MaxConnections,
+            Config.Mux4SboxUIItem.Padding,
         },
         Config.HysteriaItem.UpMbps,
         Config.HysteriaItem.DownMbps,
@@ -1519,9 +1572,9 @@ public sealed partial class V2rayRuntime
                     new { runtimeState = oldRuntime.State.ToString().ToLowerInvariant(), processIds = GetActiveCoreProcessIds() }),
                 _ => null,
             };
-            var oldRoutingItems = failure is null ? await AppManager.Instance.RoutingItems() ?? [] : [];
-            var oldDnsItems = failure is null ? await AppManager.Instance.DNSItems() ?? [] : [];
-            var oldFullConfigTemplates = failure is null ? await AppManager.Instance.FullConfigTemplateItem() ?? [] : [];
+            var oldRoutingItems = failure is null ? await ConfigDbQuery.RoutingItems() ?? [] : [];
+            var oldDnsItems = failure is null ? await ConfigDbQuery.DNSItems() ?? [] : [];
+            var oldFullConfigTemplates = failure is null ? await ConfigDbQuery.FullConfigTemplateItem() ?? [] : [];
             return new CoreSettingsApplyContext(_coreGate, oldConfig, oldRuntime, hasActiveChild,
                 oldRoutingItems.ToArray(), oldDnsItems.ToArray(), oldFullConfigTemplates.ToArray(), failure);
         }
@@ -1555,19 +1608,27 @@ public sealed partial class V2rayRuntime
         try
         {
             RestoreConfigValues(Config, context.OldConfig);
-            await _mutations.RunAsync(() => EnsureConfigSaveSucceededAsync(() => ConfigHandler.SaveConfig(Config)));
+            await _mutations.RunAsync(() => EnsureConfigSaveSucceededAsync(() => ConfigTextHandler.SaveConfig()));
             configRestored = true;
             await _mutations.RunAsync(async () =>
             {
                 await SQLiteHelper.Instance.DeleteAllAsync<RoutingItem>();
                 if (await SQLiteHelper.Instance.InsertAllAsync(context.OldRoutingItems) != context.OldRoutingItems.Length)
+                {
                     throw new IOException("Routing profiles could not be restored from the settings snapshot.");
+                }
+
                 await SQLiteHelper.Instance.DeleteAllAsync<DNSItem>();
                 if (await SQLiteHelper.Instance.InsertAllAsync(context.OldDnsItems) != context.OldDnsItems.Length)
+                {
                     throw new IOException("DNS profiles could not be restored from the settings snapshot.");
+                }
+
                 await SQLiteHelper.Instance.DeleteAllAsync<FullConfigTemplateItem>();
                 if (await SQLiteHelper.Instance.InsertAllAsync(context.OldFullConfigTemplates) != context.OldFullConfigTemplates.Length)
+                {
                     throw new IOException("Core templates could not be restored from the settings snapshot.");
+                }
             });
             AppManager.Instance.Reset();
 
@@ -1624,7 +1685,7 @@ public sealed partial class V2rayRuntime
 
             await CoreManager.Instance.Init(Config, OnCoreMessageAsync);
             var oldProfileId = context.OldRuntime.ProfileId ?? Config.IndexId;
-            var oldProfile = await AppManager.Instance.GetProfileItem(oldProfileId)
+            var oldProfile = await ConfigDbQuery.GetProfileItem(oldProfileId)
                 ?? throw new InvalidOperationException($"The previous Core profile {oldProfileId} no longer exists.");
             var restored = await StartCoreLockedAsync(oldProfile, CancellationToken.None);
             if (!restored.Success)
@@ -1705,8 +1766,10 @@ public sealed partial class V2rayRuntime
         var fragmentDelays = input.FragmentDelays ?? [];
         return AreCoreSettingsOptionsValid(input)
             && Global.LogLevels.Contains(input.Loglevel ?? string.Empty, StringComparer.OrdinalIgnoreCase)
-            && input.Mux4RayConcurrency is >= 0 and <= 1024
-            && input.Mux4RayXudpConcurrency is >= 0 and <= 1024
+            && input.Mux4RayMaxInnerConns is >= 0 and <= 1024
+            && input.Mux4RayXudpMaxInnerConns is >= 0 and <= 1024
+            && input.Mux4RayMaxReuseTimes is >= 0 and <= 65535
+            && input.Mux4RayXudpMaxReuseTimes is >= 0 and <= 65535
             && input.Hy2UpMbps >= 0
             && input.Hy2DownMbps >= 0
             && fragmentLengths.All(value => Utils.TryParseRange(value, 0, int.MaxValue, out _, out _))
@@ -1723,11 +1786,13 @@ public sealed partial class V2rayRuntime
         Config.CoreBasicItem.DefUserAgent = input.DefUserAgent?.Trim() ?? string.Empty;
         Config.CoreBasicItem.SendThrough = input.SendThrough?.Trim();
         Config.CoreBasicItem.BindInterface = input.BindInterface?.Trim();
-        Config.Mux4RayItem.Concurrency = input.Mux4RayConcurrency is > 0 ? input.Mux4RayConcurrency : null;
-        Config.Mux4RayItem.XudpConcurrency = input.Mux4RayXudpConcurrency is > 0 ? input.Mux4RayXudpConcurrency : null;
-        Config.Mux4RayItem.XudpProxyUDP443 = input.Mux4RayXudpProxyUDP443;
-        Config.Mux4SboxItem.Protocol = input.Mux4SboxProtocol ?? string.Empty;
-        Config.Mux4SboxItem.Padding = input.Mux4SboxPadding;
+        Config.Mux4RayUIItem.MaxInnerConns = input.Mux4RayMaxInnerConns is > 0 ? input.Mux4RayMaxInnerConns : null;
+        Config.Mux4RayUIItem.XudpMaxInnerConns = input.Mux4RayXudpMaxInnerConns is > 0 ? input.Mux4RayXudpMaxInnerConns : null;
+        Config.Mux4RayUIItem.XudpProxyUDP443 = input.Mux4RayXudpProxyUDP443;
+        Config.Mux4RayUIItem.MaxReuseTimes = input.Mux4RayMaxReuseTimes is > 0 ? input.Mux4RayMaxReuseTimes : null;
+        Config.Mux4RayUIItem.XudpMaxReuseTimes = input.Mux4RayXudpMaxReuseTimes is > 0 ? input.Mux4RayXudpMaxReuseTimes : null;
+        Config.Mux4SboxUIItem.Protocol = input.Mux4SboxProtocol.NullIfEmpty();
+        Config.Mux4SboxUIItem.Padding = input.Mux4SboxPadding;
         Config.CoreBasicItem.EnableCacheFile4Sbox = input.EnableCacheFile4Sbox;
         Config.HysteriaItem.UpMbps = input.Hy2UpMbps;
         Config.HysteriaItem.DownMbps = input.Hy2DownMbps;
@@ -1773,12 +1838,17 @@ public sealed partial class V2rayRuntime
 
         public ValueTask DisposeAsync()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0) gate.Release();
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                gate.Release();
+            }
+
             return ValueTask.CompletedTask;
         }
     }
 
     private sealed record CoreSettingsRollbackResult(bool RolledBack, bool OldRuntimeRestored, bool ConfigRestored, string? Detail);
 
-    private sealed class RegionalPresetConfigApplyException : Exception { }
+    private sealed class RegionalPresetConfigApplyException : Exception
+    { }
 }

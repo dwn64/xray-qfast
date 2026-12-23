@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 
 namespace ServiceLib.Services;
 
-public sealed class GitHubRelease
+public sealed class AppUpdateGitHubRelease
 {
     [JsonPropertyName("tag_name")]
     public string? TagName { get; set; }
@@ -27,10 +27,10 @@ public sealed class GitHubRelease
     public string? Body { get; set; }
 
     [JsonPropertyName("assets")]
-    public List<GitHubReleaseAsset>? Assets { get; set; }
+    public List<AppUpdateGitHubReleaseAsset>? Assets { get; set; }
 }
 
-public sealed class GitHubReleaseAsset
+public sealed class AppUpdateGitHubReleaseAsset
 {
     [JsonPropertyName("name")]
     public string? Name { get; set; }
@@ -215,10 +215,10 @@ public sealed class AppUpdateService
                 };
             }
 
-            List<GitHubRelease>? releases = null;
+            List<AppUpdateGitHubRelease>? releases = null;
             if (statusCode == HttpStatusCode.OK && !string.IsNullOrWhiteSpace(body))
             {
-                releases = JsonUtils.Deserialize<List<GitHubRelease>>(body);
+                releases = JsonUtils.Deserialize<List<AppUpdateGitHubRelease>>(body);
             }
             else
             {
@@ -261,13 +261,13 @@ public sealed class AppUpdateService
                         Message = $"检查更新失败 (HTTP {(int)latestStatus})",
                     };
                 }
-                var single = JsonUtils.Deserialize<GitHubRelease>(latestBody);
+                var single = JsonUtils.Deserialize<AppUpdateGitHubRelease>(latestBody);
                 releases = single != null ? [single] : [];
             }
 
             var currentVer = new SemanticVersion(currentVerStr);
-            GitHubRelease? bestRelease = null;
-            GitHubReleaseAsset? bestAsset = null;
+            AppUpdateGitHubRelease? bestRelease = null;
+            AppUpdateGitHubReleaseAsset? bestAsset = null;
             SemanticVersion? bestVersion = null;
 
             foreach (var rel in releases ?? [])

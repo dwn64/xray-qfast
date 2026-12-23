@@ -14,10 +14,10 @@
 | 组件 | 版本 | 用途 |
 | --- | --- | --- |
 | Go | 1.27.x | Xray、3x-ui、AndroidLib、gomobile |
-| Node.js / npm | 22+ | 3x-ui 前端构建 (`third_party/3x-ui/frontend`) |
+| Node.js / npm | 26+（见 `third_party/3x-ui/.nvmrc`） | 3x-ui 前端构建 (`third_party/3x-ui/frontend`) |
 | GCC (`gcc` / `aarch64-linux-gnu-gcc`) | 任意现代版本 | 3x-ui CGO (`go-sqlite3`) |
 | JDK | Temurin 21 | Gradle / gomobile bind |
-| Android SDK | cmdline-tools `14742923`、platform `android-37.0`、build-tools `37.0.0` | v2rayNG APK |
+| Android SDK | cmdline-tools `14742923`、platform `android-37.0` / `android-37.1`、build-tools `37.0.0` | v2rayNG APK |
 | Android NDK | `29.0.14206865`（AAR）、`30.0.16248370`（v2rayNG / hev） | 见各脚本默认值 |
 | gomobile | `v0.0.0-20261117202452-47699113848a` | `gomobile bind` |
 | .NET SDK | `10.0.1xx` | v2rayN（net10.0） |
@@ -63,7 +63,7 @@ XUI_TARGETS="linux/amd64 linux/arm64" BUILD_DEPS=1 bash scripts/build-3xui.sh
 - **`xray`**：4 平台 Xray 构建 + 单测 + `qfast` 配置冒烟
 - **`xui`**：3x-ui 前端 `typecheck` / `lint` / `format:check` / `vitest` / `vite build` + Go 单测 + `linux/{amd64,arm64}` 打包
 - **`android`**：`AndroidLibXrayLite` `-race` 单测 + `arm64-v8a` AAR/Debug APK + `v2rayNG` Kotlin 单测
-- **`v2rayn`**：Windows Xray + 160 项 `ServiceLib.Tests` + `xray-qfast-win-x64.zip` 打包
+- **`v2rayn`**：Windows Xray + 全量 `ServiceLib.Tests` + `xray-qfast-win-x64.zip` 打包
 
 ### 自动发布（`.github/workflows/release.yml`）
 

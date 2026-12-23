@@ -32,46 +32,60 @@ object CoreOutboundBuilder {
             EConfigType.WIREGUARD -> toOutboundWireguard(profileItem)
             EConfigType.HYSTERIA2 -> toOutboundHysteria2(profileItem)
             EConfigType.QFAST -> toOutboundQfast(profileItem)
+            EConfigType.MASQUE -> toOutboundMasque(profileItem)
             EConfigType.HTTP -> toOutboundHttp(profileItem)
             else -> null
         }
 
         outbound ?: return null
-        val ret = updateOutboundWithGlobalSettings(outbound)
+        val ret = updateOutboundWithGlobalSettings(outbound, profileItem)
         if (!ret) return null
         return outbound
     }
 
     /** Applies global outbound options (mux, protocol-specific tweaks, etc.). */
-    private fun updateOutboundWithGlobalSettings(outbound: OutboundBean): Boolean {
+    private fun updateOutboundWithGlobalSettings(outbound: OutboundBean, profileItem: ProfileItem): Boolean {
         try {
-            var muxEnabled = MmkvManager.decodeSettingsBool(AppConfig.PREF_MUX_ENABLED, false)
+            var muxEnabled = profileItem.muxEnabled == true
             val protocol = outbound.protocol
-            if (protocol.equals(EConfigType.SHADOWSOCKS.name, true)
-                || protocol.equals(EConfigType.SOCKS.name, true)
-                || protocol.equals(EConfigType.HTTP.name, true)
-                || protocol.equals(EConfigType.TROJAN.name, true)
-                || protocol.equals(EConfigType.WIREGUARD.name, true)
-                || protocol.equals(EConfigType.HYSTERIA2.name, true)
-                || protocol.equals(EConfigType.HYSTERIA.name, true)
-                || protocol.equals(EConfigType.QFAST.name, true)
+            if (!(protocol.equals(EConfigType.VLESS.name, true)
+                || protocol.equals(EConfigType.VMESS.name, true))
             ) {
                 muxEnabled = false
             } else if (outbound.streamSettings?.network == NetworkType.XHTTP.type) {
                 muxEnabled = false
             }
 
-            if (muxEnabled) {
-                outbound.mux?.enabled = true
-                outbound.mux?.concurrency = MmkvManager.decodeSettingsString(AppConfig.PREF_MUX_CONCURRENCY, "8").orEmpty().toInt()
-                outbound.mux?.xudpConcurrency = MmkvManager.decodeSettingsString(AppConfig.PREF_MUX_XUDP_CONCURRENCY, AppConfig.DEFAULT_MUX_XUDP_CONCURRENCY).orEmpty().toInt()
-                outbound.mux?.xudpProxyUDP443 = MmkvManager.decodeSettingsString(AppConfig.PREF_MUX_XUDP_QUIC, "reject")
-                if (protocol.equals(EConfigType.VLESS.name, true) && outbound.settings?.flow?.isNotEmpty() == true) {
-                    outbound.mux?.concurrency = -1
-                }
+            if (outbound.streamSettings?.network == NetworkType.XDRIVE.type) {
+                // Xray-core refuses an xdrive outbound unless Mux carries every connection,
+                // so the profile mux switch does not apply to this transport.
+                outbound.settings = outbound.settings ?: OutboundBean.OutSettingsBean()
+                outbound.settings!!.multiplex = buildXdriveMux(
+                    maxInnerConns = profileItem.muxMaxInnerConns,
+                    xudpMaxInnerConns = profileItem.muxXudpMaxInnerConns,
+                    xudpProxyUDP443 = profileItem.muxXudpProxyUDP443,
+                    maxReuseTimes = profileItem.muxMaxReuseTimes,
+                    xudpMaxReuseTimes = profileItem.muxXudpMaxReuseTimes,
+                )
+            } else if (muxEnabled) {
+                // XTLS Vision owns the TCP stream, so only the XUDP pool can be multiplexed.
+                val xtlsFlow = protocol.equals(EConfigType.VLESS.name, true)
+                    && !outbound.settings?.flow.isNullOrEmpty()
+                outbound.settings = outbound.settings ?: OutboundBean.OutSettingsBean()
+                outbound.settings!!.multiplex = OutboundBean.OutSettingsBean.MuxBean(
+                    maxInnerConns = if (xtlsFlow) null else {
+                        profileItem.muxMaxInnerConns?.takeIf { it > 0 }
+                            ?: AppConfig.DEFAULT_MUX_MAX_INNER_CONNS.toInt()
+                    },
+                    xudpMaxInnerConns = profileItem.muxXudpMaxInnerConns?.takeIf { it >= 0 }
+                        ?: AppConfig.DEFAULT_MUX_XUDP_MAX_INNER_CONNS.toInt(),
+                    xudpProxyUDP443 = profileItem.muxXudpProxyUDP443
+                        ?.takeIf { it == "reject" || it == "allow" || it == "skip" },
+                    maxReuseTimes = if (xtlsFlow) null else profileItem.muxMaxReuseTimes?.takeIf { it >= 0 },
+                    xudpMaxReuseTimes = profileItem.muxXudpMaxReuseTimes?.takeIf { it >= 0 },
+                )
             } else {
-                outbound.mux?.enabled = false
-                outbound.mux?.concurrency = -1
+                outbound.settings?.multiplex = null
             }
 
         } catch (e: Exception) {
@@ -89,6 +103,7 @@ object CoreOutboundBuilder {
             EConfigType.SHADOWSOCKS,
             EConfigType.SOCKS,
             EConfigType.HTTP,
+            EConfigType.MASQUE,
             EConfigType.TROJAN -> OutboundBean(
                 protocol = configType.name.lowercase(),
                 settings = OutboundBean.OutSettingsBean(),
@@ -152,7 +167,8 @@ object CoreOutboundBuilder {
             settings.port = profileItem.serverPort.orEmpty().toInt()
             settings.id = profileItem.password.orEmpty()
             settings.encryption = profileItem.method
-            settings.flow = profileItem.flow
+            // Xray-core rejects VLESS "flow" on the xdrive transport.
+            settings.flow = if (profileItem.network == NetworkType.XDRIVE.type) null else profileItem.flow
             settings.level = AppConfig.DEFAULT_LEVEL
         }
 
@@ -251,7 +267,7 @@ object CoreOutboundBuilder {
             ?.map { it.trim() }
             ?.filter { it.isNotEmpty() }
             ?.ifEmpty { null }
-            ?: listOf(AppConfig.WIREGUARD_LOCAL_ADDRESS_V4)
+            ?: listOf(AppConfig.WIREGUARD_LOCAL_ADDRESS_V4, AppConfig.WIREGUARD_LOCAL_ADDRESS_V6)
 
         val addresses = if (MmkvManager.decodeSettingsBool(AppConfig.PREF_IPV6_ENABLED) == true) {
             rawAddresses
@@ -274,7 +290,7 @@ object CoreOutboundBuilder {
         } else {
             rawDNS.filter { !it.contains(":") }
                 // falling back to the IPv4 entries of the default list
-                .ifEmpty { defaultDns.filter { !it.contains(":")} }
+                .ifEmpty { defaultDns.filter { !it.contains(":") } }
         }
 
         outboundBean?.settings?.let { wireguard ->
@@ -381,6 +397,88 @@ object CoreOutboundBuilder {
         return outboundBean
     }
 
+    private fun toOutboundMasque(profileItem: ProfileItem): OutboundBean? {
+        val outboundBean = createInitOutbound(EConfigType.MASQUE) ?: return null
+        profileItem.network = NetworkType.MASQUE.type
+        profileItem.security = AppConfig.TLS
+        profileItem.insecure = false
+        profileItem.alpn = profileItem.alpn?.trim()?.nullIfBlank() ?: "h3"
+
+        val rawAddresses = profileItem.localAddress
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.ifEmpty { null }
+            ?: listOf(AppConfig.MASQUE_LOCAL_ADDRESS_V4, AppConfig.MASQUE_LOCAL_ADDRESS_V6)
+
+        val addresses = if (MmkvManager.decodeSettingsBool(AppConfig.PREF_IPV6_ENABLED) == true) {
+            rawAddresses
+        } else {
+            val ipv4Addresses = rawAddresses.filter { !it.contains(":") }
+            ipv4Addresses.ifEmpty { listOf(AppConfig.MASQUE_LOCAL_ADDRESS_V4) }
+        }
+
+        val defaultDns = AppConfig.MASQUE_LOCAL_REMOTE_DNS.split(",").map { it.trim() }
+
+        val rawDNS = profileItem.remoteDNS
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.ifEmpty { null }
+            ?: defaultDns
+
+        val remotes = if (MmkvManager.decodeSettingsBool(AppConfig.PREF_IPV6_ENABLED) == true) {
+            rawDNS
+        } else {
+            rawDNS.filter { !it.contains(":") }
+                .ifEmpty { defaultDns.filter { !it.contains(":") } }
+        }
+
+        outboundBean.settings?.let { masque ->
+            masque.address = getServerAddress(profileItem)
+            masque.port = profileItem.serverPort.orEmpty().toInt()
+            masque.remoteDNS = remotes
+        }
+
+        val warp = if (!profileItem.secretKey.isNullOrBlank() || !profileItem.publicKey.isNullOrBlank()) {
+            OutboundBean.StreamSettingsBean.MasqueSettingsBean.WarpBean(
+                privateKey = profileItem.secretKey.orEmpty(),
+                publicKey = profileItem.publicKey.orEmpty(),
+                address = addresses
+            )
+        } else {
+            null
+        }
+        val sni = outboundBean.streamSettings?.let {
+            it.masqueSettings = OutboundBean.StreamSettingsBean.MasqueSettingsBean(
+                host = profileItem.host.nullIfBlank(),
+                path = profileItem.path.nullIfBlank(),
+                warp = warp
+            )
+            if (!profileItem.headers.isNullOrBlank()) {
+                try {
+                    val headers = JsonUtil.fromJson(profileItem.headers.orEmpty(), JsonObject::class.java)
+                    if (headers == null || headers.entrySet().any { !it.value.isJsonPrimitive || !it.value.asJsonPrimitive.isString }) {
+                        LogUtil.e(AppConfig.TAG, "Failed to build MASQUE outbound headers: expected a JSON object with string values")
+                        return null
+                    }
+                    it.masqueSettings?.headers = headers.entrySet().associate { entry -> entry.key to entry.value.asString }
+                } catch (_: Exception) {
+                    LogUtil.e(AppConfig.TAG, "Failed to build MASQUE outbound headers: invalid JSON")
+                    return null
+                }
+            }
+            populateTransportSettings(it, profileItem)
+        }
+
+        outboundBean.streamSettings?.let {
+            val tlsProfile = profileItem.copy(publicKey = null, fingerPrint = if (profileItem.alpn == "h2") profileItem.fingerPrint else null, echConfigList = null)
+            populateTlsSettings(it, tlsProfile, sni)
+        }
+
+        return outboundBean
+    }
+
     private fun createTcpHttpRequest(
         host: String?,
         path: String?
@@ -397,6 +495,53 @@ object CoreOutboundBuilder {
         request.path = path.orEmpty().split(",").map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("/") }
         return request
     }
+
+    /**
+     * Builds `xdriveSettings` from a profile.
+     *
+     * The extra JSON object may hold any XDriveConfig field (s3, template, xmux, timings...);
+     * the dedicated service, remote folder and secrets fields override it when set.
+     *
+     * @return the settings, or null when the extra JSON is not a valid XDriveConfig object.
+     */
+    fun buildXdriveSettings(profileItem: ProfileItem): OutboundBean.StreamSettingsBean.XdriveSettingsBean? {
+        val extra = profileItem.xdriveExtra?.nullIfBlank()
+        val settings = if (extra == null) {
+            OutboundBean.StreamSettingsBean.XdriveSettingsBean()
+        } else {
+            JsonUtil.fromJsonSafe(extra, OutboundBean.StreamSettingsBean.XdriveSettingsBean::class.java) ?: return null
+        }
+        profileItem.xdriveService?.nullIfBlank()?.let { settings.service = it.trim() }
+        // "Google Drive" is the deprecated spelling Xray-core still maps to "google-drive".
+        if (settings.service.isNullOrBlank() || settings.service == "Google Drive") {
+            settings.service = AppConfig.XDRIVE_SERVICE_GOOGLE_DRIVE
+        }
+        profileItem.path?.nullIfBlank()?.let { settings.remoteFolder = it.trim() }
+        profileItem.xdriveSecrets?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.ifEmpty { null }
+            ?.let { settings.secrets = it }
+        return settings
+    }
+
+    /**
+     * Mux settings for an xdrive outbound: always enabled, with the user's mux preferences
+     * coerced into the ranges Xray-core accepts for xdrive (no negative pool sizes, no "skip").
+     */
+    fun buildXdriveMux(
+        maxInnerConns: Int?,
+        xudpMaxInnerConns: Int?,
+        xudpProxyUDP443: String?,
+        maxReuseTimes: Int? = null,
+        xudpMaxReuseTimes: Int? = null,
+    ): OutboundBean.OutSettingsBean.MuxBean =
+        OutboundBean.OutSettingsBean.MuxBean(
+            maxInnerConns = maxInnerConns?.takeIf { it > 0 }
+                ?: AppConfig.DEFAULT_MUX_MAX_INNER_CONNS.toInt(),
+            xudpMaxInnerConns = xudpMaxInnerConns?.takeIf { it >= 0 }
+                ?: AppConfig.DEFAULT_MUX_XUDP_MAX_INNER_CONNS.toInt(),
+            xudpProxyUDP443 = xudpProxyUDP443?.takeIf { it == "reject" || it == "allow" },
+            maxReuseTimes = maxReuseTimes?.takeIf { it >= 0 },
+            xudpMaxReuseTimes = xudpMaxReuseTimes?.takeIf { it >= 0 },
+        )
 
     /**
      * Configures transport settings for an outbound connection.
@@ -445,6 +590,22 @@ object CoreOutboundBuilder {
                 streamSettings.kcpSettings = kcpSetting
                 val udpMaskList =
                     mutableListOf<OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean>()
+                if (seed.isNullOrEmpty()) {
+                    udpMaskList.add(
+                        OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean(
+                            type = "mkcp-legacy"
+                        )
+                    )
+                } else {
+                    udpMaskList.add(
+                        OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean(
+                            type = "mkcp-legacy",
+                            settings = OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean.MaskSettingsBean(
+                                value = seed
+                            )
+                        )
+                    )
+                }
                 if (!headerType.isNullOrEmpty() && headerType != "none") {
                     val kcpHeaderType = when {
                         headerType == "wechat-video" -> "wechat"
@@ -465,23 +626,6 @@ object CoreOutboundBuilder {
                         )
                     )
                 }
-                if (seed.isNullOrEmpty()) {
-                    udpMaskList.add(
-                        OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean(
-                            type = "mkcp-legacy"
-                        )
-                    )
-                } else {
-                    udpMaskList.add(
-                        OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean(
-                            type = "mkcp-legacy",
-                            settings = OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean.MaskSettingsBean(
-                                value = seed
-                            )
-                        )
-                    )
-                }
-                udpMaskList.reverse()
                 streamSettings.finalmask = OutboundBean.StreamSettingsBean.FinalMaskBean(
                     udp = udpMaskList.toList()
                 )
@@ -511,6 +655,13 @@ object CoreOutboundBuilder {
                 xhttpSetting.mode = xhttpMode
                 xhttpSetting.extra = JsonUtil.parseString(xhttpExtra)
                 streamSettings.xhttpSettings = xhttpSetting
+            }
+
+            NetworkType.XDRIVE.type -> {
+                streamSettings.xdriveSettings = buildXdriveSettings(profileItem)
+                if (streamSettings.xdriveSettings == null) {
+                    LogUtil.e(AppConfig.TAG, "Failed to build xdrive settings: extra is not a valid XDriveConfig JSON object")
+                }
             }
 
             NetworkType.H2.type, NetworkType.HTTP.type -> {
@@ -551,8 +702,29 @@ object CoreOutboundBuilder {
                     brutalDown = profileItem.bandwidthDown?.nullIfBlank(),
                 )
                 quicParams.congestion = if (quicParams.brutalUp != null || quicParams.brutalDown != null) "brutal" else null
+                val hyUdpFinalmasks = mutableListOf<OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean>()
+                if (profileItem.obfsPassword.isNotNullEmpty() && !profileItem.obfs.equals("none", ignoreCase = true)) {
+                    val isGecko = profileItem.isGeckoObfs()
+                    val packetSize = if (isGecko) {
+                        val min = profileItem.minPacketSize?.toIntOrNull() ?: 512
+                        val max = profileItem.maxPacketSize?.toIntOrNull() ?: 1200
+                        "$min-$max"
+                    } else {
+                        null
+                    }
+                    hyUdpFinalmasks.add(
+                        OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean(
+                            type = "salamander",
+                            settings = OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean.MaskSettingsBean(
+                                password = profileItem.obfsPassword,
+                                packetSize = packetSize
+                            )
+                        )
+                    )
+                }
                 if (profileItem.portHopping.isNotNullEmpty()) {
                     val rawInterval = profileItem.portHoppingInterval?.trim().nullIfBlank()
+                        ?: MmkvManager.decodeSettingsString(AppConfig.PREF_HYSTERIA_PORT_HOPPING_INTERVAL)?.trim().nullIfBlank()
                     val interval = if (rawInterval == null) {
                         "30"
                     } else {
@@ -580,24 +752,21 @@ object CoreOutboundBuilder {
                             }
                         }
                     }
-                    quicParams.udpHop = OutboundBean.StreamSettingsBean.FinalMaskBean.QuicParamsBean.UdpHopBean(
-                        ports = profileItem.portHopping,
-                        interval = interval
-                    )
-                }
-                val finalmask = OutboundBean.StreamSettingsBean.FinalMaskBean(
-                    quicParams = quicParams
-                )
-                if (profileItem.obfsPassword.isNotNullEmpty()) {
-                    finalmask.udp = listOf(
+                    hyUdpFinalmasks.add(
                         OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean(
-                            type = "salamander",
+                            type = "udphop",
                             settings = OutboundBean.StreamSettingsBean.FinalMaskBean.MaskBean.MaskSettingsBean(
-                                password = profileItem.obfsPassword.orEmpty()
+                                mode = "intervallocal,intervalremote",
+                                interval = interval,
+                                remotePorts = profileItem.portHopping,
                             )
                         )
                     )
                 }
+                val finalmask = OutboundBean.StreamSettingsBean.FinalMaskBean(
+                    udp = hyUdpFinalmasks.toList(),
+                    quicParams = quicParams,
+                )
                 streamSettings.hysteriaSettings = hysteriaSetting
                 streamSettings.finalmask = finalmask
             }

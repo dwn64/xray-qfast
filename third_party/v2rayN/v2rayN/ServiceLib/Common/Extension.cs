@@ -20,6 +20,11 @@ public static class Extension
         return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 
+    public static List<T>? NullIfEmpty<T>(this List<T>? list)
+    {
+        return list?.Count > 0 ? list : null;
+    }
+
     public static bool BeginWithAny(this string s, IEnumerable<char> chars)
     {
         if (s.IsNullOrEmpty())
@@ -86,6 +91,16 @@ public static class Extension
         return source.Concat(new[] { string.Empty }).ToList();
     }
 
+    public static bool IsSubscription(this SubItem item)
+    {
+        return item.SubItemType == ESubItemType.Subscription && item.Url.IsNotEmpty();
+    }
+
+    public static bool IsSubscriptionAutoUpdate(this SubItem item)
+    {
+        return item.IsSubscription() && item.AutoUpdateInterval > 0;
+    }
+
     public static bool IsGroupType(this EConfigType configType)
     {
         return configType is EConfigType.PolicyGroup or EConfigType.ProxyChain;
@@ -143,7 +158,7 @@ public static class Extension
         [CallerFilePath] string filePath = "",
         [CallerLineNumber] int lineNumber = 0)
     {
-        return Signal.Defer(() => interaction.Handle(input))
+        return Signal.Defer(() => interaction.WhenHandled(input))
             .Catch<TOutput, UnhandledInteractionException<TInput, TOutput>>(ex =>
             {
                 Logging.SaveLog($"Unhandled interaction exception in {memberName} at {filePath}:{lineNumber}", ex);

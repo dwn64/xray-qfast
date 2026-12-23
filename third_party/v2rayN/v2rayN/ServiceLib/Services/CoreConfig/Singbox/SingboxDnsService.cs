@@ -3,7 +3,7 @@ namespace ServiceLib.Services.CoreConfig;
 public partial class CoreConfigSingboxService
 {
     private SimpleDNSItem ResolveSimpleDnsItem() =>
-        context.SimpleDnsItem ?? _config.SimpleDNSItem ?? ConfigHandler.InitBuiltinSimpleDNS();
+        context.SimpleDnsItem ?? _config.SimpleDNSItem ?? ConfigDbHandler.InitBuiltinSimpleDNS();
 
     private void GenDns()
     {
@@ -64,9 +64,7 @@ public partial class CoreConfigSingboxService
         };
         if (simpleDnsItem.AddCommonHosts == true)
         {
-            hostsDns.predefined = Global.PredefinedHosts.ToDictionary(
-                kvp => kvp.Key,
-                kvp => new List<string>(kvp.Value));
+            hostsDns.predefined = Global.PredefinedHosts.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToList());
         }
 
         if (simpleDnsItem.UseSystemHosts == true)
@@ -136,16 +134,21 @@ public partial class CoreConfigSingboxService
                 type = "fakeip",
                 inet4_range = fakeipRange,
             };
+            if (simpleDnsItem.FakeIPv6 == true && simpleDnsItem.BlockAAAAQuery != true)
+            {
+                if (!FakeIPUtils.TryParseIPv6Range(simpleDnsItem.FakeIPv6Range, out var range6, out _))
+                {
+                    throw new ArgumentException("Invalid IPv6 FakeIP range.");
+                }
+                fakeip.inet6_range = range6;
+            }
             _coreConfig.dns.servers.Add(fakeip);
         }
     }
 
     private Server4Sbox GenBootstrapDns()
     {
-        var rawBootstrap = (ResolveSimpleDnsItem().BootstrapDNS ?? Global.DomainPureIPDNSAddress.First())
-            .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-            .FirstOrDefault() ?? Global.DomainPureIPDNSAddress.First();
-        var finalDns = ParseDnsAddress(rawBootstrap) ?? ParseDnsAddress(Global.DomainPureIPDNSAddress.First())!;
+        var finalDns = ParseDnsAddresses(ResolveSimpleDnsItem().BootstrapDNS, Global.DomainPureIPDNSAddress.First()).First();
         finalDns.tag = Global.SingboxLocalDNSTag;
         _coreConfig.dns ??= new Dns4Sbox();
         _coreConfig.dns.servers ??= [];
@@ -542,6 +545,7 @@ public partial class CoreConfigSingboxService
         _coreConfig.route.default_domain_resolver = new()
         {
             server = Global.SingboxDirectDNSTag,
+            strategy = GetDefaultDomainResolverStrategy(),
         };
     }
 
@@ -630,19 +634,16 @@ public partial class CoreConfigSingboxService
 
     private static List<Server4Sbox> ParseDnsAddresses(string? addresses, string defaultAddresses)
     {
-        var servers = new List<Server4Sbox>();
-        var addressList = Utils.String2List(addresses)?.ToList();
-        if (addressList is { Count: > 0 })
-        {
-            servers.AddRange(addressList.Select(ParseDnsAddress).Where(s => s != null)!);
-        }
+        var servers = (Utils.String2List(addresses) ?? [])
+            .Select(ParseDnsAddress)
+            .OfType<Server4Sbox>()
+            .ToList();
         if (servers.Count == 0)
         {
-            var fallbackList = Utils.String2List(defaultAddresses)?.ToList();
-            if (fallbackList is { Count: > 0 })
-            {
-                servers.AddRange(fallbackList.Select(ParseDnsAddress).Where(s => s != null)!);
-            }
+            servers = (Utils.String2List(defaultAddresses) ?? [])
+                .Select(ParseDnsAddress)
+                .OfType<Server4Sbox>()
+                .ToList();
         }
         return servers;
     }
@@ -704,23 +705,18 @@ public partial class CoreConfigSingboxService
     private bool UseDirectDns()
     {
         var routing = context.RoutingItem;
-        var useDirectDns = false;
         if (routing == null)
         {
-            return useDirectDns;
+            return false;
         }
         var rules = JsonUtils.Deserialize<List<RulesItem>>(routing.RuleSet) ?? [];
 
-        if (rules?.LastOrDefault() is not { OutboundTag: Global.DirectTag } lastRule)
+        var lastRule = rules.LastOrDefault(it => it.Enabled && it.RuleType != ERuleType.DNS);
+        if (RoutingRuleUtils.IsCatchAllRule(lastRule))
         {
-            return useDirectDns;
+            return lastRule?.OutboundTag == Global.DirectTag;
         }
-        var noDomain = lastRule.Domain == null || lastRule.Domain.Count == 0;
-        var noProcess = lastRule.Process == null || lastRule.Process.Count == 0;
-        var isAnyIp = lastRule.Ip == null || lastRule.Ip.Count == 0 || lastRule.Ip.Contains("0.0.0.0/0");
-        var isAnyPort = string.IsNullOrEmpty(lastRule.Port) || lastRule.Port == "0-65535";
-        var isAnyNetwork = string.IsNullOrEmpty(lastRule.Network) || lastRule.Network == "tcp,udp";
-        useDirectDns = noDomain && noProcess && isAnyIp && isAnyPort && isAnyNetwork;
-        return useDirectDns;
+
+        return RoutingRuleUtils.GetFinalOutboundTag(routing) == Global.DirectTag;
     }
 }

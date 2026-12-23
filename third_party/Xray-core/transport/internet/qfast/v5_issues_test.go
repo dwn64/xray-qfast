@@ -209,7 +209,7 @@ func TestIssue35_ListenerCloseRetiresActiveConnStatsAtomically(t *testing.T) {
 	}
 	l := &Listener{
 		config:    cfg,
-		addConn:   func(stat.Connection) {},
+		addConn:   func(context.Context, stat.Connection) {},
 		rawConn:   lnRaw,
 		tr:        tr,
 		listener:  qln,

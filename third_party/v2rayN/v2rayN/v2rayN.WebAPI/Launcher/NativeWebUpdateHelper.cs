@@ -1,9 +1,8 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using ServiceLib.Common;
+using v2rayN.WebAPI.Configuration;
 using v2rayN.WebAPI.Services;
 
 namespace v2rayN.WebAPI.Launcher;
@@ -35,7 +34,6 @@ internal sealed record WebUpdateProgressState(
 internal static class NativeWebUpdateHelper
 {
     private static readonly TimeSpan OwnerReleaseTimeout = TimeSpan.FromSeconds(45);
-    private static readonly TimeSpan HealthTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(200);
     private static readonly TimeSpan FileReplaceRetryWindow = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan FileReplaceRetryDelay = TimeSpan.FromMilliseconds(250);
@@ -56,6 +54,16 @@ internal static class NativeWebUpdateHelper
 
     private static async Task<int> RunCoreAsync(string planPath)
     {
+        TimeSpan healthTimeout;
+        try
+        {
+            healthTimeout = new CoreStartupBudget(Environment.GetEnvironmentVariable(CoreStartupBudget.Key)).UpdateHealth;
+        }
+        catch (ArgumentException exception)
+        {
+            Console.Error.WriteLine(exception.Message);
+            return 2;
+        }
         NativeWebUpdatePlan? plan = null;
         try
         {
@@ -77,9 +85,16 @@ internal static class NativeWebUpdateHelper
                     WriteProgress(plan, new WebUpdateProgressState("rolling-back", false, false, plan.ExpectedVersion,
                         "The update could not be prepared; restarting the unchanged application."));
                     using var oldProcess = StartWebInstance(plan);
-                    previousRestarted = await WaitForExpectedHealthAsync(plan, oldProcess, plan.PreviousVersion, HealthTimeout);
-                    if (!previousRestarted) StopOwnedProcess(oldProcess, plan.InstanceLockPath);
-                    if (previousRestarted) DeleteRuntimeIntent(plan.RuntimeIntentPath);
+                    previousRestarted = await WaitForExpectedHealthAsync(plan, oldProcess, plan.PreviousVersion, healthTimeout);
+                    if (!previousRestarted)
+                    {
+                        StopOwnedProcess(oldProcess, plan.InstanceLockPath);
+                    }
+
+                    if (previousRestarted)
+                    {
+                        DeleteRuntimeIntent(plan.RuntimeIntentPath);
+                    }
                 }
                 catch (Exception restartException)
                 {
@@ -149,8 +164,12 @@ internal static class NativeWebUpdateHelper
                 async () =>
                 {
                     replacementProcess = StartWebInstance(plan);
-                    var healthy = await WaitForExpectedHealthAsync(plan, replacementProcess, plan.ExpectedVersion, HealthTimeout);
-                    if (!healthy) StopOwnedProcess(replacementProcess, plan.InstanceLockPath);
+                    var healthy = await WaitForExpectedHealthAsync(plan, replacementProcess, plan.ExpectedVersion, healthTimeout);
+                    if (!healthy)
+                    {
+                        StopOwnedProcess(replacementProcess, plan.InstanceLockPath);
+                    }
+
                     return healthy;
                 },
                 () =>
@@ -162,8 +181,12 @@ internal static class NativeWebUpdateHelper
                 async () =>
                 {
                     replacementProcess = StartWebInstance(plan);
-                    var healthy = await WaitForExpectedHealthAsync(plan, replacementProcess, plan.PreviousVersion, HealthTimeout);
-                    if (!healthy) StopOwnedProcess(replacementProcess, plan.InstanceLockPath);
+                    var healthy = await WaitForExpectedHealthAsync(plan, replacementProcess, plan.PreviousVersion, healthTimeout);
+                    if (!healthy)
+                    {
+                        StopOwnedProcess(replacementProcess, plan.InstanceLockPath);
+                    }
+
                     return healthy;
                 },
                 phase => WriteProgress(plan, new WebUpdateProgressState(phase, false, false, plan.ExpectedVersion, null)),
@@ -175,7 +198,10 @@ internal static class NativeWebUpdateHelper
                 });
 
             if (transaction.Success || transaction.RollbackSucceeded)
+            {
                 DeleteRuntimeIntent(plan.RuntimeIntentPath);
+            }
+
             WriteProgress(plan, new WebUpdateProgressState(
                 transaction.Success ? "completed" : "failed",
                 true,
@@ -200,7 +226,7 @@ internal static class NativeWebUpdateHelper
                 {
                     RestorePreviousApp(plan);
                     var restoredProcess = StartWebInstance(plan);
-                    rollbackSucceeded = await WaitForExpectedHealthAsync(plan, restoredProcess, plan.PreviousVersion, HealthTimeout);
+                    rollbackSucceeded = await WaitForExpectedHealthAsync(plan, restoredProcess, plan.PreviousVersion, healthTimeout);
                     if (rollbackSucceeded)
                     {
                         DeleteRuntimeIntent(plan.RuntimeIntentPath);
@@ -217,8 +243,11 @@ internal static class NativeWebUpdateHelper
                 try
                 {
                     var restoredProcess = StartWebInstance(plan);
-                    rollbackSucceeded = await WaitForExpectedHealthAsync(plan, restoredProcess, plan.PreviousVersion, HealthTimeout);
-                    if (rollbackSucceeded) DeleteRuntimeIntent(plan.RuntimeIntentPath);
+                    rollbackSucceeded = await WaitForExpectedHealthAsync(plan, restoredProcess, plan.PreviousVersion, healthTimeout);
+                    if (rollbackSucceeded)
+                    {
+                        DeleteRuntimeIntent(plan.RuntimeIntentPath);
+                    }
                 }
                 catch (Exception restartException)
                 {
@@ -274,7 +303,10 @@ internal static class NativeWebUpdateHelper
     internal static string CreateIsolatedHelperExecutable(string executable)
     {
         if (new FileInfo(executable).LinkTarget is not null)
+        {
             throw new InvalidDataException("The native update helper cannot be copied from a symlink.");
+        }
+
         var extension = OperatingSystem.IsWindows() ? ".exe" : string.Empty;
         var helperPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(executable))!,
             $"{IsolatedHelperPrefix}{Guid.NewGuid():N}{extension}");
@@ -282,7 +314,10 @@ internal static class NativeWebUpdateHelper
         {
             File.Copy(executable, helperPath, overwrite: false);
             if (OperatingSystem.IsLinux())
+            {
                 File.SetUnixFileMode(helperPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+
             return helperPath;
         }
         catch
@@ -294,7 +329,11 @@ internal static class NativeWebUpdateHelper
 
     internal static bool IsUpdateHelperExecutableName(string name)
     {
-        if (name is "v2rayN.WebAPI" or "v2rayN.WebAPI.exe") return true;
+        if (name is "v2rayN.WebAPI" or "v2rayN.WebAPI.exe")
+        {
+            return true;
+        }
+
         return IsIsolatedHelperExecutableName(name);
     }
 
@@ -415,7 +454,8 @@ internal static class NativeWebUpdateHelper
             throw new InvalidDataException("The staged executable identity does not match the verified update plan.");
         }
         var writableProbe = Path.Combine(install, $".v2rayn-WebAPI-helper-write-probe-{Guid.NewGuid():N}");
-        using (new FileStream(writableProbe, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        using (new FileStream(writableProbe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        { }
         File.Delete(writableProbe);
         if (new DirectoryInfo(install).LinkTarget is not null
             || new FileInfo(Path.Combine(install, executableName)).LinkTarget is not null)
@@ -513,13 +553,19 @@ internal static class NativeWebUpdateHelper
         var executableName = WebUpdatePackageStager.ExecutableNameForRid(plan.Rid);
         Directory.CreateDirectory(plan.BackupDirectory);
         if (new FileInfo(Path.Combine(plan.InstallDirectory, executableName)).LinkTarget is not null)
+        {
             throw new InvalidDataException("The installed Web executable is a symlink and cannot be transactionally replaced.");
+        }
+
         File.Copy(Path.Combine(plan.InstallDirectory, executableName), Path.Combine(plan.BackupDirectory, executableName));
         var oldIdentity = Path.Combine(plan.InstallDirectory, "v2rayN.WebAPI.build.json");
         if (File.Exists(oldIdentity))
         {
             if (new FileInfo(oldIdentity).LinkTarget is not null)
+            {
                 throw new InvalidDataException("The installed Web build identity is a symlink.");
+            }
+
             File.Copy(oldIdentity, Path.Combine(plan.BackupDirectory, "v2rayN.WebAPI.build.json"));
         }
     }
@@ -546,7 +592,10 @@ internal static class NativeWebUpdateHelper
         var install = plan.InstallDirectory;
         var backup = plan.BackupDirectory;
         var executableName = WebUpdatePackageStager.ExecutableNameForRid(plan.Rid);
-        if (!Directory.Exists(backup)) throw new DirectoryNotFoundException("The previous Web application backup is missing.");
+        if (!Directory.Exists(backup))
+        {
+            throw new DirectoryNotFoundException("The previous Web application backup is missing.");
+        }
 
         var previousIdentity = Path.Combine(backup, "v2rayN.WebAPI.build.json");
         var restoredExecutable = Path.Combine(install, $".v2rayn-WebAPI-restore-{Guid.NewGuid():N}{Path.GetExtension(executableName)}");
@@ -596,7 +645,7 @@ internal static class NativeWebUpdateHelper
         ProcessStartInfo startInfo;
         if (OperatingSystem.IsLinux())
         {
-            var setsid = LinuxXdgBrowserOpener.FindExecutable("setsid")
+            var setsid = ExecutableLocator.Find("setsid")
                 ?? throw new InvalidOperationException("The setsid executable is required for a detached native Web restart.");
             startInfo = new ProcessStartInfo
             {
@@ -622,7 +671,11 @@ internal static class NativeWebUpdateHelper
         {
             throw new PlatformNotSupportedException("Native Web self-update is supported on Linux and Windows x64.");
         }
-        foreach (var argument in plan.HostArguments) startInfo.ArgumentList.Add(argument);
+        foreach (var argument in plan.HostArguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
         return Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start the updated Web application.");
     }
 
@@ -634,11 +687,11 @@ internal static class NativeWebUpdateHelper
     {
         var healthProbe = new HttpWebHealthProbe();
         var healthUri = new Uri(plan.HealthUri);
-        var deadline = DateTimeOffset.UtcNow + timeout;
+        var elapsed = Stopwatch.StartNew();
         int? lastOwnerProcessId = null;
         var lastHealth = new WebHealthProbeResult(false, null);
         var lastRuntimeIntentSatisfied = false;
-        while (DateTimeOffset.UtcNow < deadline)
+        while (elapsed.Elapsed < timeout)
         {
             if (WebInstanceLock.IsHeld(plan.InstanceLockPath))
             {
@@ -679,7 +732,11 @@ internal static class NativeWebUpdateHelper
     {
         try
         {
-            if (!File.Exists(intentPath)) return false;
+            if (!File.Exists(intentPath))
+            {
+                return false;
+            }
+
             var intent = JsonSerializer.Deserialize<RuntimeRestartIntent>(File.ReadAllText(intentPath), JsonOptions);
             return intent is not null && NativeWebUpdateWorkflow.RuntimeIntentIsSatisfied(intent, health);
         }
@@ -694,7 +751,11 @@ internal static class NativeWebUpdateHelper
         var deadline = DateTimeOffset.UtcNow + timeout;
         while (DateTimeOffset.UtcNow < deadline)
         {
-            if (!WebInstanceLock.IsHeld(lockPath)) return true;
+            if (!WebInstanceLock.IsHeld(lockPath))
+            {
+                return true;
+            }
+
             await Task.Delay(PollInterval);
         }
         return !WebInstanceLock.IsHeld(lockPath);
@@ -702,7 +763,11 @@ internal static class NativeWebUpdateHelper
 
     private static Process? CaptureWindowsOwnerProcess(NativeWebUpdatePlan plan)
     {
-        if (!OperatingSystem.IsWindows() || !WebInstanceLock.IsHeld(plan.InstanceLockPath)) return null;
+        if (!OperatingSystem.IsWindows() || !WebInstanceLock.IsHeld(plan.InstanceLockPath))
+        {
+            return null;
+        }
+
         var ownerProcessId = WebInstanceLock.ReadOwnerProcessId(plan.InstanceLockPath)
             ?? throw new InvalidDataException("The running Windows Web process identity could not be read from its instance lock.");
         try
@@ -722,7 +787,10 @@ internal static class NativeWebUpdateHelper
         {
             try
             {
-                if (process.HasExited) return true;
+                if (process.HasExited)
+                {
+                    return true;
+                }
             }
             catch (InvalidOperationException)
             {
@@ -730,16 +798,25 @@ internal static class NativeWebUpdateHelper
             }
             await Task.Delay(PollInterval);
         }
-        try { return process.HasExited; }
+        try
+        { return process.HasExited; }
         catch (InvalidOperationException) { return true; }
     }
 
     private static void StopOwnedProcess(Process? process, string lockPath)
     {
-        if (process is null) return;
+        if (process is null)
+        {
+            return;
+        }
+
         try
         {
-            if (process.HasExited) return;
+            if (process.HasExited)
+            {
+                return;
+            }
+
             if (WebInstanceLock.ReadOwnerProcessId(lockPath) == process.Id)
             {
                 process.Kill(entireProcessTree: true);
@@ -766,16 +843,24 @@ internal static class NativeWebUpdateHelper
     private static void EnsureNoLinks(string directory)
     {
         if (new DirectoryInfo(directory).LinkTarget is not null)
+        {
             throw new InvalidDataException("The staged update directory is a symlink.");
+        }
+
         foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly))
         {
             if (new FileInfo(file).LinkTarget is not null)
+            {
                 throw new InvalidDataException("The staged Web update contains a symbolic link.");
+            }
         }
         foreach (var childDirectory in Directory.EnumerateDirectories(directory, "*", SearchOption.TopDirectoryOnly))
         {
             if (new DirectoryInfo(childDirectory).LinkTarget is not null)
+            {
                 throw new InvalidDataException("The staged Web update contains a symbolic link.");
+            }
+
             EnsureNoLinks(childDirectory);
         }
     }
@@ -800,7 +885,10 @@ internal static class NativeWebUpdateHelper
     {
         try
         {
-            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -812,7 +900,10 @@ internal static class NativeWebUpdateHelper
     {
         try
         {
-            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

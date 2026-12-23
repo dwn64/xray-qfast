@@ -7,11 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/internal/quicpsk"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/qfast/congestion/adaptive"
@@ -74,7 +72,6 @@ func (r *reorderSyncer) hooks(
 
 type client struct {
 	mu           sync.Mutex
-	instance     *core.Instance
 	forced       bool
 	dest         net.Destination
 	psk          string
@@ -246,6 +243,108 @@ type dialerKey struct {
 	psk    string
 }
 
+type dialer struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	settings *internet.MemoryStreamConfig
+
+	mu      sync.RWMutex
+	closed  bool
+	clients map[dialerKey]*client
+}
+
+// NewDialer constructs a stateful QFast transport dialer bound to an outbound's stream settings.
+func NewDialer(ctx context.Context, streamSettings *internet.MemoryStreamConfig) (internet.Dialer, error) {
+	dialCtx, cancel := context.WithCancel(ctx)
+	d := &dialer{
+		ctx:      dialCtx,
+		cancel:   cancel,
+		settings: streamSettings,
+		clients:  make(map[dialerKey]*client),
+	}
+	go d.cleanLoop()
+	return d, nil
+}
+
+func (d *dialer) cleanLoop() {
+	ticker := time.NewTicker(idleCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-ticker.C:
+			d.mu.RLock()
+			clients := make([]*client, 0, len(d.clients))
+			for _, c := range d.clients {
+				clients = append(clients, c)
+			}
+			d.mu.RUnlock()
+			for _, c := range clients {
+				c.clean(false)
+			}
+		}
+	}
+}
+
+func (d *dialer) Close() error {
+	d.cancel()
+	d.mu.Lock()
+	d.closed = true
+	clients := d.clients
+	d.clients = nil
+	d.mu.Unlock()
+	for _, c := range clients {
+		c.clean(true)
+	}
+	return nil
+}
+
+func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	cfg, psk := resolveConfigAndPSK(ctx, d.settings)
+	if psk == "" {
+		return nil, errors.New("qfast: psk is required")
+	}
+	dest.Network = net.Network_UDP
+	key := dialerKey{dest: dest, stream: d.settings, psk: psk}
+
+	d.mu.RLock()
+	if err := d.ctx.Err(); err != nil {
+		d.mu.RUnlock()
+		return nil, err
+	}
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, errors.New("qfast: dialer closed")
+	}
+	c := d.clients[key]
+	d.mu.RUnlock()
+
+	if c == nil {
+		d.mu.Lock()
+		if err := d.ctx.Err(); err != nil {
+			d.mu.Unlock()
+			return nil, err
+		}
+		if d.closed {
+			d.mu.Unlock()
+			return nil, errors.New("qfast: dialer closed")
+		}
+		if c = d.clients[key]; c == nil {
+			c = &client{
+				dest: dest, psk: psk,
+				config: cfg, socketConfig: d.settings.SocketSettings,
+			}
+			d.clients[key] = c
+		}
+		d.mu.Unlock()
+	}
+	if DatagramFromContext(ctx) {
+		return c.openUDP(ctx)
+	}
+	return c.openTCP(ctx)
+}
+
 var (
 	mgrOnce sync.Once
 	mgrMu   sync.RWMutex
@@ -255,19 +354,13 @@ var (
 func cleanClientsLoop() {
 	for range time.NewTicker(idleCleanupInterval).C {
 		mgrMu.RLock()
-		keys, clients := make([]dialerKey, 0, len(mgrMap)), make([]*client, 0, len(mgrMap))
-		for k, c := range mgrMap {
-			keys, clients = append(keys, k), append(clients, c)
+		clients := make([]*client, 0, len(mgrMap))
+		for _, c := range mgrMap {
+			clients = append(clients, c)
 		}
 		mgrMu.RUnlock()
-		for i, c := range clients {
-			force := c.instance != nil && !c.instance.IsRunning()
-			c.clean(force)
-			if force {
-				mgrMu.Lock()
-				delete(mgrMap, keys[i])
-				mgrMu.Unlock()
-			}
+		for _, c := range clients {
+			c.clean(false)
 		}
 	}
 }
@@ -293,7 +386,7 @@ func Dial(
 		mgrMu.Lock()
 		if c = mgrMap[key]; c == nil {
 			c = &client{
-				instance: core.FromContext(ctx), dest: dest, psk: psk,
+				dest: dest, psk: psk,
 				config: cfg, socketConfig: streamSettings.SocketSettings,
 			}
 			mgrMap[key] = c
@@ -304,8 +397,4 @@ func Dial(
 		return c.openUDP(ctx)
 	}
 	return c.openTCP(ctx)
-}
-
-func init() {
-	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
 }

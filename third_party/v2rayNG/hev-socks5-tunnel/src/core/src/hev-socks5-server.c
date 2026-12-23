@@ -7,8 +7,9 @@
  ============================================================================
  */
 
+#include <errno.h>
 #include <string.h>
-#include <unistd.h>
+#include <hev-sys.h>
 
 #include <hev-task.h>
 #include <hev-task-io.h>
@@ -369,7 +370,7 @@ hev_socks5_server_connect (HevSocks5Server *self, struct sockaddr_in6 *addr)
     if (res < 0) {
         LOG_W ("%p socks5 server bind", self);
         hev_task_del_fd (hev_task_self (), fd);
-        close (fd);
+        hev_task_io_close (fd);
         return -1;
     }
 
@@ -381,7 +382,7 @@ hev_socks5_server_connect (HevSocks5Server *self, struct sockaddr_in6 *addr)
     if (res < 0) {
         LOG_I ("%p socks5 server connect", self);
         hev_task_del_fd (hev_task_self (), fd);
-        close (fd);
+        hev_task_io_close (fd);
         return -1;
     }
 
@@ -394,9 +395,44 @@ hev_socks5_server_connect (HevSocks5Server *self, struct sockaddr_in6 *addr)
 }
 
 static int
+hev_socks5_server_addr_is_any (struct sockaddr_in6 *addr)
+{
+    if (!IN6_IS_ADDR_V4MAPPED (&addr->sin6_addr))
+        return !memcmp (&addr->sin6_addr, &in6addr_any, 16);
+
+    return !memcmp (&addr->sin6_addr.s6_addr[12], &in6addr_any, 4);
+}
+
+static int
+hev_socks5_server_udp_peer (HevSocks5Server *self, struct sockaddr_in6 *addr)
+{
+    struct sockaddr_in6 peer;
+    socklen_t alen;
+    int res;
+
+    if (!hev_socks5_server_addr_is_any (addr))
+        return 0;
+
+    alen = sizeof (struct sockaddr_in6);
+    res = hev_task_io_socket_getpeername (HEV_SOCKS5 (self)->fd,
+                                          (struct sockaddr *)&peer, &alen);
+    if (res < 0) {
+        LOG_W ("%p socks5 server tcp peer name", self);
+        return -1;
+    }
+
+    peer.sin6_port = addr->sin6_port;
+    *addr = peer;
+
+    return 0;
+}
+
+static int
 hev_socks5_server_bind (HevSocks5Server *self, struct sockaddr_in6 *addr)
 {
     HevSocks5ServerClass *sskptr = HEV_OBJECT_GET_CLASS (self);
+    struct sockaddr_in6 local;
+    socklen_t alen;
     int one = 1;
     int res;
     int fd;
@@ -414,57 +450,95 @@ hev_socks5_server_bind (HevSocks5Server *self, struct sockaddr_in6 *addr)
     if (!addr)
         return 0;
 
+    res = hev_socks5_server_udp_peer (self, addr);
+    if (res < 0)
+        return -1;
+
+    alen = sizeof (struct sockaddr_in6);
+    res = hev_task_io_socket_getsockname (HEV_SOCKS5 (self)->fd,
+                                          (struct sockaddr *)&local, &alen);
+    if (res < 0) {
+        LOG_W ("%p socks5 server tcp socket name", self);
+        return -1;
+    }
+
+    local.sin6_port = 0;
+
     fd = hev_socks5_socket (SOCK_DGRAM);
     if (fd < 0) {
         LOG_E ("%p socks5 server socket dgram", self);
         return -1;
     }
 
-    res = setsockopt (fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof (one));
+    res = hev_task_io_socket_setsockopt (fd, SOL_SOCKET, SO_REUSEADDR, &one,
+                                         sizeof (one));
     if (res < 0) {
         LOG_W ("%p socks5 server socket reuse", self);
         hev_task_del_fd (hev_task_self (), fd);
-        close (fd);
+        hev_task_io_close (fd);
         return -1;
     }
 
-    res = sskptr->binder (self, fd, addr);
+    res = sskptr->binder (self, fd, addr, &local);
     if (res < 0) {
         LOG_W ("%p socks5 server bind", self);
         hev_task_del_fd (hev_task_self (), fd);
-        close (fd);
+        hev_task_io_close (fd);
         return -1;
     }
+
+    *addr = local;
 
     self->fds[1] = fd;
 
     return 0;
 }
 
+static void
+hev_socks5_server_udp_drain (int fd)
+{
+    char buf;
+
+    for (;;) {
+        ssize_t res;
+
+        res = hev_task_io_socket_recv (fd, &buf, sizeof (buf), MSG_DONTWAIT,
+                                       NULL, NULL);
+        if (res < 0 && errno != EMSGSIZE)
+            break;
+    }
+}
+
 static int
 hev_socks5_server_udp_bind (HevSocks5Server *self, int sock,
-                            struct sockaddr_in6 *src)
+                            const struct sockaddr_in6 *client,
+                            struct sockaddr_in6 *local)
 {
-    socklen_t alen;
+    socklen_t len;
     int res;
 
     LOG_D ("%p socks5 server udp bind", self);
 
-    alen = sizeof (struct sockaddr_in6);
-    res = getsockname (HEV_SOCKS5 (self)->fd, (struct sockaddr *)src, &alen);
-    if (res < 0) {
-        LOG_W ("%p socks5 server tcp socket name", self);
-        return -1;
-    }
-
-    src->sin6_port = 0;
-    res = bind (sock, (struct sockaddr *)src, alen);
+    res = hev_task_io_socket_bind (sock, (struct sockaddr *)local,
+                                   sizeof (struct sockaddr_in6));
     if (res < 0) {
         LOG_W ("%p socks5 server socket bind", self);
         return -1;
     }
 
-    res = getsockname (sock, (struct sockaddr *)src, &alen);
+    res = hev_task_io_socket_connect (sock, (struct sockaddr *)client,
+                                      sizeof (struct sockaddr_in6),
+                                      task_io_yielder, self);
+    if (res < 0) {
+        LOG_W ("%p socks5 server socket connect", self);
+        return -1;
+    }
+
+    hev_socks5_server_udp_drain (sock);
+    HEV_SOCKS5 (self)->udp_associated = !!client->sin6_port;
+
+    len = sizeof (struct sockaddr_in6);
+    res = hev_task_io_socket_getsockname (sock, (struct sockaddr *)local, &len);
     if (res < 0) {
         LOG_W ("%p socks5 server udp socket name", self);
         return -1;
@@ -533,8 +607,6 @@ hev_socks5_server_handshake (HevSocks5Server *self)
 static int
 hev_socks5_server_service (HevSocks5Server *self)
 {
-    int timeout;
-
     LOG_D ("%p socks5 server service", self);
 
     switch (HEV_SOCKS5 (self)->type) {
@@ -543,8 +615,6 @@ hev_socks5_server_service (HevSocks5Server *self)
         break;
     case HEV_SOCKS5_TYPE_UDP_IN_UDP:
     case HEV_SOCKS5_TYPE_UDP_IN_TCP:
-        timeout = hev_socks5_get_udp_timeout ();
-        hev_socks5_set_timeout (HEV_SOCKS5 (self), timeout);
         hev_socks5_udp_splice (HEV_SOCKS5_UDP (self), self->fds[0]);
         break;
     default:
@@ -629,11 +699,11 @@ hev_socks5_server_destruct (HevObject *base)
 
     if (self->fds[0] >= 0) {
         hev_task_del_fd (task, self->fds[0]);
-        close (self->fds[0]);
+        hev_task_io_close (self->fds[0]);
     }
     if (self->fds[1] >= 0) {
         hev_task_del_fd (task, self->fds[1]);
-        close (self->fds[1]);
+        hev_task_io_close (self->fds[1]);
     }
 
     if (self->obj)

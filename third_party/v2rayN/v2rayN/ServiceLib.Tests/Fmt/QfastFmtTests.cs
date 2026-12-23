@@ -80,8 +80,7 @@ public class QfastFmtTests
 
         // Mutate extra to unnormalized case before saving through AddQFastServer (toFile: false).
         item.SetProtocolExtra(item.GetProtocolExtra() with { QfastFecProfile = "  BALANCED  " });
-        var cfg = new Config();
-        var rc = await ConfigHandler.AddQFastServer(cfg, item, toFile: false);
+        var rc = await ConfigDbHandler.AddQFastServer(item, toFile: false);
         await rc.Should().BeEqualTo(0);
         await item.Password.Should().BeEqualTo(" secret ");
         await item.GetProtocolExtra().QfastFecProfile.Should().BeEqualTo("balanced");
@@ -100,8 +99,7 @@ public class QfastFmtTests
         await item.Should().NotBeNull().Because($"msg: {msg}");
         await item!.Password.Should().BeEqualTo("   ");
 
-        var cfg = new Config();
-        var rc = await ConfigHandler.AddQFastServer(cfg, item, toFile: false);
+        var rc = await ConfigDbHandler.AddQFastServer(item, toFile: false);
         await rc.Should().BeEqualTo(0);
         await item.Password.Should().BeEqualTo("   ");
     }

@@ -535,7 +535,7 @@ resolve_latest_tag() {
         echo "$tag"
         return 0
     fi
-    "${curl_cmd[@]}" -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/dwn64/xray-qfast/releases/latest" 2>/dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
+    "${curl_cmd[@]}" -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/dwn64/xray-qfast/releases/latest" 2>/dev/null | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p'
 }
 
 # All dwn64/xray-qfast releases publish SHA256SUMS; never bypass verification by tag number.
@@ -616,6 +616,9 @@ update_x-ui() {
         tag_version=$(resolve_latest_tag)
         if [[ -z "$tag_version" ]]; then
             _fail "ERROR: Failed to fetch x-ui version, it may be due to GitHub API restrictions, please try it later"
+        fi
+        if [[ ! "$tag_version" =~ ^v?[0-9]{1,6}\.[0-9]{1,6}(\.[0-9]{1,6})?([.-][0-9A-Za-z.-]+)?$ ]]; then
+            _fail "ERROR: GitHub API returned an unexpected x-ui version: ${tag_version}"
         fi
     fi
     echo -e "Got x-ui latest version: ${tag_version}, beginning the installation..."

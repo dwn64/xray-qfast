@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	"github.com/xtls/xray-core/app/dns/fakedns"
+	feature_dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/net"
-	feature_dns "github.com/xtls/xray-core/features/dns"
 )
 
 // fakeServer stands in for any name server that is not the system resolver.
@@ -73,7 +73,7 @@ func TestLeadingFakeDNSShortCircuitsRemoteFallback(t *testing.T) {
 			}
 
 			// 1. FakeEnable=true A query returns FakeIP immediately and NEVER hits remote fallback.
-			ips, ttl, err := s.LookupIP("example.com", feature_dns.IPOption{IPv4Enable: true, FakeEnable: true})
+			ips, ttl, err := s.LookupIP(context.Background(), "example.com", feature_dns.IPOption{IPv4Enable: true, FakeEnable: true})
 			if err != nil {
 				t.Fatalf("LookupIP A failed: %v", err)
 			}
@@ -88,7 +88,7 @@ func TestLeadingFakeDNSShortCircuitsRemoteFallback(t *testing.T) {
 			}
 
 			// 2. FakeEnable=true AAAA query on IPv4-only FakeDNS returns ErrEmptyResponse immediately and NEVER hits remote fallback.
-			ips6, _, err6 := s.LookupIP("example.com", feature_dns.IPOption{IPv6Enable: true, FakeEnable: true})
+			ips6, _, err6 := s.LookupIP(context.Background(), "example.com", feature_dns.IPOption{IPv6Enable: true, FakeEnable: true})
 			if !goerrors.Is(err6, feature_dns.ErrEmptyResponse) || len(ips6) != 0 {
 				t.Fatalf("expected ErrEmptyResponse for AAAA on IPv4-only FakeDNS, got ips=%v err=%v", ips6, err6)
 			}
@@ -97,7 +97,7 @@ func TestLeadingFakeDNSShortCircuitsRemoteFallback(t *testing.T) {
 			}
 
 			// 3. FakeEnable=false (internal Xray lookup) skips FakeDNS and queries remote fallback normally.
-			realIPs, _, realErr := s.LookupIP("example.com", feature_dns.IPOption{IPv4Enable: true, FakeEnable: false})
+			realIPs, _, realErr := s.LookupIP(context.Background(), "example.com", feature_dns.IPOption{IPv4Enable: true, FakeEnable: false})
 			if realErr != nil || len(realIPs) != 1 || !realIPs[0].Equal(net.ParseIP("93.184.216.34")) {
 				t.Fatalf("expected real fallback IP when FakeEnable=false, got ips=%v err=%v", realIPs, realErr)
 			}
@@ -142,7 +142,7 @@ func TestParallelQueryGroupByGroupSkipsLowerPriorityGroups(t *testing.T) {
 		},
 	}
 
-	ips, _, err := s.LookupIP("baidu.com", feature_dns.IPOption{IPv4Enable: true, FakeEnable: true})
+	ips, _, err := s.LookupIP(context.Background(), "baidu.com", feature_dns.IPOption{IPv4Enable: true, FakeEnable: true})
 	if err != nil || len(ips) != 1 || (!ips[0].Equal(net.ParseIP("110.242.68.66")) && !ips[0].Equal(net.ParseIP("110.242.68.67"))) {
 		t.Fatalf("expected direct DNS IP, got ips=%v err=%v", ips, err)
 	}
@@ -166,7 +166,7 @@ func TestParallelQueryGroupByGroupSkipsLowerPriorityGroups(t *testing.T) {
 		},
 	}
 
-	fakeIPs, _, err := s2.LookupIP("fallback.example", feature_dns.IPOption{IPv4Enable: true, FakeEnable: true})
+	fakeIPs, _, err := s2.LookupIP(context.Background(), "fallback.example", feature_dns.IPOption{IPv4Enable: true, FakeEnable: true})
 	if err != nil || len(fakeIPs) != 1 || !holder.IsIPInIPPool(net.IPAddress(fakeIPs[0])) {
 		t.Fatalf("expected FakeIP fallback when Group 0 misses, got ips=%v err=%v", fakeIPs, err)
 	}
@@ -174,7 +174,7 @@ func TestParallelQueryGroupByGroupSkipsLowerPriorityGroups(t *testing.T) {
 		t.Fatalf("expected 0 remote calls when Group 1 FakeDNS handles fallback, got %d", got)
 	}
 
-	realIPs, _, err := s2.LookupIP("fallback.example", feature_dns.IPOption{IPv4Enable: true, FakeEnable: false})
+	realIPs, _, err := s2.LookupIP(context.Background(), "fallback.example", feature_dns.IPOption{IPv4Enable: true, FakeEnable: false})
 	if err != nil || len(realIPs) != 1 || !realIPs[0].Equal(net.ParseIP("93.184.216.34")) {
 		t.Fatalf("expected remote fallback when FakeEnable=false, got ips=%v err=%v", realIPs, err)
 	}

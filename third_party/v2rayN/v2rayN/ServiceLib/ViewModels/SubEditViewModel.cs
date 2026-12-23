@@ -8,6 +8,12 @@ public partial class SubEditViewModel : MyReactiveObject, ICloseable
     public partial SubItem SelectedSource { get; set; }
 
     [Reactive]
+    public partial ESubItemType SubItemType { get; set; }
+
+    [Reactive]
+    public partial bool IsShowSubscription { get; set; }
+
+    [Reactive]
     public partial string CustomCoreType { get; set; }
 
     [Reactive]
@@ -22,7 +28,7 @@ public partial class SubEditViewModel : MyReactiveObject, ICloseable
 
     public SubEditViewModel(SubItem subItem)
     {
-        _config = AppManager.Instance.Config;
+        _config = ConfigTextHandler.Config;
 
         SelectPrevProfileCmd = ReactiveCommand.CreateFromTask(async () =>
         {
@@ -46,9 +52,13 @@ public partial class SubEditViewModel : MyReactiveObject, ICloseable
         });
 
         SelectedSource = subItem.Id.IsNullOrEmpty() ? subItem : JsonUtils.DeepCopy(subItem);
+        SubItemType = subItem.Id.IsNullOrEmpty() ? ESubItemType.Subscription : subItem.SubItemType;
         CustomCoreType = SelectedSource.CustomCoreType?.ToString() ?? string.Empty;
         PrevProfile = SelectedSource.PrevProfile;
         NextProfile = SelectedSource.NextProfile;
+
+        this.WhenAnyValue(x => x.SubItemType)
+            .Subscribe(type => IsShowSubscription = type == ESubItemType.Subscription);
     }
 
     private async Task SaveSubAsync()
@@ -60,9 +70,20 @@ public partial class SubEditViewModel : MyReactiveObject, ICloseable
             return;
         }
 
-        var url = SelectedSource.Url;
-        if (url.IsNotEmpty())
+        if (SubItemType is not (ESubItemType.Group or ESubItemType.Subscription))
         {
+            NoticeManager.Instance.Enqueue(ResUI.OperationFailed);
+            return;
+        }
+
+        if (SubItemType == ESubItemType.Subscription)
+        {
+            var url = SelectedSource.Url;
+            if (url.IsNullOrEmpty())
+            {
+                NoticeManager.Instance.Enqueue(ResUI.InvalidUrlTip);
+                return;
+            }
             var uri = Utils.TryUri(url);
             if (uri == null)
             {
@@ -75,19 +96,20 @@ public partial class SubEditViewModel : MyReactiveObject, ICloseable
                 NoticeManager.Instance.Enqueue(ResUI.InsecureUrlProtocol);
                 //return;
             }
+
+            if (!HttpRequestHeadersHelper.TryParse(SelectedSource.RequestHeaders, out _))
+            {
+                NoticeManager.Instance.Enqueue(ResUI.SubRequestHeadersInvalid);
+                return;
+            }
         }
 
-        if (!HttpRequestHeadersHelper.TryParse(SelectedSource.RequestHeaders, out _))
-        {
-            NoticeManager.Instance.Enqueue(ResUI.SubRequestHeadersInvalid);
-            return;
-        }
-
+        SelectedSource.SubItemType = SubItemType;
         SelectedSource.CustomCoreType = Enum.TryParse<ECoreType>(CustomCoreType, out var coreType) ? coreType : null;
         SelectedSource.PrevProfile = PrevProfile;
         SelectedSource.NextProfile = NextProfile;
 
-        if (await ConfigHandler.AddSubItem(_config, SelectedSource) == 0)
+        if (await ConfigDbHandler.AddSubItem(SelectedSource) == 0)
         {
             NoticeManager.Instance.Enqueue(ResUI.OperationSuccess);
             RequestClose?.Invoke(this, EventArgs.Empty);

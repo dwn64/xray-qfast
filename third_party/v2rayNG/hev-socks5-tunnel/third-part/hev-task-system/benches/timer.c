@@ -21,7 +21,7 @@ get_time (void)
 {
     struct timespec ts;
 
-    clock_gettime (CLOCK_MONOTONIC, &ts);
+    timespec_get (&ts, TIME_UTC);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
@@ -46,6 +46,7 @@ main (void)
 
     for (i = 0; i < NTASKS; i++) {
         tasks[i] = hev_task_new (-1);
+        hev_task_ref (tasks[i]);
         hev_task_run (tasks[i], sleep_entry, NULL);
     }
 

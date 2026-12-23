@@ -1,5 +1,6 @@
 package com.v2ray.ang.dto
 
+import com.google.gson.JsonObject
 import com.google.gson.annotations.SerializedName
 import com.v2ray.ang.AppConfig
 import com.v2ray.ang.enums.EConfigType
@@ -69,7 +70,6 @@ data class V2rayConfig(
         var settings: OutSettingsBean? = null,
         var streamSettings: StreamSettingsBean? = null,
         val sendThrough: String? = null,
-        var mux: MuxBean? = MuxBean(false),
         var targetStrategy: String? = null
     ) {
         data class OutSettingsBean(
@@ -102,17 +102,28 @@ data class V2rayConfig(
             var reserved: List<Int>? = null,
             var mtu: Int? = null,
             var remoteDNS: List<String>? = null,
+            var multiplex: MuxBean? = null,
         ) {
             data class WireGuardBean(
                 var publicKey: String = "",
                 var preSharedKey: String? = null,
                 var endpoint: String = ""
             )
+
+            data class MuxBean(
+                var maxInnerConns: Int? = null,
+                var xudpMaxInnerConns: Int? = null,
+                var xudpProxyUDP443: String? = null,
+                var maxReuseTimes: Int? = null,
+                var xudpMaxReuseTimes: Int? = null,
+            )
         }
 
         data class StreamSettingsBean(
             var network: String? = AppConfig.DEFAULT_NETWORK,
+            var method: String? = null,
             var security: String? = null,
+            var rawSettings: TcpSettingsBean? = null,
             var tcpSettings: TcpSettingsBean? = null,
             var kcpSettings: KcpSettingsBean? = null,
             var wsSettings: WsSettingsBean? = null,
@@ -125,6 +136,8 @@ data class V2rayConfig(
             var grpcSettings: GrpcSettingsBean? = null,
             var hysteriaSettings: HysteriaSettingsBean? = null,
             var qfastSettings: QfastSettingsBean? = null,
+            var masqueSettings: MasqueSettingsBean? = null,
+            var xdriveSettings: XdriveSettingsBean? = null,
             var finalmask: Any? = null,
             val dsSettings: Any? = null,
             var sockopt: SockoptBean? = null
@@ -203,6 +216,7 @@ data class V2rayConfig(
                 var mark: Int? = null,
                 var dialerProxy: String? = null,
                 var domainStrategy: String? = null,
+                var addressPortStrategy: String? = null,
                 var happyEyeballs: HappyEyeballsBean? = null,
             )
 
@@ -228,6 +242,10 @@ data class V2rayConfig(
                 var echConfigList: String? = null,
                 var verifyPeerCertByName: String? = null,
                 var pinnedPeerCertSha256: String? = null,
+                val rejectUnknownSni: Boolean? = null,
+                val curvePreferences: List<String>? = null,
+                val echSockopt: SockoptBean? = null,
+                val useSystemCA: Boolean? = null,
                 // REALITY settings
                 var publicKey: String? = null,
                 var shortId: String? = null,
@@ -285,6 +303,58 @@ data class V2rayConfig(
                 )
             }
 
+            data class MasqueSettingsBean(
+                var host: String? = null,
+                var path: String? = null,
+                var user: String? = null,
+                var pass: String? = null,
+                var headers: Map<String, String>? = null,
+                var warp: WarpBean? = null
+            ) {
+                data class WarpBean(
+                    var privateKey: String,
+                    var publicKey: String,
+                    var address: List<String>
+                )
+            }
+
+            /**
+             * Mirrors Xray-core `XDriveConfig` (infra/conf/transport_method.go). Every field is
+             * optional so that a user-supplied extra JSON object can be deserialized into it.
+             */
+            data class XdriveSettingsBean(
+                var service: String? = null,
+                var remoteFolder: String? = null,
+                var secrets: List<String>? = null,
+                var segmentBytes: Int? = null,
+                var flushIntervalMs: Int? = null,
+                var pollIntervalMs: Int? = null,
+                var maxPollIntervalMs: Int? = null,
+                var sessionTtlSeconds: Int? = null,
+                var concurrency: Int? = null,
+                var eagerWindowMs: Int? = null,
+                var holeTimeoutMs: Int? = null,
+                var template: JsonObject? = null,
+                var s3: S3Bean? = null,
+                var xmux: XmuxSettingsBean? = null
+            ) {
+                data class S3Bean(
+                    var endpoint: String? = null,
+                    var region: String? = null,
+                    var bucket: String? = null,
+                    var pathStyle: Boolean? = null
+                )
+
+                data class XmuxSettingsBean(
+                    var maxConnections: Any? = null,
+                    var maxConcurrency: Any? = null,
+                    var cMaxReuseTimes: Any? = null,
+                    var hMaxRequestTimes: Any? = null,
+                    var hMaxReusableSecs: Any? = null,
+                    var hKeepAlivePeriod: Any? = null
+                )
+            }
+
             //https://xtls.github.io/config/transport.html#finalmaskobject
             data class FinalMaskBean(
                 var tcp: List<MaskBean>? = null,
@@ -299,6 +369,10 @@ data class V2rayConfig(
                         val password: String? = null,
                         val header: String? = null,
                         val value: String? = null,
+                        // udphot
+                        val mode: String? = null,
+                        val interval: String? = null,
+                        val remotePorts: String? = null,
                         // fragment
                         val packets: String? = null,
                         val length: String? = null,
@@ -306,7 +380,8 @@ data class V2rayConfig(
                         val maxSplit: String? = null,
                         // noise
                         val reset: Int? = null,
-                        val noise: List<NoiseMaskBean>? = null
+                        val noise: List<NoiseMaskBean>? = null,
+                        val packetSize: String? = null
                     ) {
                         data class NoiseMaskBean(
                             val rand: String? = null,
@@ -322,23 +397,9 @@ data class V2rayConfig(
                     var congestion: String? = null,
                     var brutalUp: String? = null,
                     var brutalDown: String? = null,
-                    var udpHop: UdpHopBean? = null,
-                ) {
-                    // Nested data class for the udpHop JSON object
-                    data class UdpHopBean(
-                        var ports: String? = null,
-                        var interval: String? = null
-                    )
-                }
+                )
             }
         }
-
-        data class MuxBean(
-            var enabled: Boolean,
-            var concurrency: Int? = null,
-            var xudpConcurrency: Int? = null,
-            var xudpProxyUDP443: String? = null,
-        )
 
         fun getServerAddress(): String? {
             return if (protocol.equals(EConfigType.WIREGUARD.name, true)) {
@@ -375,7 +436,9 @@ data class V2rayConfig(
         val clientIp: String? = null,
         val disableCache: Boolean? = null,
         val queryStrategy: String? = null,
-        val enableParallelQuery: Boolean? = null,
+        val disableFallbackIfMatch: Boolean? = null,
+        var serveStale: Boolean? = null,
+        var enableParallelQuery: Boolean? = null,
         val tag: String? = null
     ) {
         data class ServersBean(

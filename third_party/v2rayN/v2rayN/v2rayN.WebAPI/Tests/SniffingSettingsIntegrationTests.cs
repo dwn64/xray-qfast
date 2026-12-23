@@ -1,13 +1,4 @@
-using System.Reflection;
 using System.Text.Json.Nodes;
-using ServiceLib;
-using ServiceLib.Enums;
-using ServiceLib.Handler;
-using ServiceLib.Models;
-using ServiceLib.Models.Configs;
-using ServiceLib.Models.CoreConfigs;
-using ServiceLib.Models.Entities;
-using ServiceLib.Manager;
 using ServiceLib.Services.CoreConfig;
 using v2rayN.WebAPI.Contracts;
 using v2rayN.WebAPI.Services;
@@ -165,8 +156,7 @@ public class SniffingSettingsIntegrationTests
 
     internal static void BindAppManagerConfig(Config config)
     {
-        var field = typeof(AppManager).GetField("_config", BindingFlags.Instance | BindingFlags.NonPublic);
-        field?.SetValue(AppManager.Instance, config);
+        ConfigState.Instance.SetCurrent(config);
     }
 
     private static ProfileItem CreateVmessNode(ECoreType coreType)
@@ -194,7 +184,7 @@ public class SniffingSettingsIntegrationTests
         TunModeItem = new TunModeItem { EnableTun = false, IcmpRouting = "default" },
         KcpItem = new KcpItem(),
         GrpcItem = new GrpcItem(),
-        RoutingBasicItem = new RoutingBasicItem { DomainStrategy = Global.AsIs, DomainStrategy4Singbox = string.Empty, RoutingIndexId = string.Empty },
+        RoutingBasicItem = new RoutingBasicItem { DomainStrategy = Global.AsIs, DomainStrategy4Singbox = string.Empty },
         GuiItem = new GUIItem { EnableStatistics = false, DisplayRealTimeSpeed = false, EnableLog = false },
         MsgUIItem = new MsgUIItem(),
         UiItem = new UIItem { CurrentLanguage = "en", CurrentFontFamily = "sans", MainColumnItem = [], WindowSizeItem = [] },
@@ -207,8 +197,8 @@ public class SniffingSettingsIntegrationTests
             MixedConcurrencyCount = 1,
             IPAPIUrl = string.Empty,
         },
-        Mux4RayItem = new Mux4RayItem { Concurrency = 8, XudpConcurrency = 16, XudpProxyUDP443 = "reject" },
-        Mux4SboxItem = new Mux4SboxItem { Protocol = Global.SingboxMuxs.First(), MaxConnections = 8 },
+        Mux4RayUIItem = new Mux4RayUIItem { MaxInnerConns = 8, XudpMaxInnerConns = 8 },
+        Mux4SboxUIItem = new Mux4SboxUIItem { MaxStreams = 8 },
         HysteriaItem = new HysteriaItem { UpMbps = 100, DownMbps = 100 },
         ClashUIItem = new ClashUIItem { ConnectionsColumnItem = [] },
         SystemProxyItem = new SystemProxyItem { SystemProxyExceptions = string.Empty, SystemProxyAdvancedProtocol = string.Empty },
@@ -229,7 +219,7 @@ public class SniffingSettingsIntegrationTests
         ],
         GlobalHotkeys = [],
         CoreTypeItem = [new CoreTypeItem { ConfigType = EConfigType.VMess, CoreType = ECoreType.Xray }],
-        SimpleDNSItem = ConfigHandler.InitBuiltinSimpleDNS(),
+        SimpleDNSItem = ConfigDbHandler.InitBuiltinSimpleDNS(),
         HappyEyeballs4RayItem = new HappyEyeballs4RayItem(),
         IndexId = string.Empty,
         SubIndexId = string.Empty,

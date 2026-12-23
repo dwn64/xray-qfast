@@ -1,6 +1,7 @@
 package libv2ray
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -12,7 +13,7 @@ import (
 	coreapplog "github.com/xtls/xray-core/app/log"
 	corecommlog "github.com/xtls/xray-core/common/log"
 	core "github.com/xtls/xray-core/core"
-	corestats "github.com/xtls/xray-core/features/stats"
+	corestats "github.com/xtls/xray-core/app/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	browser_dialer "github.com/xtls/xray-core/transport/internet/browser_dialer"
@@ -30,12 +31,24 @@ const (
 
 // CoreController represents a controller for managing Xray core instance lifecycle
 type CoreController struct {
-	CallbackHandler CoreCallbackHandler
-	statsManager    corestats.Manager
-	coreMutex       sync.Mutex
-	coreInstance    *core.Instance
-	IsRunning       bool
+	mu            sync.Mutex
+	callback      CoreCallbackHandler
+	instance      *core.Instance
+	stats         *corestats.Instance
+	probeContext  context.Context
+	cancelProbes  context.CancelFunc
+	probes        sync.WaitGroup
+	notifications []lifecycleNotification
+	notifying     bool
 }
+
+type lifecycleNotification struct {
+	callback CoreCallbackHandler
+	running  bool
+}
+
+// Xray reads process-wide environment settings during instance initialization.
+var coreInitMu sync.Mutex
 
 // CoreCallbackHandler defines interface for receiving callbacks and notifications from the core service
 type CoreCallbackHandler interface {
@@ -62,6 +75,8 @@ func setEnvVariable(key, value string) {
 // to support Android asset system
 func InitCoreEnv(envPath string, key string) {
 	defer guardBridgeLog("InitCoreEnv")
+	coreInitMu.Lock()
+	defer coreInitMu.Unlock()
 	// Set asset/cert paths
 	if len(envPath) > 0 {
 		setEnvVariable(coreAsset, envPath)
@@ -76,81 +91,147 @@ func InitCoreEnv(envPath string, key string) {
 	mobileAssetsEnabled.Store(true)
 }
 
-// NewCoreController initializes and returns a new CoreController instance
-// Sets up the console log handler and associates it with the provided callback handler
-func NewCoreController(s CoreCallbackHandler) (controller *CoreController) {
-	defer guardBridgeController("NewCoreController", s, &controller)
-
-	// Register custom logger
-	if err := coreapplog.RegisterHandlerCreator(
-		coreapplog.LogType_Console,
-		func(lt coreapplog.LogType, options coreapplog.HandlerCreatorOptions) (corecommlog.Handler, error) {
-			return corecommlog.NewLogger(createStdoutLogWriter()), nil
-		},
-	); err != nil {
-		log.Printf("Failed to register log handler: %v", err)
-	}
-
-	return &CoreController{
-		CallbackHandler: s,
+func init() {
+	// Xray reads HandlerCreators without synchronization. Install our console logger before use.
+	coreapplog.HandlerCreators[coreapplog.LogType_Console] = func(
+		lt coreapplog.LogType,
+		options coreapplog.HandlerCreatorOptions,
+	) (corecommlog.Handler, error) {
+		return corecommlog.NewLogger(createStdoutLogWriter()), nil
 	}
 }
 
-// StartLoop initializes and starts the core processing loop
-// Thread-safe method that configures and runs the Xray core with the provided configuration
-// Returns immediately if the core is already running
+// NewCoreController initializes and returns a new CoreController instance
+// and associates it with the provided callback handler
+func NewCoreController(s CoreCallbackHandler) (controller *CoreController) {
+	defer guardBridgeController("NewCoreController", s, &controller)
+	return &CoreController{callback: s}
+}
+
+// GetCallbackHandler returns the handler for future lifecycle notifications.
+func (x *CoreController) GetCallbackHandler() (cb CoreCallbackHandler) {
+	defer guardBridgeLog("GetCallbackHandler")
+	if x == nil {
+		return nil
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.callback
+}
+
+// SetCallbackHandler replaces the handler for future lifecycle notifications.
+func (x *CoreController) SetCallbackHandler(callback CoreCallbackHandler) {
+	defer guardBridgeLog("SetCallbackHandler")
+	if x == nil {
+		return
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.callback = callback
+}
+
+// GetIsRunning reports whether the controller has a started core.
+func (x *CoreController) GetIsRunning() (running bool) {
+	defer guardBridgeLog("GetIsRunning")
+	if x == nil {
+		return false
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.instance != nil
+}
+
+// SetIsRunning retains the existing Java binding and has no effect.
+//
+// Deprecated: Use StartLoop and StopLoop to change the running state.
+func (x *CoreController) SetIsRunning(_ bool) {}
+
+// StartLoop starts the core unless it is already running.
 func (x *CoreController) StartLoop(configContent string, tunFd int32) (err error) {
 	defer guardBridgeError("StartLoop", &err)
 	if x == nil {
 		return errors.New("core controller is nil")
 	}
-
-	x.coreMutex.Lock()
-	if x.IsRunning {
-		x.coreMutex.Unlock()
-		log.Println("Core is already running")
+	x.mu.Lock()
+	defer x.unlockAndNotify()
+	if x.instance != nil {
 		return nil
 	}
 
-	// Set TUN fd key inside coreMutex after confirming the core is not already
-	// running, so a duplicate StartLoop call cannot clobber the active tun fd.
-	setEnvVariable(tunFdKey, strconv.Itoa(int(tunFd)))
-
-	err = x.doStartLoop(configContent)
-	cb := x.CallbackHandler
-	x.coreMutex.Unlock()
-
+	instance, err := startCore(configContent, tunFd)
 	if err != nil {
 		return err
 	}
-	if cb != nil {
-		cb.Startup()
-		cb.OnEmitStatus(0, "Started successfully, running")
-	}
+	x.instance = instance
+	x.probeContext, x.cancelProbes = context.WithCancel(context.Background())
+	x.stats = instance.Stats
+	x.queueNotification(true)
 	return nil
 }
 
-// StopLoop safely stops the core processing loop and releases resources
-// Thread-safe method that shuts down the core instance and triggers necessary callbacks
+// StopLoop shuts down the core and releases its resources.
 func (x *CoreController) StopLoop() (err error) {
 	defer guardBridgeError("StopLoop", &err)
 	if x == nil {
 		return nil
 	}
-
-	x.coreMutex.Lock()
-	wasRunning := x.IsRunning
-	cb := x.CallbackHandler
-	if wasRunning {
-		x.doShutdown()
+	x.mu.Lock()
+	defer x.unlockAndNotify()
+	if x.instance == nil {
+		return nil
 	}
-	x.coreMutex.Unlock()
 
-	if wasRunning && cb != nil {
-		cb.Shutdown()
-		cb.OnEmitStatus(0, "Core stopped")
+	// Keep new probes out until the active probes release the instance.
+	x.cancelProbes()
+	x.probes.Wait()
+	x.probeContext, x.cancelProbes = nil, nil
+
+	if err := x.instance.Close(); err != nil {
+		log.Printf("core shutdown error: %v", err)
 	}
+	x.instance, x.stats = nil, nil
+	x.queueNotification(false)
 	return nil
+}
+
+// queueNotification snapshots the handler at the transition, with mu held.
+func (x *CoreController) queueNotification(running bool) {
+	if x.callback != nil {
+		x.notifications = append(x.notifications, lifecycleNotification{
+			callback: x.callback,
+			running:  running,
+		})
+	}
+}
+
+// unlockAndNotify takes ownership of the queue before releasing mu. Reentrant
+// and concurrent transitions can enqueue while the callback is running.
+func (x *CoreController) unlockAndNotify() {
+	defer x.mu.Unlock()
+	if x.notifying {
+		return
+	}
+	x.notifying = true
+	defer func() { x.notifying = false }()
+	for len(x.notifications) > 0 {
+		notification := x.notifications[0]
+		x.notifications[0] = lifecycleNotification{}
+		x.notifications = x.notifications[1:]
+		x.notify(notification)
+	}
+	x.notifications = nil
+}
+
+func (x *CoreController) notify(notification lifecycleNotification) {
+	x.mu.Unlock()
+	defer x.mu.Lock()
+	if notification.running {
+		notification.callback.Startup()
+		notification.callback.OnEmitStatus(0, "Started successfully, running")
+		return
+	}
+	notification.callback.Shutdown()
+	notification.callback.OnEmitStatus(0, "Core stopped")
 }
 
 // CheckVersionX returns the library and Xray versions
@@ -167,45 +248,28 @@ func ReconcileBrowserDialer(dialerAddr string) {
 	browser_dialer.Reload()
 }
 
-// doShutdown shuts down the Xray instance and cleans up resources
-func (x *CoreController) doShutdown() {
-	if x.coreInstance != nil {
-		if err := x.coreInstance.Close(); err != nil {
-			log.Printf("core shutdown error: %v", err)
-		}
-		x.coreInstance = nil
-	}
-	x.IsRunning = false
-	x.statsManager = nil
-}
+func startCore(configContent string, tunFd int32) (*core.Instance, error) {
+	coreInitMu.Lock()
+	defer coreInitMu.Unlock()
 
-// doStartLoop sets up and starts the Xray core
-func (x *CoreController) doStartLoop(configContent string) error {
-	log.Println("initializing core...")
 	config, err := coreserial.LoadJSONConfig(strings.NewReader(configContent))
 	if err != nil {
-		return fmt.Errorf("config error: %w", err)
+		return nil, fmt.Errorf("config error: %w", err)
 	}
 
-	x.coreInstance, err = core.New(config)
+	// Xray reads this process-wide descriptor when starting its TUN inbound.
+	setEnvVariable(tunFdKey, strconv.FormatInt(int64(tunFd), 10))
+	instance, err := core.New(config)
 	if err != nil {
-		return fmt.Errorf("core init failed: %w", err)
+		return nil, fmt.Errorf("core init failed: %w", err)
 	}
-	if sm, ok := x.coreInstance.GetFeature(corestats.ManagerType()).(corestats.Manager); ok {
-		x.statsManager = sm
-	} else {
-		x.statsManager = nil
+	if err := instance.Start(); err != nil {
+		if closeErr := instance.Close(); closeErr != nil {
+			log.Printf("core startup cleanup error: %v", closeErr)
+		}
+		return nil, fmt.Errorf("startup failed: %w", err)
 	}
-
-	log.Println("starting core...")
-	x.IsRunning = true
-	if err := x.coreInstance.Start(); err != nil {
-		x.doShutdown()
-		return fmt.Errorf("startup failed: %w", err)
-	}
-
-	log.Println("Starting core successfully")
-	return nil
+	return instance, nil
 }
 
 // Log writer implementation

@@ -1,18 +1,19 @@
 /*
  ============================================================================
  Name        : hev-task-cond.c
- Author      : Heiher <r@hev.cc>
- Copyright   : Copyright (c) 2019 everyone.
+ Author      : hev <r@hev.cc>
+ Copyright   : Copyright (c) 2019 - 2026 hev
  Description : Condition
  ============================================================================
  */
 
 #include <stddef.h>
 
-#include "kern/task/hev-task.h"
-#include "lib/misc/hev-compiler.h"
+#include <hev-task.h>
+#include <hev-task-cond.h>
 
-#include "hev-task-cond.h"
+#include "lib/misc/hev-compiler.h"
+#include "kern/task/hev-task-private.h"
 
 struct _HevTaskCondNode
 {
@@ -38,6 +39,7 @@ hev_task_cond_wait (HevTaskCond *self, HevTaskMutex *mutex)
     node.prev = NULL;
     node.next = self->waiters;
     node.task = hev_task_self ();
+    hev_task_keep_stack (node.task);
 
     if (self->waiters)
         self->waiters->prev = &node;
@@ -61,6 +63,7 @@ hev_task_cond_timedwait (HevTaskCond *self, HevTaskMutex *mutex,
     node.prev = NULL;
     node.next = self->waiters;
     node.task = hev_task_self ();
+    hev_task_keep_stack (node.task);
 
     if (self->waiters)
         self->waiters->prev = &node;

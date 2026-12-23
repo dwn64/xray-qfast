@@ -49,6 +49,9 @@ public record ProtocolExtraItem
     // MASQUE
     public string? MasquePath { get; init; }
     public string? MasqueHeaders { get; init; }
+    public string? WarpPublicKey { get; init; }
+    public string? WarpPrivateKey { get; init; }
+    public string? WarpAddress { get; init; }
 
     // QFast (stateless 0-RTT + adaptive FEC; shares CongestionControl, UpMbps, DownMbps)
     public string? QfastCipher { get; init; }

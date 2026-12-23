@@ -1,5 +1,3 @@
-using ServiceLib.Enums;
-using ServiceLib.Models.Entities;
 using Microsoft.AspNetCore.Mvc;
 using v2rayN.WebAPI.Contracts;
 using v2rayN.WebAPI.Security;
@@ -100,8 +98,8 @@ public static class WebApiEndpoints
                 ? ApiReplies.NotFound("profile_not_found", ApiMessageKeys.ProfileNotFound)
                 : ApiReplies.Ok(profile, ApiMessageKeys.ProfileDetailLoaded);
         });
-        app.MapPost("/api/profiles/import", async (ProfileImportRequest request, V2rayRuntime runtime) =>
-            ApiReplies.Operation(await runtime.ImportProfilesAsync(request)));
+        app.MapPost("/api/profiles/import", async (ProfileImportRequest request, V2rayRuntime runtime, CancellationToken cancellationToken) =>
+            ApiReplies.Operation(await runtime.ImportProfilesAsync(request, cancellationToken)));
         app.MapPost("/api/profiles", async (ProfileItem profile, V2rayRuntime runtime) =>
             ApiReplies.Operation(await runtime.SaveProfileAsync(profile)));
         app.MapPut("/api/profiles/{id}", async (string id, ProfileItem profile, V2rayRuntime runtime) =>
@@ -206,7 +204,7 @@ public static class WebApiEndpoints
         {
             var (result, filePath) = await runtime.CreateBackupArchiveAsync();
             return result.Success && filePath is not null
-                ? (IResult)new DeleteAfterFileResult(filePath)
+                ? new DeleteAfterFileResult(filePath)
                 : ApiReplies.Operation(result);
         });
         app.MapPost("/api/backup/restore", async (IFormFile file, V2rayRuntime runtime, CancellationToken cancellationToken) =>

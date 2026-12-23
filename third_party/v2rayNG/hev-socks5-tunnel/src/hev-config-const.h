@@ -11,8 +11,8 @@
 #define __HEV_CONFIG_CONST_H__
 
 #define MAJOR_VERSION (2)
-#define MINOR_VERSION (19)
-#define MICRO_VERSION (3)
+#define MINOR_VERSION (21)
+#define MICRO_VERSION (0)
 
 #define UDP_BUF_SIZE 1500
 #define UDP_POOL_SIZE 512
@@ -21,5 +21,6 @@
 #define COMPACT_PBUF_SIZE 2048
 #define TASK_STACK_SIZE 20480
 #define SESSION_IDLE_RELEASE_TIME 1000
+#define UDP_STREAM_TIME 2000
 
 #endif /* __HEV_CONFIG_CONST_H__ */

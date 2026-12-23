@@ -7,11 +7,16 @@
  ============================================================================
  */
 
+#include <time.h>
 #include <stdio.h>
-#include <unistd.h>
 #include <string.h>
-#include <sys/socket.h>
+#include <hev-sys.h>
+
+#include "hev-compat.h"
+
+#ifndef _WIN32
 #include <sys/resource.h>
+#endif
 
 #if defined(__APPLE__)
 #include <Availability.h>
@@ -30,6 +35,19 @@
 #define TCP_FASTOPEN_CONNECT 30
 #endif
 
+unsigned int
+hev_time_ms (void)
+{
+#ifdef _WIN32
+    return GetTickCount64 ();
+#else
+    struct timespec ts;
+
+    clock_gettime (CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
 void
 run_as_daemon (const char *pid_file)
 {
@@ -41,6 +59,10 @@ run_as_daemon (const char *pid_file)
         return;
     }
 
+#ifdef _WIN32
+    /* No daemon on Windows, keep running in the foreground. */
+    fprintf (fp, "%lu\n", GetCurrentProcessId ());
+#else
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #if !(TARGET_OS_TV)
@@ -51,12 +73,17 @@ run_as_daemon (const char *pid_file)
 #pragma GCC diagnostic pop
 
     fprintf (fp, "%u\n", getpid ());
+#endif
     fclose (fp);
 }
 
 int
 set_limit_nofile (int limit_nofile)
 {
+#ifdef _WIN32
+    (void)limit_nofile;
+    return 0;
+#else
     struct rlimit limit;
     int res;
 
@@ -72,6 +99,7 @@ set_limit_nofile (int limit_nofile)
     limit.rlim_cur = limit_nofile;
     limit.rlim_max = limit_nofile;
     return setrlimit (RLIMIT_NOFILE, &limit);
+#endif
 }
 
 int

@@ -1,12 +1,13 @@
 namespace ServiceLib.Models.Entities;
 
-[Serializable]
 public class SubItem
 {
     [PrimaryKey]
     public string Id { get; set; }
 
     public string Remarks { get; set; }
+
+    public ESubItemType SubItemType { get; set; }
 
     public string Url { get; set; }
 
@@ -37,4 +38,6 @@ public class SubItem
     public string? Memo { get; set; }
 
     public ECoreType? CustomCoreType { get; set; }
+
+    public string? PreResolver { get; set; }
 }

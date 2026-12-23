@@ -1,5 +1,5 @@
-using System.IO.Compression;
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -90,16 +90,18 @@ public class WebUpdatePackageStagerTests
         await WebUpdatePackageStager.RequirePackage(parsed, "linux-x64").Rid.Should().BeEqualTo("linux-x64");
         await WebUpdatePackageStager.RequirePackage(parsed, "linux-arm64").Rid.Should().BeEqualTo("linux-arm64");
         await WebUpdatePackageStager.RequirePackage(parsed, "win-x64").Rid.Should().BeEqualTo("win-x64");
-        await WebUpdatePackageStager.RequirePackage(parsed, "linux-riscv64").Rid.Should().BeEqualTo("linux-riscv64");
-        await WebUpdatePackageStager.RequirePackage(parsed, "linux-loongarch64").Rid.Should().BeEqualTo("linux-loongarch64");
         await WebUpdatePackageStager.RequirePackage(parsed, "win-arm64").Rid.Should().BeEqualTo("win-arm64");
         await WebReleaseChannel.IsTrustedAssetUrl(parsed.Packages[0].Url, "2dust/v2rayN", parsed.Version, parsed.Packages[0].Asset)
             .Should().BeTrue();
 
-        var wrongRidRejected = false;
-        try { _ = WebUpdatePackageStager.RequirePackage(parsed, "linux-unknown64"); }
-        catch (InvalidDataException) { wrongRidRejected = true; }
-        await wrongRidRejected.Should().BeTrue();
+        foreach (var rid in new[] { "linux-riscv64", "linux-loongarch64", "linux-unknown64" })
+        {
+            var wrongRidRejected = false;
+            try
+            { _ = WebUpdatePackageStager.RequirePackage(parsed, rid); }
+            catch (InvalidDataException) { wrongRidRejected = true; }
+            await wrongRidRejected.Should().BeTrue();
+        }
 
         var oversized = manifest with
         {
@@ -115,6 +117,27 @@ public class WebUpdatePackageStagerTests
     }
 
     [Test]
+    [Arguments("linux-riscv64", "riscv64")]
+    [Arguments("linux-loongarch64", "loong64")]
+    public async Task ManifestRejectsAnUnsafeEntryForAKnownManualPackage(string rid, string arch)
+    {
+        var asset = $"v2rayN-linux-{arch}-WebAPI-update.zip";
+        var manifest = new WebUpdateManifest("v2rayN.WebAPI", "8.0.4", "old-commit", "2026-12-01T00:00:00Z",
+        [
+            new WebUpdatePackage(rid, asset, $"http://github.com/2dust/v2rayN/releases/download/8.0.4/{asset}",
+                new string('a', 64), 1234),
+        ]);
+
+        var rejected = false;
+        try
+        {
+            _ = WebUpdatePackageStager.ParseManifest(JsonSerializer.Serialize(manifest, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        }
+        catch (InvalidDataException) { rejected = true; }
+        await rejected.Should().BeTrue();
+    }
+
+    [Test]
     public async Task UnknownRidsInANewerManifestAreIgnoredForForwardCompatibility()
     {
         var manifest = new WebUpdateManifest("v2rayN.WebAPI", "7.25.3", "0123456789abcdef", "2026-09-28T00:00:00Z",
@@ -122,16 +145,15 @@ public class WebUpdatePackageStagerTests
             new WebUpdatePackage("linux-x64", "v2rayN-linux-64-WebAPI-update.zip",
                 "https://github.com/2dust/v2rayN/releases/download/7.25.3/v2rayN-linux-64-WebAPI-update.zip",
                 new string('a', 64), 1234),
-            new WebUpdatePackage("linux-future64", "v2rayN-linux-future64-WebAPI-update.zip",
-                "https://github.com/2dust/v2rayN/releases/download/7.25.3/v2rayN-linux-future64-WebAPI-update.zip",
-                new string('b', 64), 2345),
+            new WebUpdatePackage("linux-future64", "", "", "", 0),
         ]);
         var json = JsonSerializer.Serialize(manifest, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var parsed = WebUpdatePackageStager.ParseManifest(json);
 
         await WebUpdatePackageStager.RequirePackage(parsed, "linux-x64").Rid.Should().BeEqualTo("linux-x64");
         var unknownRejected = false;
-        try { _ = WebUpdatePackageStager.RequirePackage(parsed, "linux-future64"); }
+        try
+        { _ = WebUpdatePackageStager.RequirePackage(parsed, "linux-future64"); }
         catch (InvalidDataException) { unknownRejected = true; }
         await unknownRejected.Should().BeTrue();
     }
@@ -142,7 +164,7 @@ public class WebUpdatePackageStagerTests
         using var directory = new TemporaryDirectory();
         foreach (var (rid, machine) in new[]
         {
-            ("linux-x64", 62), ("linux-arm64", 183), ("linux-riscv64", 243), ("linux-loongarch64", 258),
+            ("linux-x64", 62), ("linux-arm64", 183),
         })
         {
             var matching = Path.Combine(directory.Path, $"elf-{rid}");
@@ -152,7 +174,8 @@ public class WebUpdatePackageStagerTests
             var mismatched = Path.Combine(directory.Path, $"elf-wrong-{rid}");
             await File.WriteAllBytesAsync(mismatched, BuildElfImage(machine == 62 ? 183 : 62));
             var rejected = false;
-            try { WebUpdatePackageStager.RequireNativeExecutable(mismatched, rid); }
+            try
+            { WebUpdatePackageStager.RequireNativeExecutable(mismatched, rid); }
             catch (InvalidDataException) { rejected = true; }
             await rejected.Should().BeTrue();
         }
@@ -166,7 +189,8 @@ public class WebUpdatePackageStagerTests
             var mismatched = Path.Combine(directory.Path, $"pe-wrong-{rid}.exe");
             await File.WriteAllBytesAsync(mismatched, BuildPeImage((ushort)(machine == 0x8664 ? 0xAA64 : 0x8664)));
             var rejected = false;
-            try { WebUpdatePackageStager.RequireNativeExecutable(mismatched, rid); }
+            try
+            { WebUpdatePackageStager.RequireNativeExecutable(mismatched, rid); }
             catch (InvalidDataException) { rejected = true; }
             await rejected.Should().BeTrue();
         }
@@ -223,6 +247,28 @@ public class WebUpdatePackageStagerTests
         await File.Exists(Path.Combine(extracted, "guiConfigs", "guiNConfig.json")).Should().BeFalse();
         await File.Exists(Path.Combine(extracted, "WebAPIData", "WebAPI-auth.json")).Should().BeFalse();
         await Directory.GetFiles(extracted, "*", SearchOption.AllDirectories).Length.Should().BeEqualTo(2);
+    }
+
+    [Test]
+    [Arguments("linux-riscv64", 243)]
+    [Arguments("linux-loongarch64", 258)]
+    public async Task ManualReleaseCannotBeStagedAsSelfUpdate(string rid, int machine)
+    {
+        using var directory = new TemporaryDirectory();
+        var archive = Path.Combine(directory.Path, "web-app.zip");
+        var identity = new WebUpdatePackageIdentity("v2rayN.WebAPI", "8.0.4", "old-commit", "2026-12-01T00:00:00Z", rid);
+        await WriteArchiveAsync(archive,
+        [
+            ("v2rayN.WebAPI", BuildElfImage(machine)),
+            ("v2rayN.WebAPI.build.json", JsonSerializer.SerializeToUtf8Bytes(identity, new JsonSerializerOptions(JsonSerializerDefaults.Web))),
+        ]);
+        var manifest = CreateManifest(archive, identity.Version, identity.Commit, rid, identity.BuildDate);
+        var destination = Path.Combine(directory.Path, "stage");
+
+        await ExpectInvalidDataAsync(() => WebUpdatePackageStager.VerifyAndExtractAsync(
+            archive, destination, manifest, manifest.Packages[0], CancellationToken.None));
+
+        await Directory.Exists(destination).Should().BeFalse();
     }
 
     [Test]
@@ -345,7 +391,8 @@ public class WebUpdatePackageStagerTests
         {
             await File.WriteAllBytesAsync(path, image);
             var rejected = false;
-            try { WebUpdatePackageStager.RequireNativeExecutable(path, "linux-x64"); }
+            try
+            { WebUpdatePackageStager.RequireNativeExecutable(path, "linux-x64"); }
             catch (InvalidDataException) { rejected = true; }
             await rejected.Should().BeTrue();
         }
@@ -368,7 +415,8 @@ public class WebUpdatePackageStagerTests
         {
             await File.WriteAllBytesAsync(path, image);
             var rejected = false;
-            try { WebUpdatePackageStager.RequireNativeExecutable(path, "win-x64"); }
+            try
+            { WebUpdatePackageStager.RequireNativeExecutable(path, "win-x64"); }
             catch (InvalidDataException) { rejected = true; }
             await rejected.Should().BeTrue();
         }
@@ -439,7 +487,8 @@ public class WebUpdatePackageStagerTests
     private static async Task ExpectInvalidDataAsync(Func<Task<WebUpdatePackageIdentity>> action)
     {
         var rejected = false;
-        try { _ = await action(); }
+        try
+        { _ = await action(); }
         catch (InvalidDataException) { rejected = true; }
         await rejected.Should().BeTrue();
     }

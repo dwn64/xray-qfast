@@ -747,9 +747,6 @@
   <data name="TbSettingsSystemproxy" xml:space="preserve">
     <value>Настройки системного прокси</value>
   </data>
-  <data name="TbSettingsTrayMenuServersLimit" xml:space="preserve">
-    <value>Лимит отображения серверов в контекстном меню трея</value>
-  </data>
   <data name="TbSettingsUdpEnabled" xml:space="preserve">
     <value>Включить UDP</value>
   </data>
@@ -1083,6 +1080,9 @@
   <data name="TbSettingsTunStack" xml:space="preserve">
     <value>Сетевой стек</value>
   </data>
+  <data name="TbSettingsTunDnsMode" xml:space="preserve">
+    <value>Режим DNS</value>
+  </data>
   <data name="TbMtu" xml:space="preserve">
     <value>MTU</value>
   </data>
@@ -1105,7 +1105,7 @@
     <value>Пароль obfs</value>
   </data>
   <data name="TbRuleMatchingTips" xml:space="preserve">
-    <value>(Домен или IP или имя процесса) и порт, и протокол, и InboundTag =&gt; OutboundTag</value>
+    <value>Домен + IP + имя процесса + порт + протокол + входящий тег =&gt; исходящий тег</value>
   </data>
   <data name="TbAutoScrollToEnd" xml:space="preserve">
     <value>Автоматическая прокрутка в конец</value>
@@ -1821,6 +1821,9 @@
   <data name="MsgInsecureConfiguration" xml:space="preserve">
     <value>Обнаружена небезопасная конфигурация: AllowInsecure включён, но сертификат не предоставлен. Это может привести к атаке «человек посередине» (MITM)</value>
   </data>
+  <data name="MsgInsecureXrayNode" xml:space="preserve">
+    <value>Обнаружена небезопасная конфигурация: подключение VLESS к публичному адресу не использует TLS, REALITY или шифрование</value>
+  </data>
   <data name="TbHy2RealmUrl" xml:space="preserve">
     <value>Realm URL</value>
   </data>
@@ -1904,5 +1907,170 @@
   </data>
   <data name="menuAddMasqueServer" xml:space="preserve">
     <value>Добавить сервер [MASQUE]</value>
+  </data>
+  <data name="TbFakeIPv6" xml:space="preserve">
+    <value>FakeIP для IPv6</value>
+  </data>
+  <data name="TbFakeIPv6Tips" xml:space="preserve">
+    <value>Также возвращать фиктивные IPv6-адреса. Требуется включить FakeIP и разрешить DNS-запросы AAAA</value>
+  </data>
+  <data name="FillCorrectFakeIPv6Range" xml:space="preserve">
+    <value>Введите корректный диапазон IPv6 в формате CIDR, содержащий не менее двух адресов, например fc00::/18</value>
+  </data>
+  <data name="menuShowColumns" xml:space="preserve">
+    <value>Показать столбцы</value>
+  </data>
+  <data name="TbWarp" xml:space="preserve">
+    <value>Warp</value>
+  </data>
+  <data name="LvPreResolve" xml:space="preserve">
+    <value>Предварительное разрешение доменных имён серверов</value>
+  </data>
+  <data name="menuFreezeToThisColumn" xml:space="preserve">
+    <value>Закрепить столбцы до этого включительно</value>
+  </data>
+  <data name="menuUnfreezeAllColumns" xml:space="preserve">
+    <value>Снять закрепление всех столбцов</value>
+  </data>
+  <data name="menuCurrentlyFrozenColumns" xml:space="preserve">
+    <value>Закреплено столбцов слева: {0}</value>
+  </data>
+  <data name="menuHideThisColumn" xml:space="preserve">
+    <value>Скрыть этот столбец</value>
+  </data>
+  <data name="XdriveProvider" xml:space="preserve">
+    <value>Шаблон провайдера</value>
+  </data>
+  <data name="XdriveService" xml:space="preserve">
+    <value>Облачный сервис (service)</value>
+  </data>
+  <data name="XdriveRemoteFolder" xml:space="preserve">
+    <value>Удаленная папка (remoteFolder)</value>
+  </data>
+  <data name="XdriveSecrets" xml:space="preserve">
+    <value>Ключи доступа (AK,SK / OAuth)</value>
+  </data>
+  <data name="XdriveS3Endpoint" xml:space="preserve">
+    <value>Эндпоинт S3 (Endpoint)</value>
+  </data>
+  <data name="XdriveS3Region" xml:space="preserve">
+    <value>Регион S3 (Region)</value>
+  </data>
+  <data name="XdriveS3Bucket" xml:space="preserve">
+    <value>Бакет S3 (Bucket)</value>
+  </data>
+  <data name="XdriveS3PathStyle" xml:space="preserve">
+    <value>Режим адресации S3 (PathStyle)</value>
+  </data>
+  <data name="XdriveExtra" xml:space="preserve">
+    <value>Дополнительные параметры XDRIVE (Extra)</value>
+  </data>
+  <data name="XdriveExtraTip" xml:space="preserve">
+    <value>Сырой JSON, формат: { XdriveObject }</value>
+  </data>
+  <data name="TransportHeaderType6" xml:space="preserve">
+    <value>XDRIVE-сервис</value>
+  </data>
+  <data name="TransportPathTip6" xml:space="preserve">
+    <value>Удаленная папка XDRIVE</value>
+  </data>
+  <data name="TbSpeedtestSettings" xml:space="preserve">
+    <value>Настройки тестирования скорости</value>
+  </data>
+  <data name="MsgCheckUpdateViaLatest" xml:space="preserve">
+    <value>Проверка обновлений {0} через перенаправление на последний релиз...</value>
+  </data>
+  <data name="MsgCheckUpdateViaApi" xml:space="preserve">
+    <value>Проверка обновлений {0} через API GitHub...</value>
+  </data>
+  <data name="MsgCheckUpdateViaApiFailed" xml:space="preserve">
+    <value>API GitHub для {0} недоступен</value>
+  </data>
+  <data name="MsgCheckUpdateViaGitRefs" xml:space="preserve">
+    <value>Проверка обновлений {0} по ссылкам Git...</value>
+  </data>
+  <data name="MsgCheckUpdateViaGitRefsFailed" xml:space="preserve">
+    <value>Ссылки Git для {0} недоступны</value>
+  </data>
+  <data name="TbFinalOutboundTag" xml:space="preserve">
+    <value>Финальный outbound</value>
+  </data>
+  <data name="RoutingRuleCatchAllNotAllowed" xml:space="preserve">
+    <value>Правило для всего трафика (без ограничений) запрещено. Вместо этого задайте «Финальный outbound»</value>
+  </data>
+  <data name="RoutingRuleCatchAllMigrated" xml:space="preserve">
+    <value>Правило для всего трафика автоматически преобразовано в «Финальный outbound»</value>
+  </data>
+  <data name="MsgFinalOutboundNodeNotFound" xml:space="preserve">
+    <value>Узел финального outbound {0} не найден. Используется только прокси-узел</value>
+  </data>
+  <data name="MsgFinalOutboundNodeWarning" xml:space="preserve">
+    <value>Узел финального outbound {0}, предупреждение: {1}</value>
+  </data>
+  <data name="MsgFinalOutboundNodeError" xml:space="preserve">
+    <value>Узел финального outbound {0}, ошибка: {1}. Используется только прокси-узел</value>
+  </data>
+  <data name="LvSubscriptionWorkflow" xml:space="preserve">
+    <value>Сценарий обновления подписок</value>
+  </data>
+  <data name="LvSubscriptionWorkflowUpdateWithProxy" xml:space="preserve">
+    <value>Обновлять через прокси</value>
+  </data>
+  <data name="LvSubscriptionWorkflowAutoTest" xml:space="preserve">
+    <value>Тестировать реальную задержку после обновления</value>
+  </data>
+  <data name="LvSubscriptionWorkflowAutoRemoveInvalid" xml:space="preserve">
+    <value>Удалять недействительные по результатам теста</value>
+  </data>
+  <data name="LvSubscriptionWorkflowAutoSort" xml:space="preserve">
+    <value>Сортировать по задержке</value>
+  </data>
+  <data name="LvSubscriptionWorkflowRun" xml:space="preserve">
+    <value>Запустить сценарий</value>
+  </data>
+  <data name="LvSubscriptionWorkflowRunTips" xml:space="preserve">
+    <value>Сценарий выполняется в фоновом режиме. Пожалуйста, подождите</value>
+  </data>
+  <data name="LvSubscriptionWorkflowCompleted" xml:space="preserve">
+    <value>Сценарий завершён</value>
+  </data>
+  <data name="LvSubscriptionWorkflowSelectNone" xml:space="preserve">
+    <value>Выберите подписку</value>
+  </data>
+  <data name="LvSubscriptionWorkflowNoSubscriptions" xml:space="preserve">
+    <value>Нет включённых подписок</value>
+  </data>
+  <data name="menuRemoveInsecureServer" xml:space="preserve">
+    <value>Удалить небезопасные конфигурации</value>
+  </data>
+  <data name="MsgRemoveInsecureServerResult" xml:space="preserve">
+    <value>Удалено небезопасных конфигураций: {0}</value>
+  </data>
+  <data name="TbRuleConditionHeader" xml:space="preserve">
+    <value>Условия совпадения (AND)</value>
+  </data>
+  <data name="TbRuleFieldDomain" xml:space="preserve">
+    <value>Домен</value>
+  </data>
+  <data name="TbRuleFieldIp" xml:space="preserve">
+    <value>IP</value>
+  </data>
+  <data name="TbRuleFieldPort" xml:space="preserve">
+    <value>Порт</value>
+  </data>
+  <data name="TbRuleFieldNetwork" xml:space="preserve">
+    <value>Сеть</value>
+  </data>
+  <data name="TbRuleFieldProtocol" xml:space="preserve">
+    <value>Протокол</value>
+  </data>
+  <data name="TbRuleFieldInboundTag" xml:space="preserve">
+    <value>Входящий тег</value>
+  </data>
+  <data name="TbRuleFieldProcess" xml:space="preserve">
+    <value>Процесс</value>
+  </data>
+  <data name="TbRuleFieldOutboundTag" xml:space="preserve">
+    <value>Исходящий тег</value>
   </data>
 </root>

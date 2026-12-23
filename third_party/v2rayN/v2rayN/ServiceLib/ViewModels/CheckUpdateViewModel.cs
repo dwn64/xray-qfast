@@ -40,7 +40,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
 
     public CheckUpdateViewModel()
     {
-        _config = AppManager.Instance.Config;
+        _config = ConfigTextHandler.Config;
         _config.CheckUpdateItem ??= new();
 
         AppCurrentVersionText = $"当前版本：v{Utils.GetVersionInfo()}";
@@ -185,7 +185,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
 
         if (changed)
         {
-            await ConfigHandler.SaveConfig(_config);
+            await ConfigTextHandler.SaveConfig();
         }
     }
 
@@ -307,7 +307,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
                            .Select(t => t.CoreTypeForStorage)
                            .ToList();
 
-        await ConfigHandler.SaveConfig(_config);
+        await ConfigTextHandler.SaveConfig();
     }
 
     private async Task CheckOnly()
@@ -340,8 +340,9 @@ public partial class CheckUpdateViewModel : MyReactiveObject
                 continue;
             }
 
-            var updateService = new UpdateService(_config, async (success, msg) => await Task.CompletedTask);
-            var result = await updateService.CheckHasUpdateOnly(item.CoreType.Value, item.IsCheckPreRelease, EnableUpdateViaProxy);
+            using var downloadService = await DownloadService.CreateDownloadServiceWithCheck(EnableUpdateViaProxy);
+            var updateService = new UpdateService(downloadService, _config, async (success, msg) => await Task.CompletedTask);
+            var result = await updateService.CheckHasUpdateOnly(item.CoreType.Value, item.IsCheckPreRelease);
             if (result.Success && result.Version != null)
             {
                 await UpdateView(item.CoreType, string.Format(ResUI.MsgCheckUpdateHasNewVersion, item.CoreType, result.Version));
@@ -417,7 +418,8 @@ public partial class CheckUpdateViewModel : MyReactiveObject
                 UpdatedPlusPlus(null, "");
             }
         }
-        await new UpdateService(_config, _updateUI).UpdateGeoFileAll(EnableUpdateViaProxy)
+        using var downloadService = await DownloadService.CreateDownloadServiceWithCheck(EnableUpdateViaProxy);
+        await new UpdateService(downloadService, _config, _updateUI).UpdateGeoFileAll()
             .ContinueWith(t => UpdatedPlusPlus(null, ""));
     }
 
@@ -435,7 +437,8 @@ public partial class CheckUpdateViewModel : MyReactiveObject
 
         if (model.CoreType.HasValue)
         {
-            await new UpdateService(_config, _updateUI).CheckUpdateCore(model.CoreType.Value, preRelease, EnableUpdateViaProxy)
+            using var downloadService = await DownloadService.CreateDownloadServiceWithCheck(EnableUpdateViaProxy);
+            await new UpdateService(downloadService, _config, _updateUI).CheckUpdateCore(model.CoreType.Value, preRelease)
                 .ContinueWith(t => UpdatedPlusPlus(model.CoreType, ""));
         }
     }

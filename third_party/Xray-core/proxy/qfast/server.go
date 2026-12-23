@@ -5,16 +5,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 	qfasttr "github.com/xtls/xray-core/transport/internet/qfast"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -22,20 +22,28 @@ import (
 // Server is the qfast inbound proxy handler.
 type Server struct {
 	psk           string
-	policyManager policy.Manager
+	policyManager *policy.Instance
 	nextPktID     atomic.Uint32
 }
 
 // NewServer constructs a qfast inbound handler from ServerConfig.
 func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
-	p, psk, err := extractQFastContext(ctx, config.Psk, "inbound")
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	if parent == nil {
+		return nil, errors.New("qfast: inbound handler context missing")
+	}
+	psk, err := extractQFastPSK(parent.StreamSettings, config.Psk, "inbound")
 	if err != nil {
 		return nil, err
 	}
-	return &Server{psk: psk, policyManager: p}, nil
+	return &Server{psk: psk, policyManager: instance.Policy}, nil
 }
 
-func (s *Server) QFastPSK() string       { return s.psk }
+func (s *Server) QFastPSK() string { return s.psk }
+func (s *Server) ListenerContext(ctx context.Context) context.Context {
+	return qfasttr.ContextWithPSK(ctx, s.psk)
+}
 func (s *Server) Network() []net.Network { return []net.Network{net.Network_TCP} }
 
 // Process dispatches an accepted TCP stream or UDP datagram session.
@@ -56,7 +64,7 @@ func (s *Server) Process(
 		r.firstBuf = mb[0]
 		dest := *mb[0].UDP
 		w := &udpWriter{writer: conn, dest: dest, nextPktID: &s.nextPktID}
-		return dispatcher.DispatchLink(ctx, dest, &transport.Link{Reader: r, Writer: w})
+		return dispatcher.DispatchLink(ctx, dest, &buf.Link{Reader: r, Writer: w})
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(s.policyManager.ForLevel(0).Timeouts.Handshake))
@@ -76,18 +84,9 @@ func (s *Server) Process(
 	if firstBuf != nil {
 		reader = &buf.BufferedReader{Reader: reader, Buffer: buf.MultiBuffer{firstBuf}}
 	}
-	link := &transport.Link{Reader: reader, Writer: buf.NewWriter(conn)}
+	link := &buf.Link{Reader: reader, Writer: buf.NewWriter(conn)}
 	if err = dispatcher.DispatchLink(ctx, dest, link); err != nil || ctx.Err() != nil {
 		abortStreamWrite(conn)
 	}
 	return err
-}
-
-func init() {
-	common.Must(common.RegisterConfig(
-		(*ServerConfig)(nil),
-		func(ctx context.Context, config interface{}) (interface{}, error) {
-			return NewServer(ctx, config.(*ServerConfig))
-		},
-	))
 }

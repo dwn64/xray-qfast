@@ -1,5 +1,7 @@
-/bin
-!third-part/wintun/bin/wintun.dll
+bin
+!third-part/wintun/bin/
+!third-part/wintun/bin/amd64/
+!third-part/wintun/bin/amd64/wintun.dll
 build
 HevSocks5Tunnel.xcframework
 obj

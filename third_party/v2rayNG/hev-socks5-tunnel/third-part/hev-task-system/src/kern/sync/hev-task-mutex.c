@@ -1,18 +1,19 @@
 /*
  ============================================================================
  Name        : hev-task-mutex.c
- Author      : Heiher <r@hev.cc>
- Copyright   : Copyright (c) 2019 everyone.
+ Author      : hev <r@hev.cc>
+ Copyright   : Copyright (c) 2019 - 2026 hev
  Description : Mutex
  ============================================================================
  */
 
 #include <stddef.h>
 
-#include "kern/task/hev-task.h"
-#include "lib/misc/hev-compiler.h"
+#include <hev-task.h>
+#include <hev-task-mutex.h>
 
-#include "hev-task-mutex.h"
+#include "lib/misc/hev-compiler.h"
+#include "kern/task/hev-task-private.h"
 
 struct _HevTaskMutexNode
 {
@@ -39,6 +40,7 @@ hev_task_mutex_lock (HevTaskMutex *self)
         node.next = self->waiters;
         node.task = hev_task_self ();
         self->waiters = &node;
+        hev_task_keep_stack (node.task);
 
         do {
             hev_task_yield (HEV_TASK_WAITIO);

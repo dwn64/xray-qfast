@@ -277,13 +277,12 @@ public partial class CoreConfigSingboxService
                             }
                             else if (protocolExtra.HopInterval?.Contains('-') ?? false)
                             {
-                                // may be a range like 5-10
                                 var parts = protocolExtra.HopInterval.Split('-');
                                 if (parts.Length == 2 && int.TryParse(parts[0], out var hiL) &&
-                                    int.TryParse(parts[0], out var hiH))
+                                    int.TryParse(parts[1], out var hiH) && hiL >= 5 && hiH >= hiL)
                                 {
-                                    var hi = (hiL + hiH) / 2;
-                                    outbound.hop_interval = hi >= 5 ? $"{hi}s" : outbound.hop_interval;
+                                    outbound.hop_interval = $"{hiL}s";
+                                    outbound.hop_interval_max = $"{hiH}s";
                                 }
                             }
                         }
@@ -407,18 +406,34 @@ public partial class CoreConfigSingboxService
     {
         try
         {
-            var muxEnabled = _node.MuxEnabled ?? false;
-            if (muxEnabled && _config.Mux4SboxItem.Protocol.IsNotEmpty())
+            var muxItem = _node.GetMuxExtra()?.SingBox ?? new();
+            var muxEnabled = muxItem.Enabled ?? false;
+            if (!muxEnabled)
             {
-                var mux = new Multiplex4Sbox()
-                {
-                    enabled = true,
-                    protocol = _config.Mux4SboxItem.Protocol,
-                    max_connections = _config.Mux4SboxItem.MaxConnections,
-                    padding = _config.Mux4SboxItem.Padding,
-                };
-                outbound.multiplex = mux;
+                return;
             }
+            var muxProtocol = muxItem.Protocol;
+            if (!Global.SingboxMuxs.Contains(muxProtocol))
+            {
+                muxProtocol = Global.SingboxMuxs.First();
+            }
+            var connectionsMode = muxItem?.MaxConnections is > 0 || muxItem?.MaxStreams is not > 0;
+            var mux = new Multiplex4Sbox()
+            {
+                enabled = true,
+                protocol = muxProtocol!,
+                padding = muxItem.Padding,
+            };
+            if (connectionsMode)
+            {
+                mux.max_connections = muxItem.MaxConnections;
+                mux.min_streams = muxItem.MinStreams;
+            }
+            else
+            {
+                mux.max_streams = muxItem.MaxStreams;
+            }
+            outbound.multiplex = mux;
         }
         catch (Exception ex)
         {
@@ -463,7 +478,8 @@ public partial class CoreConfigSingboxService
                 insecure = _node.GetAllowInsecure(),
                 alpn = _node.GetAlpn(),
             };
-            if (_config.CoreBasicItem.EnableFragment == true)
+            // sing-box rejects fragment on naive outbounds.
+            if (_config.CoreBasicItem.EnableFragment == true && _node.ConfigType != EConfigType.Naive)
             {
                 tls.fragment = true;
                 tls.record_fragment = true;
@@ -525,7 +541,7 @@ public partial class CoreConfigSingboxService
                         transport.type = nameof(ETransport.http);
                         transport.host = transportExtra.Host.IsNullOrEmpty()
                             ? null
-                            : Utils.String2List(transportExtra.Host);
+                            : JsonUtils.SerializeToArray(Utils.String2List(transportExtra.Host));
                         transport.path = transportExtra.Path.NullIfEmpty();
                         if (!useragentValue.IsNullOrEmpty())
                         {
@@ -542,7 +558,9 @@ public partial class CoreConfigSingboxService
                     // Parse eh and ed parameters from path using regex
                     if (!wsPath.IsNullOrEmpty())
                     {
-                        var edRegex = new Regex(@"[?&]ed=(\d+)");
+                        // Keep the '?' or '&' in front of "ed" out of the match, so removing it
+                        // leaves "/ws?ed=2048&key=value" as "/ws?key=value", not "/ws&key=value".
+                        var edRegex = new Regex(@"(?<=[?&])ed=(\d+)&?");
                         var edMatch = edRegex.Match(wsPath);
                         if (edMatch.Success && int.TryParse(edMatch.Groups[1].Value, out var edValue))
                         {
@@ -550,11 +568,7 @@ public partial class CoreConfigSingboxService
                             transport.early_data_header_name = "Sec-WebSocket-Protocol";
 
                             wsPath = edRegex.Replace(wsPath, "");
-                            wsPath = wsPath.Replace("?&", "?");
-                            if (wsPath.EndsWith('?'))
-                            {
-                                wsPath = wsPath.TrimEnd('?');
-                            }
+                            wsPath = wsPath.TrimEnd('&').TrimEnd('?');
                         }
 
                         var ehRegex = new Regex(@"[?&]eh=([^&]+)");

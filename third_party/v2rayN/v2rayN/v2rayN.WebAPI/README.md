@@ -11,6 +11,8 @@ An independent WebUI or other HTTP client manages its own hosting and configurat
 
 ## Start the API
 
+Linux x64 and ARM64 native installs and app-only updates require **glibc 2.39 or later**.
+
 For a native install, unpack the API release ZIP and start the executable from its install
 directory:
 
@@ -18,13 +20,13 @@ directory:
 cp .env.example .env
 chmod 600 .env
 # Set V2RAYN_WEB_API_KEY in .env for supervised, container, or remote deployments.
-./v2rayN.WebAPI --foreground --no-open
+./v2rayN.WebAPI --foreground
 ```
 
-On Linux, a terminal launch without flags starts the API in the background, detached from the
-terminal, and prints its health endpoint. `--foreground` keeps it attached and stops it safely with
-Ctrl+C, `--stop` stops the instance running for the same data directory, and `--help` prints every
-option together with the common environment variables; `--no-open` suppresses the browser opener.
+The API never opens a browser. On Linux, a terminal launch without flags starts the API in the
+background, detached from the terminal, and prints its health endpoint. `--foreground` keeps it
+attached and stops it safely with Ctrl+C, `--stop` stops the instance running for the same data
+directory, and `--help` prints every option together with the common environment variables.
 Detached children and later helper processes keep the launch context, so an instance started from a
 terminal is never mistaken for a systemd-managed service (systemd exports `INVOCATION_ID` /
 `JOURNAL_STREAM` to everything launched from such a terminal).
@@ -49,6 +51,18 @@ reports the running Backend version, commit, runtime identifier, and runtime cap
 The API option endpoints (including `/api/editor-options` and DNS editor options) are authoritative
 for values derived from ServiceLib; clients should consume these instead of copying enums or
 option lists.
+
+### Core startup on slow devices
+
+`V2RAYN_WEB_CORE_START_TIMEOUT_SECONDS` controls how many seconds the API waits for the Core
+proxy listener on automatic and manual starts. Unset or blank values use 3 seconds.
+Signed 32-bit integers are clamped to 1–300. Other values fail startup.
+
+For example, set `V2RAYN_WEB_CORE_START_TIMEOUT_SECONDS=15` on an ARM device that takes
+several seconds to load GeoData. Use the shell environment, the native executable's
+`.env`, the Compose `.env`, or `/etc/v2rayn-web.env` for systemd. Restart the service
+(or recreate the container) to apply changes. Longer waits also extend background
+startup, native restore and update health checks.
 
 ## Authentication
 
@@ -103,8 +117,9 @@ REST and native EventSource in the target browser. Some browsers block HTTP LAN 
 permission; use an HTTPS API or a same-origin reverse proxy. Never expose an unauthenticated/wildcard
 listener or disable the existing listener/Management Key policies to work around browser limits.
 
-Non-API paths, including `GET /`, return 404. The launcher opens the API health endpoint,
-not a client application. API packages contain no frontend installation directory or placeholder.
+Non-API paths, including `GET /`, return 404. The launcher prints the API health endpoint of the
+instance it started; it never opens a browser or a client application. API packages contain no
+frontend installation directory or placeholder.
 
 ## Prerelease update preferences
 
@@ -137,7 +152,7 @@ the Windows smoke: `Test-Windows.ps1 -Mode startup|update`). The independent `bu
 workflow runs these checks, Windows x64/ARM64 build/startup smoke (the self-update
 replacement/rollback smoke stays on win-x64), native Linux builds, and Linux container builds on
 relevant PRs and pushes to `master`; it can also be dispatched manually or called by a release
-workflow. Releases include Linux x64/ARM64/RISC-V 64/LoongArch 64 and Windows x64/ARM64 packages;
+workflow. The standard WebAPI release packages cover Linux x64/ARM64 and Windows x64/ARM64.
 Linux containers are built for amd64 and arm64.
 
 `Tests/Integration/test-native-update-identity.py <previous-publish-dir> <candidate-publish-dir>`
@@ -164,7 +179,8 @@ worker cleanup, and is included in `Scripts/verify.sh`.
 old helper cannot gain this fix from the candidate package. Stop the instance, back up the
 executable, build identity, data and `.env`, and install the corrected API package. For a failed
 legacy update, retain the previous-application backup and verify the restored application's
-health before discarding it. Systemd/container deployments remain check-only and use redeploy.
+health before discarding it. On platforms listed in the update manifest, systemd and container
+deployments can check for updates. Apply updates by redeploying.
 
 ## Pre-merge product rename and update migration
 
@@ -184,7 +200,7 @@ Do not run the two executables against the same data directory. There is no cros
 helper, executable alias or silent in-place migration. Old-product manifests/packages are not
 accepted by the new updater; new `WebAPI → WebAPI` updates preserve the transactional helper,
 health/PID/lock checks, atomic replacement/rollback and executable/Core/data boundaries.
-Package staging checks Linux ELF64 headers/program tables (x86-64, AArch64, RISC-V, LoongArch) or
+Package staging checks Linux ELF64 headers/program tables (x86-64, AArch64) or
 Windows PE32+ headers (AMD64, ARM64) against the declared RID before replacement; a script,
 truncated image, or wrong-architecture candidate cannot reach shutdown/swap merely by carrying
 the correct JSON identity.
@@ -210,27 +226,29 @@ WebAPI assets, then sign and upload them through the existing `upload-sign.yml` 
 uses the repository GPG key, so a fork that runs this flow publishes with its own
 `GPG_PRIVATE_KEY` secret. `build-WebAPI.yml` can also be dispatched with a tag for package-only
 verification. Web release orchestration and artifact names are RID-based, separately from
-containers and Desktop workflows. riscv64 builds on RISC-V runners with the community .NET SDK;
-loongarch64 builds inside the QEMU loong64 VM with the official Loongson SDK; both run a native
-smoke before packaging. Windows x64/ARM64 have full-install and app-only update ZIPs; Windows
-containers are not built.
+containers and Desktop workflows. Windows x64/ARM64 have full-install and app-only update ZIPs;
+Windows containers are not built.
 
 The API release provides architecture-specific full-install and app-only update ZIPs plus
 `WebAPI-update.json`:
 
-- `v2rayN-linux-64-WebAPI.zip` / `v2rayN-linux-arm64-WebAPI.zip` / `v2rayN-linux-riscv64-WebAPI.zip`
-  / `v2rayN-linux-loong64-WebAPI.zip` — API, runtime files, `.env.example`, and Core bundle.
-- `v2rayN-linux-64-WebAPI-update.zip` / `v2rayN-linux-arm64-WebAPI-update.zip` /
-  `v2rayN-linux-riscv64-WebAPI-update.zip` / `v2rayN-linux-loong64-WebAPI-update.zip` — API
-  executable and build identity only; user data, Core files, credentials, and unrelated files are
-  excluded.
+- `v2rayN-linux-64-WebAPI.zip` / `v2rayN-linux-arm64-WebAPI.zip` — API, runtime files, `.env.example`,
+  and Core bundle.
+- `v2rayN-linux-64-WebAPI-update.zip` / `v2rayN-linux-arm64-WebAPI-update.zip` — API executable and
+  build identity only. The archives exclude user data, Core files, credentials, and unrelated files.
 - `v2rayN-windows-64-WebAPI.zip` / `v2rayN-windows-arm64-WebAPI.zip` — Windows API, runtime/Core
   files, and `.env.example`.
 - `v2rayN-windows-64-WebAPI-update.zip` / `v2rayN-windows-arm64-WebAPI-update.zip` — Windows API
   executable and build identity only; user data, Core files, credentials, and unrelated files are
   excluded.
-- `WebAPI-update.json` — version, commit, per-RID asset names, sizes, and SHA-256 digests. A RID
-  entry a build does not recognize is ignored instead of rejecting the manifest.
+- `WebAPI-update.json` — version, commit, asset names, sizes, and SHA-256 digests for self-update on
+  Linux x64/ARM64 and Windows x64/ARM64. Manifest readers skip unrecognized runtime identifiers.
+
+The separate `build-WebAPI-extra.yml` workflow adds Linux RISC-V 64 and LoongArch 64 ZIPs when
+dispatched manually for a release tag. The `v2rayN-linux-riscv64-WebAPI.zip` and
+`v2rayN-linux-loong64-WebAPI.zip` assets are for manual installation. Their `-update.zip` variants
+are for manual app-only updates. RISC-V 64 builds on RISC-V runners with the community .NET SDK.
+LoongArch 64 builds in a QEMU VM with the Loongson SDK. Both build jobs run smoke tests.
 
 For Docker/Podman, the included `Containerfile` builds only the API and Core runtime.
 The Compose example requires a non-empty Management Key.

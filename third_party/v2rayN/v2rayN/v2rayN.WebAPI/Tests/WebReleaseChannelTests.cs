@@ -27,7 +27,8 @@ public class WebReleaseChannelTests
         await WebReleaseChannel.DefaultRepository.Should().BeEqualTo("2dust/v2rayN");
 
         var rejected = false;
-        try { _ = WebReleaseChannel.BuildReleaseIndexUrl("2dust/v2rayN/../../evil"); }
+        try
+        { _ = WebReleaseChannel.BuildReleaseIndexUrl("2dust/v2rayN/../../evil"); }
         catch (ArgumentException) { rejected = true; }
         await rejected.Should().BeTrue();
         await WebReleaseChannel.IsValidRepository("community-fork/v2rayN").Should().BeTrue();
@@ -78,12 +79,21 @@ public class WebReleaseChannelTests
         await WebUpdatePackageStager.ArtifactArch("win-arm64").Should().BeEqualTo("arm64");
         await WebUpdatePackageStager.FullInstallAssetName("win-arm64").Should().BeEqualTo("v2rayN-windows-arm64-WebAPI.zip");
         await WebUpdatePackageStager.AppOnlyAssetName("win-arm64").Should().BeEqualTo("v2rayN-windows-arm64-WebAPI-update.zip");
-        await WebUpdatePackageStager.IsSupportedRid("linux-riscv64").Should().BeTrue();
-        await WebUpdatePackageStager.IsSupportedRid("linux-loongarch64").Should().BeTrue();
-        await WebUpdatePackageStager.IsSupportedRid("win-arm64").Should().BeTrue();
-        await WebUpdatePackageStager.IsSupportedRid("linux-unknown64").Should().BeFalse();
         await WebUpdatePackageStager.FullInstallAssetName("linux-unknown64").Should().BeNull();
         await WebUpdatePackageStager.AppOnlyAssetName(null).Should().BeNull();
+    }
+
+    [Test]
+    [Arguments("linux-x64", true)]
+    [Arguments("linux-arm64", true)]
+    [Arguments("win-x64", true)]
+    [Arguments("win-arm64", true)]
+    [Arguments("linux-riscv64", false)]
+    [Arguments("linux-loongarch64", false)]
+    [Arguments("linux-unknown64", false)]
+    public async Task SelfUpdateRequiresAReleaseManifestRuntimeIdentifier(string rid, bool supported)
+    {
+        await WebUpdatePackageStager.IsSupportedRid(rid).Should().BeEqualTo(supported);
     }
 
     [Test]

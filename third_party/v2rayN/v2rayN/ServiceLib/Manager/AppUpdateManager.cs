@@ -501,7 +501,7 @@ public sealed class AppUpdateManager
         }
         config.CheckUpdateItem ??= new();
         config.CheckUpdateItem.IgnoredAppVersion = tag;
-        await ConfigHandler.SaveConfig(config);
+        await ConfigTextHandler.SaveConfig();
         Publish(new AppUpdateState
         {
             Kind = AppUpdateStateKind.Idle,

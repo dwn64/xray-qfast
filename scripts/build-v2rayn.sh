@@ -36,7 +36,7 @@ CALLER_SKIP_TESTS="${SKIP_TESTS:-}"
 SKIP_TESTS="${SKIP_TESTS:-0}"
 SKIP_GEO="${SKIP_GEO:-0}"
 
-WINTUN_DEFAULT="$ROOT/third_party/v2rayNG/hev-socks5-tunnel/third-part/wintun/bin/wintun.dll"
+WINTUN_DEFAULT="$ROOT/third_party/v2rayNG/hev-socks5-tunnel/third-part/wintun/bin/amd64/wintun.dll"
 WINTUN_DEFAULT_SHA256="e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
 
 require_windows_asset() {

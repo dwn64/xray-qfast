@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xtls/xray-core/common"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/internal/quicpsk"
@@ -20,6 +20,7 @@ import (
 
 // Listener accepts incoming QFast QUIC-PSK connections and dispatches TCP streams and UDP sessions.
 type Listener struct {
+	ctx        context.Context
 	config     *Config
 	addConn    internet.ConnHandler
 	rawConn    net.PacketConn
@@ -82,10 +83,10 @@ func (l *Listener) snapshotStats() ([]*quic.Conn, quicTotals) {
 
 func (l *Listener) acceptLoop() {
 	for {
-		conn, err := l.listener.Accept(context.Background())
+		conn, err := l.listener.Accept(l.ctx)
 		if err != nil {
-			if err != quic.ErrServerClosed {
-				errors.LogErrorInner(context.Background(), err, "qfast listener accept failed")
+			if err != quic.ErrServerClosed && l.ctx.Err() == nil {
+				errors.LogErrorInner(l.ctx, err, "qfast listener accept failed")
 			}
 			return
 		}
@@ -94,6 +95,8 @@ func (l *Listener) acceptLoop() {
 }
 
 func (l *Listener) serveConn(conn *quic.Conn) {
+	clientCtx, cancel := xctx.ContextWithParents(l.ctx, conn.Context())
+	defer cancel()
 	l.trackConn(conn)
 	closeCode, closeMsg := closeErrOK, ""
 	defer func() {
@@ -167,13 +170,13 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 	}
 	bindCCAndFEC(l.fecConn, conn.RemoteAddr, as, capBps)
 
-	startUDPSessions(conn, func(sc stat.Connection) { l.addConn(sc) }, udpIdle, true)
-	for ctx := conn.Context(); ; {
-		st, err := conn.AcceptStream(ctx)
+	startUDPSessions(conn, func(sc stat.Connection) { l.addConn(clientCtx, sc) }, udpIdle, true)
+	for {
+		st, err := conn.AcceptStream(clientCtx)
 		if err != nil {
 			return
 		}
-		l.addConn(wrapStream(conn, st))
+		l.addConn(clientCtx, wrapStream(conn, st))
 	}
 }
 
@@ -207,8 +210,8 @@ func Listen(
 	if psk == "" {
 		return nil, errors.New("qfast: psk is required on inbound")
 	}
-	rawPkt, err := internet.ListenSystemPacket(
-		context.Background(), &net.UDPAddr{IP: address.IP(), Port: int(port)}, streamSettings.SocketSettings,
+	rawPkt, err := internet.ListenSystemUDP(
+		ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)}, streamSettings.SocketSettings,
 	)
 	if err != nil {
 		return nil, err
@@ -221,7 +224,7 @@ func Listen(
 		return nil, err
 	}
 	l := &Listener{
-		config: cfg, addConn: handler, rawConn: rawPkt, fecConn: fc,
+		ctx: ctx, config: cfg, addConn: handler, rawConn: rawPkt, fecConn: fc,
 		tr: tr, listener: ln, conns: make(map[*quic.Conn]struct{}), stopStats: make(chan struct{}),
 	}
 	l.statsDone = startStatsExporter("server", "server:"+ln.Addr().String(), l.stopStats, l.snapshotStats, fc,
@@ -233,8 +236,4 @@ func Listen(
 		})
 	go l.acceptLoop()
 	return l, nil
-}
-
-func init() {
-	common.Must(internet.RegisterTransportListener(protocolName, Listen))
 }

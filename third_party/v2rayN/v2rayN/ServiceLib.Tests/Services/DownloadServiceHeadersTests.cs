@@ -22,15 +22,21 @@ public class DownloadServiceHeadersTests
             }
             """;
         await HttpRequestHeadersHelper.TryParse(json, out var headers).Should().BeTrue();
-        var service = new DownloadService { AcceptHeader = "*/*", RequestHeaders = headers };
+        IWebProxy? proxy = useProxy ? new WebProxy(server.Url) : null;
+        var handler = proxy is null ? HttpClientHelper.Instance.DirectHandler : HttpClientHelper.CreateProxySocketsHttpHandler(proxy, new());
+        var headersHandler = HttpRequestHeadersHelper.CreateHandler(handler, "CustomSubscriptionClient/1.0", "*/*", headers);
+        using var service = new DownloadService
+        {
+            Handler = headersHandler,
+            DisposeHandler = true,
+        };
         var uri = new UriBuilder(useProxy ? "http://subscription.invalid/sub" : server.Url)
         {
             UserName = "user",
-            Password = "password"
+            Password = "password",
         }.Uri;
-        IWebProxy? proxy = useProxy ? new WebProxy(server.Url) : null;
 
-        var content = await service.TryDownloadString(uri.AbsoluteUri, proxy, "OriginalClient/1.0").WaitAsync(TimeSpan.FromSeconds(20));
+        var content = await service.TryDownloadString(uri.AbsoluteUri).WaitAsync(TimeSpan.FromSeconds(20));
 
         await content.Should().BeEqualTo(SubscriptionHttpServer.Body);
         await (server.Requests.Count >= (failFirstRequest ? 2 : 1)).Should().BeTrue();
@@ -52,12 +58,13 @@ public class DownloadServiceHeadersTests
     {
         await CertPemManager.Instance.Init(new Config { GuiItem = new GUIItem() });
         await using var server = new SubscriptionHttpServer(failFirstRequest);
-        var service = new DownloadService { AcceptHeader = "*/*" };
+        using var handler = HttpRequestHeadersHelper.CreateHandler(HttpClientHelper.CreateSocketsHttpHandler(false, new()), "ExistingClient/1.0", "*/*", null);
+        var service = new DownloadService { Handler = handler };
+        var helper = new DownloaderHelper { Handler = handler };
         var uri = new UriBuilder(server.Url) { UserName = "user", Password = "password" }.Uri;
 
-        var content = await service.TryDownloadString(uri.AbsoluteUri, (IWebProxy?)null, "ExistingClient/1.0").WaitAsync(TimeSpan.FromSeconds(20));
-
-        await content.Should().BeEqualTo(SubscriptionHttpServer.Body);
+        await (await service.TryDownloadString(uri.AbsoluteUri).WaitAsync(TimeSpan.FromSeconds(20))).Should().BeEqualTo(SubscriptionHttpServer.Body);
+        await (await helper.DownloadStringAsync(uri.AbsoluteUri).WaitAsync(TimeSpan.FromSeconds(20))).Should().BeEqualTo(SubscriptionHttpServer.Body);
         foreach (var request in server.Requests)
         {
             await request["Accept"].Should().BeEqualTo("*/*");
@@ -72,21 +79,116 @@ public class DownloadServiceHeadersTests
     {
         await CertPemManager.Instance.Init(new Config { GuiItem = new GUIItem() });
         await using var server = new SubscriptionHttpServer();
-        var subscription = new DownloadService
+        var handler = HttpRequestHeadersHelper.CreateHandler(HttpClientHelper.CreateSocketsHttpHandler(false, new()), "TestClient/1.0", "*/*", new Dictionary<string, string> { ["X-hwid"] = "first-device" });
+        using var subscription = new DownloadService
         {
-            AcceptHeader = "*/*",
-            RequestHeaders = new Dictionary<string, string> { ["X-hwid"] = "first-device" }
+            Handler = handler,
+            DisposeHandler = true,
         };
         var ordinaryDownload = new DownloadService();
 
-        await (await subscription.TryDownloadString(server.Url, (IWebProxy?)null, "TestClient/1.0")).Should().BeEqualTo(SubscriptionHttpServer.Body);
-        await (await ordinaryDownload.TryDownloadString(server.Url, (IWebProxy?)null, "TestClient/1.0")).Should().BeEqualTo(SubscriptionHttpServer.Body);
+        await (await subscription.TryDownloadString(server.Url)).Should().BeEqualTo(SubscriptionHttpServer.Body);
+        await (await ordinaryDownload.TryDownloadString(server.Url)).Should().BeEqualTo(SubscriptionHttpServer.Body);
 
         var requests = server.Requests.ToArray();
         await requests.Length.Should().BeEqualTo(2);
         await requests[0]["X-hwid"].Should().BeEqualTo("first-device");
         await requests[1].ContainsKey("X-hwid").Should().BeFalse();
         await requests[1].ContainsKey("Accept").Should().BeFalse();
+    }
+
+    [Test]
+    public async Task DownloadService_ShouldSendRandomUserAgent()
+    {
+        await CertPemManager.Instance.Init(new Config { GuiItem = new GUIItem() });
+        await using var server = new SubscriptionHttpServer();
+        using var service = new DownloadService();
+
+        await Regex.IsMatch(service.UserAgent, "^[A-Za-z][a-z]{3,9}/\\d{1,2}\\.\\d{1,2}\\.\\d{1,2}$").Should().BeTrue();
+        await service.UserAgent.Contains("Downloader", StringComparison.OrdinalIgnoreCase).Should().BeFalse();
+
+        await (await service.TryDownloadString(server.Url).WaitAsync(TimeSpan.FromSeconds(20)))
+            .Should().BeEqualTo(SubscriptionHttpServer.Body);
+        await (server.Requests.Count >= 1).Should().BeTrue();
+        foreach (var request in server.Requests)
+        {
+            await request["User-Agent"].Should().BeEqualTo(service.UserAgent);
+        }
+    }
+
+    [Test]
+    public async Task DownloadService_ShouldSendSameUserAgentThroughDownloader()
+    {
+        await CertPemManager.Instance.Init(new Config { GuiItem = new GUIItem() });
+        await using var server = new SubscriptionHttpServer();
+        using var service = new DownloadService();
+
+        var content = await service.DownloaderHelper.DownloadStringAsync(server.Url).WaitAsync(TimeSpan.FromSeconds(20));
+
+        await content.Should().BeEqualTo(SubscriptionHttpServer.Body);
+        await (server.Requests.Count >= 1).Should().BeTrue();
+        foreach (var request in server.Requests)
+        {
+            await request["User-Agent"].Should().BeEqualTo(service.UserAgent);
+        }
+    }
+
+    [Test]
+    public async Task Dispose_ShouldReleaseHandlerAfterDownload()
+    {
+        await CertPemManager.Instance.Init(new Config { GuiItem = new GUIItem() });
+        await using var server = new SubscriptionHttpServer();
+        var inner = new TrackingHandler(HttpClientHelper.CreateSocketsHttpHandler(false, new()));
+        var service = new DownloadService { Handler = inner, DisposeHandler = true };
+
+        await (await service.TryDownloadString(server.Url)).Should().BeEqualTo(SubscriptionHttpServer.Body);
+        await (inner.DisposeCount == 0).Should().BeTrue();
+
+        service.Dispose();
+        await (inner.DisposeCount == 1).Should().BeTrue();
+    }
+
+    [Test]
+    public async Task SubscriptionHeadersHandler_ShouldReleaseInnerHandlerAfterDownload()
+    {
+        await CertPemManager.Instance.Init(new Config { GuiItem = new GUIItem() });
+        await using var server = new SubscriptionHttpServer();
+        var inner = new TrackingHandler(HttpClientHelper.CreateSocketsHttpHandler(false, new()));
+        var handler = HttpRequestHeadersHelper.CreateHandler(inner, "TestClient/1.0", "*/*", null);
+        var service = new DownloadService { Handler = handler, DisposeHandler = true };
+
+        await (await service.TryDownloadString(server.Url)).Should().BeEqualTo(SubscriptionHttpServer.Body);
+
+        service.Dispose();
+        await inner.DisposeCount.Should().BeEqualTo(1);
+    }
+
+    private sealed class TrackingHandler : HttpMessageHandler
+    {
+        private readonly HttpMessageInvoker _innerInvoker;
+        private int _disposeCount;
+
+        public TrackingHandler(HttpMessageHandler innerHandler)
+        {
+            _innerInvoker = new HttpMessageInvoker(innerHandler);
+        }
+
+        public int DisposeCount => _disposeCount;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            return _innerInvoker.SendAsync(request, cancellationToken);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Interlocked.Increment(ref _disposeCount);
+                _innerInvoker.Dispose();
+            }
+            base.Dispose(disposing);
+        }
     }
 
     private sealed class SubscriptionHttpServer : IAsyncDisposable

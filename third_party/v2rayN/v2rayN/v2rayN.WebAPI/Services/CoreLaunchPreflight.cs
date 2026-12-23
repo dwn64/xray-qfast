@@ -1,7 +1,4 @@
-using ServiceLib.Enums;
 using ServiceLib.Handler.Builder;
-using ServiceLib.Models.Configs;
-using ServiceLib.Models.Entities;
 using v2rayN.WebAPI.Contracts;
 
 namespace v2rayN.WebAPI.Services;
@@ -11,6 +8,7 @@ internal sealed record CoreLaunchPreflightResult(
     CoreConfigContextBuilderAllResult BuiltContext,
     OperationView? Failure)
 {
+    public TimeSpan ListenerTimeout { get; init; }
     public bool Success => Failure is null;
 }
 

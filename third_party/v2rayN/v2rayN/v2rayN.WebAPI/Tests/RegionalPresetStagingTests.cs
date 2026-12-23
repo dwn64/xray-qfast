@@ -1,12 +1,4 @@
 using System.Collections.Concurrent;
-using System.Net;
-using ServiceLib;
-using ServiceLib.Common;
-using ServiceLib.Enums;
-using ServiceLib.Handler;
-using ServiceLib.Models.Configs;
-using ServiceLib.Models.Dto;
-using ServiceLib.Models.Entities;
 using v2rayN.WebAPI.Services;
 
 namespace v2rayN.WebAPI.Tests;
@@ -45,6 +37,7 @@ public class RegionalPresetStagingTests
         await staged.Routing.TemplateVersion.Should().BeEqualTo("R1");
         await staged.Routing.Items.Count.Should().BeEqualTo(1);
         await staged.Routing.Items[0].Remarks.Should().BeEqualTo("R1-Region rules");
+        await staged.Routing.Items[0].RuleVersion.Should().BeEqualTo(RoutingItem.CurrentRuleVersion);
         await existingDns[0].NormalDNS.Should().BeEqualTo("existing-xray-data");
         await requestedUrls.Count.Should().BeEqualTo(7);
     }
@@ -76,7 +69,7 @@ public class RegionalPresetStagingTests
         var coreGate = new SemaphoreSlim(1, 1);
         var mutationGate = new SemaphoreSlim(1, 1);
         var config = SniffingSettingsIntegrationTests.CreateConfig();
-        config.ConstItem.GeoSourceUrl = "original-geo-source";
+        config.RoutingBasicItem.GeoSourceUrl = "original-geo-source";
         SniffingSettingsIntegrationTests.BindAppManagerConfig(config);
         var runtime = new V2rayRuntime(null!, null!, null!, null!, null!);
         var dnsRows = new List<string> { "original dns" };
@@ -112,10 +105,10 @@ public class RegionalPresetStagingTests
         await applyCalled.Should().BeTrue();
         await capturedStage.Should().NotBeNull();
         await capturedStage!.DnsItems[0].NormalDNS.Should().BeEqualTo("existing-xray-data");
-        await capturedStage.SimpleDnsItem.RemoteDNS.Should().BeEqualTo(ConfigHandler.InitBuiltinSimpleDNS().RemoteDNS);
+        await capturedStage.SimpleDnsItem.RemoteDNS.Should().BeEqualTo(ConfigDbHandler.InitBuiltinSimpleDNS().RemoteDNS);
         await capturedStage.Routing.IsBuiltinFallback.Should().BeTrue();
         await capturedStage.Routing.Items.Count.Should().BeEqualTo(3);
-        await config.ConstItem.GeoSourceUrl.Should().BeEqualTo("original-geo-source");
+        await config.RoutingBasicItem.GeoSourceUrl.Should().BeEqualTo("original-geo-source");
         await dnsRows.SequenceEqual(new[] { "original dns" }).Should().BeTrue();
         await routingRows.SequenceEqual(new[] { "original routing" }).Should().BeTrue();
     }
@@ -182,7 +175,11 @@ public class RegionalPresetStagingTests
                 return Task.FromResult(true);
             });
 
-        if (result.Success) restartCalled = true;
+        if (result.Success)
+        {
+            restartCalled = true;
+        }
+
         await result.Success.Should().BeFalse();
         await result.RollbackSucceeded.Should().BeTrue();
         await restartCalled.Should().BeFalse();
@@ -566,7 +563,7 @@ public class RegionalPresetStagingTests
 
         var staged = await stager.StageAsync(EPresetType.Russia, CreateDnsRows(), [], null, CancellationToken.None);
 
-        var builtin = ConfigHandler.InitBuiltinSimpleDNS();
+        var builtin = ConfigDbHandler.InitBuiltinSimpleDNS();
         await staged.SimpleDnsItem.RemoteDNS.Should().BeEqualTo(builtin.RemoteDNS);
         await staged.SimpleDnsItem.DirectDNS.Should().BeEqualTo(builtin.DirectDNS);
         await staged.DnsItems.All(item => item.Enabled).Should().BeTrue();
@@ -586,7 +583,6 @@ public class RegionalPresetStagingTests
         await staged.Routing.Items[0].Remarks.Should().BeEqualTo("V4-绕过大陆(Whitelist)");
         await staged.Routing.DefaultRemarks.Should().BeEqualTo(staged.Routing.Items[0].Remarks);
         await staged.Routing.Items.All(item => item.RuleNum > 0).Should().BeTrue();
-        await staged.Routing.ExistingDefaultItemId.Should().BeNull();
     }
 
     [Test]
@@ -602,7 +598,6 @@ public class RegionalPresetStagingTests
         await staged.Routing.IsBuiltinFallback.Should().BeTrue();
         await staged.Routing.Items.Count.Should().BeEqualTo(0);
         await staged.Routing.DefaultRemarks.Should().BeNull();
-        await staged.Routing.ExistingDefaultItemId.Should().BeNull();
     }
 
     [Test]
@@ -671,7 +666,7 @@ public class RegionalPresetStagingTests
         var staged = await stager.StageAsync(EPresetType.Russia, CreateDnsRows(), [], null, CancellationToken.None);
 
         await staged.DnsItems[0].NormalDNS.Should().BeEqualTo("existing-xray-data");
-        await staged.SimpleDnsItem.RemoteDNS.Should().BeEqualTo(ConfigHandler.InitBuiltinSimpleDNS().RemoteDNS);
+        await staged.SimpleDnsItem.RemoteDNS.Should().BeEqualTo(ConfigDbHandler.InitBuiltinSimpleDNS().RemoteDNS);
         await staged.Routing.IsBuiltinFallback.Should().BeTrue();
         await staged.Routing.Items.Count.Should().BeEqualTo(3);
     }

@@ -55,7 +55,7 @@ public class TaskManager
 
                 try
                 {
-                    await ConfigHandler.SaveConfig(_config);
+                    await ConfigTextHandler.SaveConfig();
                     await ProfileExManager.Instance.SaveTo();
                 }
                 catch (Exception ex)
@@ -102,8 +102,8 @@ public class TaskManager
     private async Task UpdateTaskRunSubscription()
     {
         var updateTime = ((DateTimeOffset)DateTime.Now).ToUnixTimeSeconds();
-        var lstSubs = (await AppManager.Instance.SubItems())?
-            .Where(t => t.AutoUpdateInterval > 0)
+        var lstSubs = (await ConfigDbQuery.SubscriptionSubItems())?
+            .Where(t => t.IsSubscriptionAutoUpdate())
             .Where(t => updateTime - t.UpdateTime >= t.AutoUpdateInterval * 60)
             .ToList();
 
@@ -116,7 +116,7 @@ public class TaskManager
 
         foreach (var item in lstSubs)
         {
-            await SubscriptionHandler.UpdateProcess(_config, item.Id, true, async (success, msg) =>
+            var handler = new SubscriptionHandler(_config, true, async (success, msg) =>
             {
                 await _updateFunc?.Invoke(success, msg);
                 if (success)
@@ -124,19 +124,21 @@ public class TaskManager
                     Logging.SaveLog($"Update subscription end. {msg}");
                 }
             });
+            await handler.UpdateProcess(item.Id);
             item.UpdateTime = updateTime;
-            await ConfigHandler.AddSubItem(_config, item);
+            await ConfigDbHandler.AddSubItem(item);
             await Task.Delay(1000);
         }
     }
 
     private async Task UpdateTaskRunGeo(int hours)
     {
-        if (_config.GuiItem.AutoUpdateInterval > 0 && hours > 0 && hours % _config.GuiItem.AutoUpdateInterval == 0)
+        if (_config.RoutingBasicItem.AutoUpdateInterval > 0 && hours > 0 && hours % _config.RoutingBasicItem.AutoUpdateInterval == 0)
         {
             Logging.SaveLog("Execute update geo files");
 
-            await new UpdateService(_config, async (success, msg) =>
+            using var downloadService = await DownloadService.CreateDownloadServiceWithCheck(_config.CheckUpdateItem.UpdateViaProxy);
+            await new UpdateService(downloadService, _config, async (success, msg) =>
             {
                 await _updateFunc?.Invoke(false, msg);
             }).UpdateGeoFileAll();

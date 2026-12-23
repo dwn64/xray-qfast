@@ -8,14 +8,14 @@
  */
 
 #include <stdio.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
+#include <hev-sys.h>
 #include <lwip/tcp.h>
 #include <yaml.h>
 #include <hev-task.h>
 #include <hev-task-io.h>
 
 #include "hev-logger.h"
+#include "hev-compat.h"
 #include "hev-tunnel.h"
 #include "hev-config.h"
 #include "hev-config-const.h"
@@ -45,12 +45,14 @@ static char log_file[1024];
 static char pid_file[1024];
 static int max_session_count;
 static int task_stack_size;
+static int wintun_ring_capacity;
 static int tcp_buffer_size;
 static int udp_recv_buffer_size;
 static int udp_copy_buffer_nums;
 static int connect_timeout;
 static int tcp_read_write_timeout;
 static int udp_read_write_timeout;
+static int udp_new_timeout;
 static int limit_nofile;
 static int log_level;
 
@@ -385,6 +387,7 @@ hev_config_parse_misc (yaml_document_t *doc, yaml_node_t *base)
     yaml_node_pair_t *pair;
     int tcp_rw_timeout = -1;
     int udp_rw_timeout = -1;
+    int udp_new_rw_timeout = -1;
     int rw_timeout = -1;
 
     if (!base || YAML_MAPPING_NODE != base->type)
@@ -410,6 +413,8 @@ hev_config_parse_misc (yaml_document_t *doc, yaml_node_t *base)
 
         if (0 == strcmp (key, "task-stack-size"))
             task_stack_size = strtoul (value, NULL, 10);
+        else if (0 == strcmp (key, "wintun-ring-capacity"))
+            wintun_ring_capacity = strtoul (value, NULL, 10);
         else if (0 == strcmp (key, "tcp-buffer-size"))
             tcp_buffer_size = strtoul (value, NULL, 10);
         else if (0 == strcmp (key, "udp-recv-buffer-size"))
@@ -426,6 +431,8 @@ hev_config_parse_misc (yaml_document_t *doc, yaml_node_t *base)
             tcp_rw_timeout = strtoul (value, NULL, 10);
         else if (0 == strcmp (key, "udp-read-write-timeout"))
             udp_rw_timeout = strtoul (value, NULL, 10);
+        else if (0 == strcmp (key, "udp-new-timeout"))
+            udp_new_rw_timeout = strtoul (value, NULL, 10);
         else if (0 == strcmp (key, "pid-file"))
             strncpy (pid_file, value, 1024 - 1);
         else if (0 == strcmp (key, "log-file"))
@@ -445,6 +452,8 @@ hev_config_parse_misc (yaml_document_t *doc, yaml_node_t *base)
         tcp_read_write_timeout = tcp_rw_timeout;
     if (udp_rw_timeout > 0)
         udp_read_write_timeout = udp_rw_timeout;
+    if (udp_new_rw_timeout > 0)
+        udp_new_timeout = udp_new_rw_timeout;
 
     return 0;
 }
@@ -505,6 +514,15 @@ hev_config_parse_doc (yaml_document_t *doc)
     else
         min_task_stack_size = TASK_STACK_SIZE + udp_buffer_size;
 
+    /* Wintun requires a power of two within [128KiB, 64MiB]. */
+    if (wintun_ring_capacity < 0x20000)
+        wintun_ring_capacity = 0x20000;
+    else if (wintun_ring_capacity > 0x4000000)
+        wintun_ring_capacity = 0x4000000;
+    else
+        while (wintun_ring_capacity & (wintun_ring_capacity - 1))
+            wintun_ring_capacity &= wintun_ring_capacity - 1;
+
     if (task_stack_size < min_task_stack_size)
         task_stack_size = min_task_stack_size;
 
@@ -538,12 +556,14 @@ hev_config_reset (void)
 
     max_session_count = 0;
     task_stack_size = 86016;
+    wintun_ring_capacity = 0x80000;
     tcp_buffer_size = 65536;
     udp_recv_buffer_size = 524288;
     udp_copy_buffer_nums = 10;
     connect_timeout = 10000;
     tcp_read_write_timeout = 300000;
     udp_read_write_timeout = 60000;
+    udp_new_timeout = 10000;
     limit_nofile = 65535;
     log_level = HEV_LOGGER_WARN;
 }
@@ -733,6 +753,12 @@ hev_config_get_misc_task_stack_size (void)
 }
 
 int
+hev_config_get_misc_wintun_ring_capacity (void)
+{
+    return wintun_ring_capacity;
+}
+
+int
 hev_config_get_misc_tcp_buffer_size (void)
 {
     return tcp_buffer_size;
@@ -772,6 +798,12 @@ int
 hev_config_get_misc_udp_read_write_timeout (void)
 {
     return udp_read_write_timeout;
+}
+
+int
+hev_config_get_misc_udp_new_timeout (void)
+{
+    return udp_new_timeout;
 }
 
 int

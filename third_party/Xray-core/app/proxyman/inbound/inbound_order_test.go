@@ -3,34 +3,49 @@ package inbound
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 
-	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-type fakeOrderedInbound struct {
+type fakeOrderedProxy struct {
 	tag      string
 	priority bool
 	onStart  func(string)
 	onClose  func(string)
 }
 
-func (f *fakeOrderedInbound) Type() interface{}                     { return nil }
-func (f *fakeOrderedInbound) Tag() string                           { return f.tag }
-func (f *fakeOrderedInbound) ReceiverSettings() *serial.TypedMessage { return nil }
-func (f *fakeOrderedInbound) ProxySettings() *serial.TypedMessage    { return nil }
-func (f *fakeOrderedInbound) StartBeforeOtherInbounds() bool        { return f.priority }
-func (f *fakeOrderedInbound) Start() error {
+func (f *fakeOrderedProxy) Network() []net.Network { return nil }
+func (f *fakeOrderedProxy) Process(context.Context, net.Network, stat.Connection, routing.Dispatcher) error {
+	return nil
+}
+func (f *fakeOrderedProxy) StartBeforeOtherInbounds() bool { return f.priority }
+func (f *fakeOrderedProxy) Start() error {
 	if f.onStart != nil {
 		f.onStart(f.tag)
 	}
 	return nil
 }
-func (f *fakeOrderedInbound) Close() error {
+func (f *fakeOrderedProxy) Close() error {
 	if f.onClose != nil {
 		f.onClose(f.tag)
 	}
 	return nil
+}
+
+func newFakeOrderedHandler(tag string, priority bool, onStart, onClose func(string)) *AlwaysOnInboundHandler {
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &AlwaysOnInboundHandler{
+		Ctx:    ctx,
+		cancel: cancel,
+		Tag:    tag,
+		Proxy:  &fakeOrderedProxy{tag: tag, priority: priority, onStart: onStart, onClose: onClose},
+	}
+	h.closeOnce = sync.OnceValue(h.closeResources)
+	return h
 }
 
 func TestManagerStartsPriorityInboundsFirstDeterministically(t *testing.T) {
@@ -50,21 +65,11 @@ func TestManagerStartsPriorityInboundsFirstDeterministically(t *testing.T) {
 		// Register several normal listener inbounds BEFORE the priority (TUN) inbound.
 		for i := 0; i < 8; i++ {
 			tag := fmt.Sprintf("socks-%d", i)
-			if err := mgr.AddHandler(context.Background(), &fakeOrderedInbound{
-				tag:      tag,
-				priority: false,
-				onStart:  onStart,
-				onClose:  onClose,
-			}); err != nil {
+			if err := mgr.AddHandler(context.Background(), newFakeOrderedHandler(tag, false, onStart, onClose)); err != nil {
 				t.Fatalf("AddHandler(%s): %v", tag, err)
 			}
 		}
-		if err := mgr.AddHandler(context.Background(), &fakeOrderedInbound{
-			tag:      "tun",
-			priority: true,
-			onStart:  onStart,
-			onClose:  onClose,
-		}); err != nil {
+		if err := mgr.AddHandler(context.Background(), newFakeOrderedHandler("tun", true, onStart, onClose)); err != nil {
 			t.Fatalf("AddHandler(tun): %v", err)
 		}
 

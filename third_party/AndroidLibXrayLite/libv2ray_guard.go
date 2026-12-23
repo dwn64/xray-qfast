@@ -63,7 +63,7 @@ func guardBridgeController(operation string, s CoreCallbackHandler, out **CoreCo
 	if recovered := recover(); recovered != nil {
 		_ = bridgePanicError(operation, recovered)
 		if *out == nil {
-			*out = &CoreController{CallbackHandler: s}
+			*out = &CoreController{callback: s}
 		}
 	}
 }

@@ -9,15 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
 	qfasttr "github.com/xtls/xray-core/transport/internet/qfast"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type stubDatagramPipe struct {
@@ -121,21 +121,11 @@ func BenchmarkUDPReaderUnfragmented(b *testing.B) {
 	}
 }
 
-type stubPolicyMgr struct{ p policy.Session }
-
-func (m stubPolicyMgr) Type() interface{}              { return policy.ManagerType() }
-func (m stubPolicyMgr) Start() error                   { return nil }
-func (m stubPolicyMgr) Close() error                   { return nil }
-func (m stubPolicyMgr) ForLevel(uint32) policy.Session { return m.p }
-func (m stubPolicyMgr) ForSystem() policy.System       { return policy.System{} }
-
 type pipeDialer struct{ conn stat.Connection }
 
 func (d pipeDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
 	return d.conn, nil
 }
-func (d pipeDialer) DestIpAddress() net.IP                                 { return nil }
-func (d pipeDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 func TestClientProcessTimeoutOnlySurvivesParentCancel(t *testing.T) {
 	c1, c2 := stdnet.Pipe()
@@ -151,12 +141,22 @@ func TestClientProcessTimeoutOnlySurvivesParentCancel(t *testing.T) {
 
 	reqR, reqW := pipe.New()
 	respR, respW := pipe.New()
-	pm := stubPolicyMgr{p: policy.Session{Timeouts: policy.Timeout{
-		ConnectionIdle: 2 * time.Second,
-		DownlinkOnly:   2 * time.Second,
-		UplinkOnly:     2 * time.Second,
-	}}}
+	pm, err := policy.New(context.Background(), &policy.Config{
+		Level: map[uint32]*policy.Policy{
+			0: {
+				Timeout: &policy.Policy_Timeout{
+					ConnectionIdle: &policy.Second{Value: 2},
+					DownlinkOnly:   &policy.Second{Value: 2},
+					UplinkOnly:     &policy.Second{Value: 2},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("policy.New: %v", err)
+	}
 	cli := &Client{
+		parent:        &proxyman.Handler{Transport: pipeDialer{conn: c1}},
 		server:        &protocol.ServerSpec{Destination: net.UDPDestination(net.IPAddress([]byte{127, 0, 0, 1}), 4433)},
 		psk:           "test",
 		policyManager: pm,
@@ -164,7 +164,7 @@ func TestClientProcessTimeoutOnlySurvivesParentCancel(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- cli.Process(parentCtx, &transport.Link{Reader: reqR, Writer: respW}, pipeDialer{conn: c1})
+		done <- cli.Process(parentCtx, &buf.Link{Reader: reqR, Writer: respW})
 	}()
 
 	// Send first chunk, cancel parentCtx, then have server reply and close cleanly.

@@ -11,6 +11,7 @@ public partial class App : Application
 
         AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException;
         TaskScheduler.UnobservedTaskException += TaskScheduler_UnobservedTaskException;
+        Dispatcher.UIThread.UnhandledException += Dispatcher_UnhandledException;
     }
 
     public override void OnFrameworkInitializationCompleted()
@@ -33,6 +34,7 @@ public partial class App : Application
 
             if (OperatingSystem.IsMacOS())
             {
+                Window.KeyDownEvent.AddClassHandler<Window>(OnMacOSKeyDown, RoutingStrategies.Tunnel);
                 Current?.TryGetFeature<IActivatableLifetime>()?.Activated += OnMacOSActivated;
             }
         }
@@ -40,7 +42,16 @@ public partial class App : Application
         base.OnFrameworkInitializationCompleted();
     }
 
-    #region MacOS Activation
+    #region MacOS
+
+    private static void OnMacOSKeyDown(Window window, KeyEventArgs e)
+    {
+        if (e.Key == Key.W && e.KeyModifiers == KeyModifiers.Meta)
+        {
+            e.Handled = true;
+            window.Close();
+        }
+    }
 
     private void OnMacOSActivated(object? sender, ActivatedEventArgs args)
     {
@@ -65,7 +76,7 @@ public partial class App : Application
                 return;
             }
 
-            if (!AppManager.Instance.Config.UiItem.MacOSShowInDock)
+            if (!ConfigTextHandler.Config.UiItem.MacOSShowInDock)
             {
                 MacAppUtils.SetActivationPolicyAccessory();
             }
@@ -76,7 +87,7 @@ public partial class App : Application
 
     private static void RestoreMacOSAccessoryPolicyAfterMiniaturize(MainWindow mainWindow)
     {
-        if (AppManager.Instance.Config.UiItem.MacOSShowInDock)
+        if (ConfigTextHandler.Config.UiItem.MacOSShowInDock)
         {
             return;
         }
@@ -98,7 +109,7 @@ public partial class App : Application
 
     private static void RestoreMacOSAccessoryPolicy(MainWindow mainWindow)
     {
-        if (AppManager.Instance.Config.UiItem.MacOSShowInDock || MacAppUtils.IsWindowMiniaturized(mainWindow))
+        if (ConfigTextHandler.Config.UiItem.MacOSShowInDock || MacAppUtils.IsWindowMiniaturized(mainWindow))
         {
             return;
         }
@@ -108,7 +119,7 @@ public partial class App : Application
         mainWindow.Focus();
     }
 
-    #endregion MacOS Activation
+    #endregion MacOS
 
     #region App Event
 
@@ -123,6 +134,23 @@ public partial class App : Application
     private void TaskScheduler_UnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
     {
         Logging.SaveLog("TaskScheduler_UnobservedTaskException", e.Exception);
+    }
+
+    private void Dispatcher_UnhandledException(object? sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        // An unhandled exception escaping a dispatcher operation on the UI thread
+        // terminates the process (SIGABRT on macOS). This is observed when the Mac
+        // sleeps/wakes: shutdown- and startup-time callbacks throw while the app is
+        // already closing or not fully initialized. Log and keep the process alive.
+        try
+        {
+            Logging.SaveLog("Dispatcher_UnhandledException", e.Exception);
+        }
+        catch
+        {
+            // Ignore logging failures
+        }
+        e.Handled = true;
     }
 
     private async void MenuAddServerViaClipboardClick(object? sender, EventArgs e)

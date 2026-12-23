@@ -10,7 +10,7 @@ build-cache/
 *.apk
 *.exe
 *.dll
-!third_party/v2rayNG/hev-socks5-tunnel/third-part/wintun/bin/wintun.dll
+!third_party/v2rayNG/hev-socks5-tunnel/third-part/wintun/bin/amd64/wintun.dll
 *.pdb
 *.so
 *.a

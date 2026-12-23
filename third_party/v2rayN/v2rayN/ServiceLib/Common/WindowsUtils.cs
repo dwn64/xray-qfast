@@ -1,3 +1,5 @@
+using CliWrap;
+using CliWrap.Exceptions;
 using Microsoft.Win32;
 
 namespace ServiceLib.Common;
@@ -100,15 +102,22 @@ internal static class WindowsUtils
 
     private static async Task RemoveSingleTunDeviceAsync(string tunName)
     {
+        const int errorNoSuchDevInst = unchecked((int)0xE000020B); // SetupAPI ERROR_NO_SUCH_DEVINST
         try
         {
             var sum = MD5.HashData(Encoding.UTF8.GetBytes(tunName));
             var guid = new Guid(sum);
-            var pnpUtilPath = @"C:\Windows\System32\pnputil.exe";
-            var arg = $$""" /remove-device  "SWD\Wintun\{{{guid}}}" """;
+            var pnpUtilPath = Path.Combine(Environment.SystemDirectory, "pnputil.exe");
+            var deviceId = $@"SWD\Wintun\{guid:B}";
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            _ = await Utils.GetCliWrapOutput(pnpUtilPath, arg, cts.Token);
+            await Cli.Wrap(pnpUtilPath)
+                .WithArguments(["/remove-device", deviceId])
+                .ExecuteAsync(cts.Token);
+        }
+        catch (CommandExecutionException ex) when (ex.ExitCode == errorNoSuchDevInst)
+        {
+            // Both cores are checked, so one of the devices may already be absent.
         }
         catch (Exception ex)
         {

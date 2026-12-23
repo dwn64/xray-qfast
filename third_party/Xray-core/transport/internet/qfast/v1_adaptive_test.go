@@ -168,7 +168,7 @@ func TestStrictMTUMismatchDisconnects(t *testing.T) {
 		ln, err := Listen(context.Background(), xnet.LocalHostIP, 0, &internet.MemoryStreamConfig{
 			ProtocolName:     protocolName,
 			ProtocolSettings: srvCfg,
-		}, func(conn stat.Connection) {
+		}, func(_ context.Context, conn stat.Connection) {
 			go func() {
 				defer conn.Close()
 				_, _ = io.Copy(conn, conn)
@@ -233,7 +233,7 @@ func TestSingleServerMixedZeroRetxAndBandwidthClientsStateless(t *testing.T) {
 	ln, err := Listen(context.Background(), xnet.LocalHostIP, 0, &internet.MemoryStreamConfig{
 		ProtocolName:     protocolName,
 		ProtocolSettings: srvCfg,
-	}, func(conn stat.Connection) {
+	}, func(_ context.Context, conn stat.Connection) {
 		go func() {
 			defer conn.Close()
 			_, _ = io.Copy(conn, conn)

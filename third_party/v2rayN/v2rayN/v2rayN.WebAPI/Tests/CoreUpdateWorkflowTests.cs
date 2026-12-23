@@ -1,9 +1,6 @@
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Text;
-using ServiceLib.Common;
-using ServiceLib.Enums;
-using ServiceLib.Manager;
 using ServiceLib.Resx;
 using v2rayN.WebAPI.Services;
 
@@ -77,6 +74,14 @@ public class CoreUpdateWorkflowTests
 
         await (result == "verified-package").Should().BeTrue();
         await sequence.SequenceEqual(["checking", "downloading", "verifying", "stopping-core", "installing"]).Should().BeTrue();
+    }
+
+    [Test]
+    [Arguments(true, "completed")]
+    [Arguments(false, "failed")]
+    public async Task CoreUpdateTerminalPhaseMatchesOutcome(bool success, string expectedPhase)
+    {
+        await CoreUpdateWorkflow.GetTerminalPhase(success).Should().BeEqualTo(expectedPhase);
     }
 
     [Test]

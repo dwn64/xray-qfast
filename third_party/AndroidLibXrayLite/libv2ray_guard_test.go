@@ -72,7 +72,7 @@ func TestGuardBridgeInt64ErrorAndControllerConvertPanic(t *testing.T) {
 	}
 	cb := testCallback{}
 	ctrl := panickingControllerOperation(cb)
-	if ctrl == nil || ctrl.CallbackHandler != cb {
+	if ctrl == nil || ctrl.GetCallbackHandler() != cb {
 		t.Fatalf("panicking NewCoreController returned %+v, want non-nil controller", ctrl)
 	}
 }

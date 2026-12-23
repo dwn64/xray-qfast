@@ -9,7 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -17,9 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet"
 	qfasttr "github.com/xtls/xray-core/transport/internet/qfast"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -27,36 +26,40 @@ import (
 
 const firstPayloadWait = 25 * time.Millisecond
 
-func extractQFastContext(ctx context.Context, cfgPSK, role string) (policy.Manager, string, error) {
-	p := core.MustFromContext(ctx).GetFeature(policy.ManagerType()).(policy.Manager)
-	ss, _ := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+func extractQFastPSK(ss *internet.MemoryStreamConfig, cfgPSK, role string) (string, error) {
 	if ss == nil {
-		return nil, "", errors.New("qfast: streamSettings missing")
+		return "", errors.New("qfast: streamSettings missing")
 	}
 	tcfg, ok := ss.ProtocolSettings.(*qfasttr.Config)
 	if !ok {
-		return nil, "", errors.New("qfast: ", role, " requires network \"qfast\"")
+		return "", errors.New("qfast: ", role, " requires network \"qfast\"")
 	}
 	if cfgPSK == "" && tcfg != nil {
 		cfgPSK = tcfg.Psk
 	}
 	if cfgPSK == "" {
-		return nil, "", errors.New("qfast: psk password is required")
+		return "", errors.New("qfast: psk password is required")
 	}
-	return p, cfgPSK, nil
+	return cfgPSK, nil
 }
 
 // Client is the qfast outbound proxy handler.
 type Client struct {
+	parent        *proxyman.Handler
 	server        *protocol.ServerSpec
 	psk           string
-	policyManager policy.Manager
+	policyManager *policy.Instance
 	nextPktID     atomic.Uint32
 }
 
 // NewClient constructs a qfast outbound handler from ClientConfig.
 func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
-	p, psk, err := extractQFastContext(ctx, config.Psk, "outbound")
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	if parent == nil {
+		return nil, errors.New("qfast: outbound handler context missing")
+	}
+	psk, err := extractQFastPSK(parent.StreamSettings, config.Psk, "outbound")
 	if err != nil {
 		return nil, err
 	}
@@ -67,11 +70,11 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, errors.New("qfast: invalid server spec").Base(err)
 	}
-	return &Client{server: server, psk: psk, policyManager: p}, nil
+	return &Client{parent: parent, server: server, psk: psk, policyManager: instance.Policy}, nil
 }
 
 // Process tunnels an outbound TCP stream or UDP datagram session through qfast.
-func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -83,10 +86,11 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	isUDP := target.Network == net.Network_UDP
 
 	dialCtx := qfasttr.ContextWithPSK(qfasttr.ContextWithDatagram(ctx, isUDP), c.psk)
-	conn, err := dialer.Dial(dialCtx, c.server.Destination)
+	conn, err := c.parent.Transport.Dial(dialCtx, c.server.Destination)
 	if err != nil {
 		return errors.New("qfast: failed to dial server").Base(err)
 	}
+	conn = c.parent.WrapStatConn(conn)
 	defer func() { _ = conn.Close() }()
 	errors.LogInfo(ctx, "tunneling request to ", target, " via qfast:", c.server.Destination.NetAddr())
 
@@ -402,13 +406,4 @@ func (r *udpReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		b.UDP = &d
 		return buf.MultiBuffer{b}, nil
 	}
-}
-
-func init() {
-	common.Must(common.RegisterConfig(
-		(*ClientConfig)(nil),
-		func(ctx context.Context, config interface{}) (interface{}, error) {
-			return NewClient(ctx, config.(*ClientConfig))
-		},
-	))
 }

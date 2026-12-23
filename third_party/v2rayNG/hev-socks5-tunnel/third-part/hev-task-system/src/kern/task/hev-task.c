@@ -1,22 +1,23 @@
 /*
  ============================================================================
  Name        : hev-task.c
- Author      : Heiher <r@hev.cc>
- Copyright   : Copyright (c) 2017 - 2025 everyone.
+ Author      : hev <r@hev.cc>
+ Copyright   : Copyright (c) 2017 - 2026 hev
  Description :
  ============================================================================
  */
 
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
+
+#include <hev-task.h>
+#include <hev-memory-allocator.h>
 
 #include "lib/misc/hev-compiler.h"
 #include "kern/core/hev-task-system-private.h"
-#include "mem/api/hev-memory-allocator-api.h"
 
 #include "hev-task-private.h"
-
-#include "hev-task.h"
 
 #define HEV_TASK_STACK_SIZE (64 * 1024)
 
@@ -24,25 +25,26 @@ EXPORT_SYMBOL HevTask *
 hev_task_new (int stack_size)
 {
     HevTask *self;
+    char *top;
+
+    if (stack_size < 0)
+        stack_size = HEV_TASK_STACK_SIZE;
+    else if (stack_size < HEV_TASK_CONTEXT_SIZE)
+        stack_size = HEV_TASK_CONTEXT_SIZE;
 
     self = hev_malloc0 (sizeof (HevTask));
     if (!self)
         return NULL;
 
-    self->ref_count = 1;
-    self->next_priority = HEV_TASK_PRIORITY_DEFAULT;
-
-    if (stack_size < 0)
-        stack_size = HEV_TASK_STACK_SIZE;
-
-    self->stack = hev_task_stack_new (stack_size);
-    if (!self->stack) {
+    top = hev_task_stack_new (&self->stack, stack_size);
+    if (!top) {
         hev_free (self);
         return NULL;
     }
 
-    self->stack_bottom = hev_task_stack_get_bottom (self->stack);
-    self->sched_entity.task = self;
+    self->stack_bottom = top - HEV_TASK_CONTEXT_SIZE;
+    self->ref_count = 1;
+    self->next_priority = HEV_TASK_PRIORITY_DEFAULT;
 
     hev_list_add_tail (&hev_task_system_get_context ()->all_tasks,
                        &self->list_node);
@@ -65,9 +67,17 @@ hev_task_unref (HevTask *self)
     if (self->ref_count)
         return;
 
+    hev_task_destroy (self);
+}
+
+void
+hev_task_destroy (HevTask *self)
+{
     hev_list_del (&hev_task_system_get_context ()->all_tasks, &self->list_node);
 
-    hev_task_stack_destroy (self->stack);
+    hev_task_stack_destroy (&self->stack);
+    if (self->swap_mem)
+        hev_free (self->swap_mem);
     hev_free (self);
 }
 
@@ -80,7 +90,7 @@ hev_task_self (void)
 EXPORT_SYMBOL HevTaskState
 hev_task_get_state (HevTask *self)
 {
-    return self->state;
+    return (HevTaskState)self->state;
 }
 
 EXPORT_SYMBOL void
@@ -108,8 +118,10 @@ hev_task_add_fd (HevTask *self, int fd, unsigned int events)
     int count;
 
     reactor = hev_task_system_get_context ()->reactor;
-    count = hev_task_io_reactor_setup_event_fd_gen (
-        revents, fd, HEV_TASK_IO_REACTOR_OP_ADD, events, &self->sched_entity);
+    count = hev_task_io_reactor_setup_event_fd_gen (revents, fd,
+                                                    HEV_TASK_IO_REACTOR_OP_ADD,
+                                                    events,
+                                                    hev_task_to_data (self));
     return hev_task_io_reactor_setup (reactor, revents, count);
 }
 
@@ -121,8 +133,10 @@ hev_task_mod_fd (HevTask *self, int fd, unsigned int events)
     int count;
 
     reactor = hev_task_system_get_context ()->reactor;
-    count = hev_task_io_reactor_setup_event_fd_gen (
-        revents, fd, HEV_TASK_IO_REACTOR_OP_MOD, events, &self->sched_entity);
+    count = hev_task_io_reactor_setup_event_fd_gen (revents, fd,
+                                                    HEV_TASK_IO_REACTOR_OP_MOD,
+                                                    events,
+                                                    hev_task_to_data (self));
     return hev_task_io_reactor_setup (reactor, revents, count);
 }
 
@@ -148,7 +162,7 @@ hev_task_add_whandle (HevTask *self, void *handle)
 
     reactor = hev_task_system_get_context ()->reactor;
     count = hev_task_io_reactor_setup_event_whandle_gen (
-        revents, handle, HEV_TASK_IO_REACTOR_OP_ADD, &self->sched_entity);
+        revents, handle, HEV_TASK_IO_REACTOR_OP_ADD, hev_task_to_data (self));
     if (count < 0)
         return -1;
     return hev_task_io_reactor_setup (reactor, revents, count);
@@ -181,20 +195,29 @@ hev_task_yield (HevTaskYieldType type)
     hev_task_system_schedule (type);
 }
 
-EXPORT_SYMBOL __attribute__ ((noinline)) void
+EXPORT_SYMBOL void
+hev_task_trim_stack (void)
+{
+    hev_task_system_trim_stack ();
+}
+
+EXPORT_SYMBOL void
 hev_task_release_stack (HevTask *self)
 {
     HevTaskSystemContext *ctx = hev_task_system_get_context ();
-    void *sp = __builtin_frame_address (0);
 
     if (self != ctx->current_task)
         return;
 
-    /* Running on another stack, e.g. in hev_task_call_jump. */
-    if (sp <= hev_task_stack_get_base (self->stack) || sp > self->stack_bottom)
-        return;
+    hev_task_system_trim_stack ();
+}
 
-    hev_task_stack_release (self->stack, sp);
+EXPORT_SYMBOL void
+hev_task_swap_out_stack (void)
+{
+    HevTaskSystemContext *ctx = hev_task_system_get_context ();
+
+    ctx->current_task->swap_req = 1;
 }
 
 EXPORT_SYMBOL unsigned int
@@ -218,6 +241,7 @@ hev_task_run (HevTask *self, HevTaskEntry entry, void *data)
 
     self->entry = entry;
     self->data = data;
+    self->swap_req = 0;
     self->priority = self->next_priority;
     self->sched_key = self->next_priority;
 
