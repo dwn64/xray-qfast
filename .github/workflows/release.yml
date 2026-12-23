@@ -1,0 +1,238 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag，例如 v1.0.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Resolve tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [ -z "$TAG" ]; then
+            echo "release tag is empty" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" != "tag" ] && [ -z "$INPUT_TAG" ]; then
+            echo "workflow_dispatch requires a tag input" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+          elif gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "xray-qfast $TAG" --generate-notes
+          else
+            gh release create "$TAG" --draft --title "xray-qfast $TAG" --generate-notes --target "$GITHUB_SHA"
+          fi
+
+  xray:
+    name: Xray core (qfast)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: third_party/Xray-core/go.mod
+          cache: false
+
+      - name: Build and test Xray
+        run: bash scripts/build-xray.sh
+
+      - name: Upload xray assets
+        run: |
+          gh release upload "$TAG" \
+            dist/xray-qfast-linux-amd64 \
+            dist/xray-qfast-linux-arm64 \
+            dist/xray-qfast-windows-amd64.exe \
+            dist/xray-qfast-windows-arm64.exe \
+            --clobber
+
+  xui:
+    name: 3x-ui panel (linux amd64 + arm64)
+    needs: [prepare, xray]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: third_party/3x-ui/go.mod
+          cache: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install ARM64 cross compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+
+      - name: Download Linux Xray binaries from release
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" \
+            --pattern "xray-qfast-linux-amd64" \
+            --pattern "xray-qfast-linux-arm64" \
+            --dir dist --clobber
+          chmod +x dist/xray-qfast-linux-*
+
+      - name: Fetch geo data & build 3x-ui
+        run: |
+          bash scripts/fetch-geo.sh dist/geo
+          XUI_TARGETS="linux/amd64 linux/arm64" bash scripts/build-3xui.sh
+
+      - name: Upload 3x-ui assets
+        run: |
+          gh release upload "$TAG" \
+            dist/xray-qfast-3x-ui-linux-amd64.tar.gz \
+            dist/xray-qfast-3x-ui-linux-arm64.tar.gz \
+            --clobber
+
+  android:
+    name: Android（AAR + 签名 APK）
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: third_party/AndroidLibXrayLite/go.mod
+          cache: false
+
+      - uses: actions/setup-java@v6.1.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v4.0.4
+        with:
+          log-accepted-android-sdk-licenses: false
+          cmdline-tools-version: "14742923"
+          packages: "platforms;android-37.0 build-tools;37.0.0 platform-tools"
+
+      - name: Install NDKs
+        run: sdkmanager --channel=0 --install "ndk;29.0.14206865" "ndk;30.0.16248370"
+
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261117202452-47699113848a
+          go env GOPATH
+
+      - name: Build AAR and signed release APK
+        env:
+          VARIANT: release
+          UNIVERSAL: "1"
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: bash scripts/build-android.sh
+
+      - name: Upload AAR and APK assets
+        run: gh release upload "$TAG" dist/xray-qfast-libv2ray.aar dist/xray-qfast_*.apk --clobber
+
+  v2rayn:
+    name: v2rayN（Windows 包）
+    needs: [prepare, xray]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-dotnet@v6.0.0
+        with:
+          dotnet-version: "10.0.1xx"
+
+      - name: Download Windows xray from release
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" \
+            --pattern "xray-qfast-windows-amd64.exe" \
+            --dir dist --clobber
+
+      - name: Package v2rayN
+        run: bash scripts/build-v2rayn.sh
+
+      - name: Upload v2rayN asset
+        run: gh release upload "$TAG" dist/xray-qfast-win-x64.zip --clobber
+
+  publish:
+    name: Generate checksums and publish
+    needs: [prepare, xray, xui, android, v2rayn]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Download all release assets
+        run: |
+          mkdir -p release
+          gh release download "$TAG" --dir release --clobber
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release || exit 1
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 |
+            sort -z | xargs -0 sha256sum > /tmp/SHA256SUMS
+          mv /tmp/SHA256SUMS SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload SHA256SUMS and publish release
+        run: |
+          gh release upload "$TAG" release/SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false --title "xray-qfast $TAG"

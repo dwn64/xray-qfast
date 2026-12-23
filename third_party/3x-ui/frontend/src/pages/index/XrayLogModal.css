@@ -1,0 +1,86 @@
+.log-event-tag {
+  margin: 0;
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 6px;
+}
+
+.log-route {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.log-addr {
+  word-break: break-all;
+}
+
+.log-arrow {
+  opacity: 0.5;
+}
+
+.log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+.log-meta-pair {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  word-break: break-all;
+}
+
+.log-meta-key {
+  font-size: 10px;
+  text-transform: uppercase;
+  opacity: 0.6;
+  letter-spacing: 0.04em;
+}
+
+.xraylog-modal-mobile .ant-modal-content {
+  border-radius: 0;
+  height: 100vh;
+}
+
+.xraylog-modal-mobile .ant-modal-body {
+  padding: 12px;
+}
+
+.xraylog-table {
+  --log-blocked: #e04141;
+  --log-proxy: #3c89e8;
+
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.xraylog-table td,
+.xraylog-table th {
+  padding: 2px 15px;
+  text-align: left;
+}
+
+.xraylog-table .log-row-1 {
+  color: var(--log-blocked);
+}
+
+.xraylog-table .log-row-2 {
+  color: var(--log-proxy);
+}
+
+body.dark .xraylog-table {
+  --log-blocked: #ff7575;
+  --log-proxy: #6aa6ee;
+}
+
+html[data-theme='ultra-dark'] .xraylog-table {
+  --log-blocked: #ff8a8a;
+  --log-proxy: #7fb6f1;
+}

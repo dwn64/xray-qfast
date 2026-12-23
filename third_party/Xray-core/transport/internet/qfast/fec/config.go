@@ -1,0 +1,298 @@
+package fec
+
+import (
+	"encoding/binary"
+	"net"
+	"time"
+)
+
+const (
+	ModeAuto, ModeFixed, ModeOff                  = "auto", "fixed", "off"
+	ProfileZeroRetx, ProfileBalanced              = "zero-retx", "balanced"
+	ProfileBandwidth, ProfileEco, ProfileExtreme  = "bandwidth", "eco", "extreme"
+	TierSmall, TierMedium, TierBulk, TierMegaBulk = 0, 1, 2, 3
+
+	// Wire header byte 0 layout: [magic:2=0b11][frameType:2][flags:4].
+	headerMagicMask, headerMagic         = 0xC0, 0xC0
+	frameTypeShift, frameTypeMask        = 4, 0x03
+	frameData, frameParity               = uint8(0), uint8(1)
+	frameFeedback, frameRawSeq           = uint8(2), uint8(3)
+	flagSmallBucket, flagDup             = uint8(1 << 0), uint8(1 << 1)
+	flagXOROnly, flagDataSeq             = uint8(1 << 2), uint8(1 << 3)
+	fbSubFeedbackV2, fbSubOwd            = uint8(0x01), uint8(0x04)
+	fbFlagHeavilyReordered               = uint8(1 << 0)
+	OWDUnavailable                uint16 = 0xFFFF
+
+	HeaderSize, FeedbackSize                 = 12, 40
+	owdFrameSize, owdBucketCount             = 16, 8
+	owdMaxJumpUs                             = 10_000_000
+	owdSendSpacing, owdBucketDuration        = 100 * time.Millisecond, 2500 * time.Millisecond
+	MaxDataShards, MaxParityShards           = 32, 32
+	MaxTotalShards                           = 48
+	MaxPayloadSize, MaxShardBufSize          = 1452, 1454
+	MaxPeerStates, MaxGroupsPerPeer          = 4096, 512
+	UnauthMaxGroupsPerPeer                   = 2
+	DefaultMaxRXShardBytes                   = 64 * 1024 * 1024
+	UnauthMaxRXShardBytes                    = 2 * 1024 * 1024
+	UnauthMaxPeersPerIP                      = 4
+	UnauthMaxTotalPeers                      = 64
+	DefaultMaxOverhead                       = 50
+	DefaultBandwidthMaxOH                    = 40
+	DefaultZeroRetxMaxOH                     = 100
+	DefaultSmallThreshold                    = 256
+	DefaultDataShards                        = 8
+	DefaultParityShards                      = 2
+	DefaultFlushInterval                     = 8 * time.Millisecond
+	DefaultSocketBufBytes                    = 7 * 1024 * 1024
+	smallBucketBit                    uint32 = 1 << 31
+	peerIdleTimeout                          = 90 * time.Second
+	unauthPeerIdleTimeout                    = 5 * time.Second
+	groupIdleTimeout                         = 1500 * time.Millisecond
+	tierIdleResetWindow                      = 800 * time.Millisecond
+	feedbackInterval                         = 100 * time.Millisecond
+	feedbackUrgentMinGap                     = 20 * time.Millisecond
+	firstPktDupIdleWindow                    = 2 * time.Second
+	firstPktDupBurstCount                    = 3
+)
+
+var (
+	monoEpoch        = time.Now()
+	defaultAutoMaxOH = map[string]int{ProfileBalanced: DefaultMaxOverhead, ProfileBandwidth: DefaultBandwidthMaxOH}
+)
+
+func monoMicros(now time.Time) uint32 { return uint32(now.Sub(monoEpoch).Microseconds()) }
+
+// Config configures a PacketConn FEC wrapper.
+type Config struct {
+	Mode, Profile                              string
+	MaxOverhead, DataShards, ParityShards      int
+	SmallThreshold, MaxPayload                 int
+	FlushInterval                              time.Duration
+	FirstPktDup, IsServer                      bool
+	MaxRXShardBytes, UnauthRXShardBytes        int64
+	explicitMaxOverhead, explicitFlushInterval bool
+	OnParamsChanged                            func(int, int, time.Duration, uint64)
+	OnLinkFeedback                             func(LinkFeedback)
+	RTTStatsProvider                           func() (time.Duration, time.Duration, time.Duration)
+}
+
+func defInt[T ~int | ~int64](v, def T) T {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
+func (c Config) normalized() Config {
+	if c.Mode != ModeFixed && c.Mode != ModeOff {
+		c.Mode = ModeAuto
+	}
+	switch c.Profile {
+	case ProfileEco:
+		c.Profile = ProfileBalanced
+	case ProfileBalanced, ProfileBandwidth, ProfileExtreme:
+	default:
+		c.Profile = ProfileZeroRetx
+	}
+	c.MaxOverhead = clampInt(c.MaxOverhead, 0, 100)
+	if c.MaxOverhead > 0 {
+		c.explicitMaxOverhead = true
+	} else if c.Mode == ModeAuto {
+		c.MaxOverhead = defInt(defaultAutoMaxOH[c.Profile], DefaultZeroRetxMaxOH)
+	}
+	c.MaxRXShardBytes = defInt(c.MaxRXShardBytes, int64(DefaultMaxRXShardBytes))
+	c.UnauthRXShardBytes = defInt(c.UnauthRXShardBytes, int64(UnauthMaxRXShardBytes))
+	c.DataShards = clampInt(defInt(c.DataShards, DefaultDataShards), 1, MaxDataShards)
+	c.ParityShards = clampInt(c.ParityShards, 0, min(MaxParityShards, MaxTotalShards-c.DataShards))
+	c.explicitFlushInterval = c.FlushInterval > 0
+	c.FlushInterval = clampVal(defInt(c.FlushInterval, DefaultFlushInterval), time.Millisecond, 100*time.Millisecond)
+	c.SmallThreshold = clampInt(defInt(c.SmallThreshold, DefaultSmallThreshold), 64, 600)
+	if c.MaxPayload <= 0 || c.MaxPayload > MaxPayloadSize {
+		c.MaxPayload = MaxPayloadSize
+	}
+	return c
+}
+
+// Stats exposes cumulative packet counters and live adaptive FEC telemetry.
+type Stats struct {
+	TxData, TxParity, TxDup, TxRawSeq, TxFeedback              uint64
+	RxData, RxParity, RxDupDropped, RxRecovered, RxUnrecovered uint64
+	RxFeedback, RxPassthrough                                  uint64
+	CurrentD, CurrentP, CurrentTier                            int
+	RatioMilli, DeliveryBps                                    uint64
+	RawLossBps, ReorderPkts, ReorderAgeMs, OWDDeltaMs          uint16
+}
+
+// LinkFeedback carries receiver-measured link metrics delivered to congestion control.
+type LinkFeedback struct {
+	WindowMs, RawLossBps, RxTotal, LostTotal          uint16
+	Recovered, Unrecovered, ReorderPkts, ReorderAgeMs uint16
+	OWDDeltaMs                                        uint16
+	MaxBurst                                          uint8
+	HeavilyReorder                                    bool
+	RxWireBytes                                       uint32
+	DeliveryBps                                       uint64
+}
+
+type feedbackMsg struct {
+	sessionID, rxWireBytes, deliveryBps, rxBytesKB    uint32
+	windowMs, rawLossBps, rxTotal, lostTotal          uint16
+	recovered, unrecovered, reorderPkts, reorderAgeMs uint16
+	owdDeltaMs                                        uint16
+	maxBurst, flags                                   uint8
+}
+
+func (m feedbackMsg) toLinkFeedback() LinkFeedback {
+	return LinkFeedback{
+		WindowMs: m.windowMs, RawLossBps: m.rawLossBps, MaxBurst: m.maxBurst,
+		HeavilyReorder: m.flags&fbFlagHeavilyReordered != 0,
+		RxTotal:        m.rxTotal, LostTotal: m.lostTotal, Recovered: m.recovered, Unrecovered: m.unrecovered,
+		RxWireBytes: m.rxWireBytes, DeliveryBps: uint64(m.deliveryBps),
+		ReorderPkts: m.reorderPkts, ReorderAgeMs: m.reorderAgeMs, OWDDeltaMs: m.owdDeltaMs,
+	}
+}
+
+func encodeHeader(dst []byte, ftype, flags, d, p, shardIdx uint8, sessionID, groupID uint32) {
+	dst[0] = headerMagic | ((ftype & frameTypeMask) << frameTypeShift) | (flags & 0x0F)
+	dst[1], dst[2], dst[3] = d, p, shardIdx
+	binary.BigEndian.PutUint32(dst[4:8], sessionID)
+	binary.BigEndian.PutUint32(dst[8:12], groupID)
+}
+
+func isFECFrame(b []byte) bool { return len(b) > 0 && (b[0]&headerMagicMask) == headerMagic }
+
+func encodeFeedback(dst []byte, m feedbackMsg) {
+	be := binary.BigEndian
+	dst[0], dst[1], dst[10], dst[11] = headerMagic|(frameFeedback<<frameTypeShift)|fbSubFeedbackV2, 1, m.maxBurst, m.flags
+	be.PutUint16(dst[2:4], m.windowMs)
+	be.PutUint32(dst[4:8], m.sessionID)
+	be.PutUint16(dst[8:10], m.rawLossBps)
+	be.PutUint16(dst[12:14], m.rxTotal)
+	be.PutUint16(dst[14:16], m.lostTotal)
+	be.PutUint16(dst[16:18], m.recovered)
+	be.PutUint16(dst[18:20], m.unrecovered)
+	be.PutUint32(dst[20:24], m.rxWireBytes)
+	be.PutUint32(dst[24:28], m.deliveryBps)
+	be.PutUint16(dst[28:30], m.reorderPkts)
+	be.PutUint16(dst[30:32], m.reorderAgeMs)
+	be.PutUint16(dst[32:34], m.owdDeltaMs)
+	clear(dst[34:40])
+}
+
+func decodeFeedback(src []byte) (feedbackMsg, bool) {
+	if len(src) < FeedbackSize || (src[0]&0x0F) != fbSubFeedbackV2 {
+		return feedbackMsg{}, false
+	}
+	be := binary.BigEndian
+	wb := be.Uint32(src[20:24])
+	return feedbackMsg{
+		windowMs: be.Uint16(src[2:4]), sessionID: be.Uint32(src[4:8]), rawLossBps: be.Uint16(src[8:10]),
+		maxBurst: src[10], flags: src[11], rxTotal: be.Uint16(src[12:14]), lostTotal: be.Uint16(src[14:16]),
+		recovered: be.Uint16(src[16:18]), unrecovered: be.Uint16(src[18:20]), rxWireBytes: wb,
+		deliveryBps: be.Uint32(src[24:28]), reorderPkts: be.Uint16(src[28:30]),
+		reorderAgeMs: be.Uint16(src[30:32]), owdDeltaMs: be.Uint16(src[32:34]), rxBytesKB: wb / 1024,
+	}, true
+}
+
+type owdBucket struct {
+	set      bool
+	started  time.Time
+	minOffUs int32
+}
+
+// owdTracker estimates relative one-way queuing delay with a windowed min-offset baseline
+// and a 3-sample median filter to reject single-packet scheduling spikes.
+type owdTracker struct {
+	init, valid            bool
+	lastAt                 time.Time
+	buckets                [owdBucketCount]owdBucket
+	curIdx, recCnt, recPos int
+	recent                 [3]uint16
+}
+
+func (o *owdTracker) record(sendMonoUs uint32, now time.Time) uint16 {
+	offUs := int32(monoMicros(now) - sendMonoUs)
+	minOff, found := o.minOffset(now)
+	diff := int32(offUs - minOff)
+	if !o.init || !found || now.Sub(o.lastAt) >= 60*time.Second || diff > owdMaxJumpUs || diff < -owdMaxJumpUs {
+		*o = owdTracker{init: true, valid: true, lastAt: now, recCnt: 1, recPos: 1}
+		o.buckets[0] = owdBucket{set: true, started: now, minOffUs: offUs}
+		return 0
+	}
+	o.lastAt = now
+	if b := &o.buckets[o.curIdx]; !b.set || now.Sub(b.started) >= owdBucketDuration {
+		o.curIdx = (o.curIdx + 1) % owdBucketCount
+		o.buckets[o.curIdx] = owdBucket{set: true, started: now, minOffUs: offUs}
+	} else if int32(offUs-b.minOffUs) < 0 {
+		b.minOffUs = offUs
+	}
+	minOff, _ = o.minOffset(now)
+	deltaUs := max(int32(0), int32(offUs-minOff))
+	o.recent[o.recPos] = uint16(min(uint32(deltaUs)/1000, 60000))
+	o.recPos = (o.recPos + 1) % 3
+	o.recCnt = min(o.recCnt+1, 3)
+	o.valid = true
+	return o.median()
+}
+
+func (o *owdTracker) minOffset(now time.Time) (best int32, found bool) {
+	maxAge := owdBucketCount * owdBucketDuration
+	for i := range o.buckets {
+		b := &o.buckets[i]
+		if !b.set || now.Sub(b.started) > maxAge {
+			b.set = false
+		} else if !found || int32(b.minOffUs-best) < 0 {
+			best, found = b.minOffUs, true
+		}
+	}
+	return
+}
+
+func (o *owdTracker) median() uint16 {
+	switch {
+	case !o.valid || o.recCnt == 0:
+		return OWDUnavailable
+	case o.recCnt == 1:
+		return o.recent[0]
+	case o.recCnt == 2:
+		return uint16((uint32(o.recent[0]) + uint32(o.recent[1])) / 2)
+	default:
+		a, b, c := o.recent[0], o.recent[1], o.recent[2]
+		return a + b + c - min(a, b, c) - max(a, b, c)
+	}
+}
+
+func (o *owdTracker) current(now time.Time) uint16 {
+	if !o.valid || (!o.lastAt.IsZero() && now.Sub(o.lastAt) > 5*time.Second) {
+		return OWDUnavailable
+	}
+	return o.median()
+}
+
+func (pc *PacketConn) maybeSendOwdSample(tp *txPeer, addr net.Addr, now time.Time) {
+	if tp == nil || addr == nil {
+		return
+	}
+	nowNs, prevNs := now.UnixNano(), tp.lastOwdNs.Load()
+	if (prevNs > 0 && nowNs-prevNs < int64(owdSendSpacing)) || !tp.lastOwdNs.CompareAndSwap(prevNs, nowNs) {
+		return
+	}
+	var pkt [owdFrameSize]byte
+	pkt[0], pkt[1] = headerMagic|(frameFeedback<<frameTypeShift)|fbSubOwd, 1
+	binary.BigEndian.PutUint32(pkt[4:8], tp.sessionID)
+	binary.BigEndian.PutUint32(pkt[8:12], monoMicros(now))
+	_, _ = pc.WriteRawUnwrapped(pkt[:], addr)
+}
+
+func (pc *PacketConn) handleRXOwd(raw []byte, addr net.Addr, now time.Time) {
+	if len(raw) < owdFrameSize {
+		return
+	}
+	sessID, sendUs := binary.BigEndian.Uint32(raw[4:8]), binary.BigEndian.Uint32(raw[8:12])
+	pc.rxMu.Lock()
+	if rp := pc.rxBySess[sessID]; rp != nil && rp.authenticated {
+		rp.lastAddr, rp.lastSeen = addr, now
+		rp.owd.record(sendUs, now)
+	}
+	pc.rxMu.Unlock()
+}

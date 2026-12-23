@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package xray.transport.internet.qfast;
+option csharp_namespace = "Xray.Transport.Internet.Qfast";
+option go_package = "github.com/xtls/xray-core/transport/internet/qfast";
+option java_package = "com.xray.transport.internet.qfast";
+option java_multiple_files = true;
+
+message FECConfig {
+  string mode = 1;            // "auto" (default), "fixed", "off"
+  uint32 max_overhead = 2;    // auto mode max redundancy percent (0=profile default, 1..100)
+  uint32 data_shards = 3;     // fixed mode data shards (1..32, default 8)
+  uint32 parity_shards = 4;   // fixed mode parity shards (0..32, default 2)
+  uint32 flush_ms = 5;        // early flush timeout ms (1..100, default 8)
+  bool disable_first_pkt_dup = 6; // invert so proto3 zero-value enables cold-start dup by default
+  uint32 small_threshold = 7; // small-bucket threshold bytes (64..600, default 256)
+  string profile = 8;         // auto mode profile: "zero-retx" (default), "balanced", "bandwidth", "extreme"
+}
+
+message Config {
+  string psk = 1;                  // optional fallback if not supplied via proxy settings
+  string cipher = 2;               // "aegis-128l" (default), "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"
+  uint32 mtu = 3;                  // QUIC InitialPacketSize (800..1420, default 1200)
+  string congestion = 4;           // "auto" (default), "auto-bandwidth" ("dynamic-brutal"), "brutal", "bbr", "reno"
+  string bbr_profile = 5;          // "aggressive" (default), "standard", "conservative"
+  uint64 up_mbps = 6;              // uplink physical wire budget in Mbps
+  uint64 down_mbps = 7;            // downlink hint sent to server in 0-RTT control stream (Mbps)
+  bool brutal_loss_comp = 8;       // optional Brutal loss compensation (auto-capped with FEC)
+  FECConfig fec = 9;
+  int32 replay_window_sec = 10;    // default 300; <0 disables timestamp check
+  bool disable_replay_timestamp = 11;
+  uint32 idle_timeout_sec = 12;    // default 30
+  uint32 keep_alive_sec = 13;      // default 10 (0 if disable_keep_alive)
+  bool disable_keep_alive = 14;
+  uint32 udp_idle_timeout_sec = 15; // default 60
+  uint64 stream_receive_window = 16; // default 8 MiB
+  uint64 conn_receive_window = 17;   // default 20 MiB
+  int64 max_incoming_streams = 18;   // default 1024
+  bool strict_anti_amplification = 19;
+  string device_id = 20;             // optional user-configured client identity for server profile & BDP caching
+  string device_cache_file = 21;     // optional server JSON file path to persist cached device profiles across restarts
+}

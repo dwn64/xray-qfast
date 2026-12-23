@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint（workflow + scripts）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: third_party/Xray-core/go.mod
+          cache: false
+
+      - name: Install linters
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+      - name: Shellcheck build scripts
+        run: shellcheck -x scripts/*.sh tools/verify-release.sh tools/qfast-updater/*.sh
+
+      - name: Test qfast-updater
+        run: bash tools/qfast-updater/test_updater.sh
+
+      - name: Actionlint workflows
+        run: |
+          "$(go env GOPATH)/bin/actionlint" .github/workflows/*.yml
+
+  xray:
+    name: Xray core (qfast)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: third_party/Xray-core/go.mod
+          cache: false
+
+      - name: Build and test Xray
+        run: bash scripts/build-xray.sh
+
+  xui:
+    name: 3x-ui panel (qfast)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: third_party/3x-ui/go.mod
+          cache: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build 3x-ui (linux/amd64)
+        run: XUI_TARGETS="linux/amd64" BUILD_DEPS=1 bash scripts/build-3xui.sh
+
+  android:
+    name: Android（AAR + v2rayNG debug APK）
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: third_party/AndroidLibXrayLite/go.mod
+          cache: false
+
+      - uses: actions/setup-java@v6.1.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v4.0.4
+        with:
+          log-accepted-android-sdk-licenses: false
+          cmdline-tools-version: "14742923"
+          packages: "platforms;android-37.0 build-tools;37.0.0 platform-tools"
+
+      - name: Install NDKs
+        run: sdkmanager --channel=0 --install "ndk;29.0.14206865" "ndk;30.0.16248370"
+
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261117202452-47699113848a
+          go env GOPATH
+
+      - name: Build AAR and debug APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VARIANT: debug
+          GOMOBILE_TARGETS: android/arm64
+          ABI_FILTERS: arm64-v8a
+        run: bash scripts/build-android.sh
+
+  v2rayn:
+    name: v2rayN（Windows 包）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: third_party/Xray-core/go.mod
+          cache: false
+
+      - uses: actions/setup-dotnet@v6.0.0
+        with:
+          dotnet-version: "10.0.1xx"
+
+      - name: Build Windows xray
+        run: XRAY_TARGETS=windows/amd64 SKIP_TESTS=1 bash scripts/build-xray.sh
+
+      - name: Package v2rayN
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/build-v2rayn.sh

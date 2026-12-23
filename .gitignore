@@ -1,0 +1,52 @@
+# 构建产物
+dist/
+dist-release-*/
+artifacts/
+work/
+build-cache/
+*.zip
+*.tar.gz
+*.aar
+*.apk
+*.exe
+*.dll
+!third_party/v2rayNG/hev-socks5-tunnel/third-part/wintun/bin/wintun.dll
+*.pdb
+*.so
+*.a
+
+# Gradle / Android
+.gradle/
+local.properties
+third_party/v2rayNG/V2rayNG/app/libs/
+third_party/v2rayNG/V2rayNG/app/build/
+third_party/v2rayNG/V2rayNG/build/
+
+# .NET
+third_party/v2rayN/v2rayN/**/bin/
+third_party/v2rayN/v2rayN/**/obj/
+
+# 3x-ui frontend & build outputs
+third_party/3x-ui/frontend/node_modules/
+third_party/3x-ui/internal/web/dist/*
+!third_party/3x-ui/internal/web/dist/.gitkeep
+third_party/3x-ui/.cache/
+
+# Go 构建缓存/产物
+third_party/AndroidLibXrayLite/libv2ray*.aar
+third_party/AndroidLibXrayLite/assets/*.dat
+third_party/v2rayNG/AndroidLibXrayLite/assets/*.dat
+third_party/v2rayNG/V2rayNG/app/src/main/assets/geo*.dat
+third_party/v2rayN/v2rayN/bin/geo*.dat
+
+# 下载的 geo 数据
+data/
+third_party/**/data/
+
+# 其余
+.DS_Store
+*.log
+*.tmp
+
+# Kotlin/Gradle 本地会话状态
+third_party/v2rayNG/V2rayNG/.kotlin/

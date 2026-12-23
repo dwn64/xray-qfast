@@ -1,0 +1,9 @@
+# 上游源码快照 pin（third_party/）
+
+浏览器/构建不再联网克隆上游；升级时改这里并同步 `third_party/` 源码。
+
+XRAY_CORE=676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+ANDROIDLIB=00cddceb64d03d36f872528a10138a11906456ff
+V2RAYNG=57907cf354d9769200ed4717b4430d605abe0952
+V2RAYN=57f17d5939e88c8e643ab49b90869d637765e75a
+3X_UI=1f3de90838ca39a4194cbace3133afa79b79afc7

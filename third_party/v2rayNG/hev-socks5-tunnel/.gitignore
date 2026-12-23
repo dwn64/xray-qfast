@@ -1,0 +1,6 @@
+/bin
+!third-part/wintun/bin/wintun.dll
+build
+HevSocks5Tunnel.xcframework
+obj
+libs

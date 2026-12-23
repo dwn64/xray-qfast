@@ -1,0 +1,696 @@
+package quic
+
+import (
+	"container/heap"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/xtls/xray-core/internal/quicpsk/internal/ackhandler"
+	"github.com/xtls/xray-core/internal/quicpsk/internal/handshake"
+	"github.com/xtls/xray-core/internal/quicpsk/internal/monotime"
+	"github.com/xtls/xray-core/internal/quicpsk/internal/protocol"
+	"github.com/xtls/xray-core/internal/quicpsk/internal/utils"
+	"github.com/xtls/xray-core/internal/quicpsk/internal/wire"
+)
+
+const (
+	// PSKConnIDLen is the fixed 20-byte connection ID length used by qfast PSK 0-RTT:
+	// [4-byte Unix timestamp BE][16-byte CSPRNG random nonce].
+	// Fully stateless and unlinkable across reconnects or network changes.
+	PSKConnIDLen = protocol.MaxConnIDLen // 20 bytes
+
+	// PSKDefaultInitPNWindow restricts auto-creation of server connections from unknown
+	// short-header packets to the cold-start flight (covers aggressive BBR IW=128 + PTO retries).
+	PSKDefaultInitPNWindow protocol.PacketNumber = 256
+
+	// PSKDefaultReplayWindow bounds acceptable timestamp skew for brand-new connections.
+	PSKDefaultReplayWindow = 300 * time.Second
+
+	// pskAcceptQueueSize buffers newly accepted 0-RTT connections before Accept() consumes them.
+	pskAcceptQueueSize = 256
+
+	// pskSeenCIDMaxEntries caps total tracked CIDs across both cache generations.
+	pskSeenCIDMaxEntries = 1 << 17
+
+	// Static v1 peer transport parameters agreed out-of-band by client & server.
+	pskStaticStreamWindow = 8 * 1024 * 1024
+	pskStaticConnWindow   = 20 * 1024 * 1024
+	pskStaticMaxBidi      = 1024
+	pskStaticMaxUni       = 16
+	pskStaticIdleTimeout  = 30 * time.Second
+)
+
+// TLS_AEGIS_128L_SHA256 selects the AEGIS-128L AEAD cipher suite (0x1307,
+// 16-byte key, 16-byte IV, 16-byte tag, SHA-256 KDF, AES-128 header protection).
+const TLS_AEGIS_128L_SHA256 uint16 = handshake.TLS_AEGIS_128L_SHA256
+
+// PSKConfig configures handshake-less 0-RTT PSK mode.
+type PSKConfig struct {
+	// Key is the pre-shared password/key bytes (required, non-empty).
+	Key []byte
+	// CipherSuite selects the 1-RTT AEAD cipher.
+	// Defaults to TLS_AEGIS_128L_SHA256 when 0.
+	CipherSuite uint16
+	// ReplayWindow bounds |serverNow - cidTimestamp| when creating a new connection.
+	// Defaults to PSKDefaultReplayWindow (300s) when 0 unless DisableReplayTimestamp is true.
+	ReplayWindow time.Duration
+	// DisableReplayTimestamp disables clock-skew timestamp checks and relies only on
+	// the rotating in-memory seen-CID cache.
+	DisableReplayTimestamp bool
+	// InitPNWindow sets the maximum decoded packet number permitted to auto-create
+	// a new connection on the server. Defaults to PSKDefaultInitPNWindow (256).
+	InitPNWindow int64
+	// StrictAntiAmplification retains RFC 9000 3x amplification limits before peer address
+	// confirmation. Default false allows full-speed 0-RTT server responses for PSK peers.
+	StrictAntiAmplification bool
+}
+
+func normalizePSKConfig(c *PSKConfig) (*PSKConfig, error) {
+	if c == nil || len(c.Key) == 0 {
+		return nil, errors.New("quicpsk: PSK key is required")
+	}
+	cp := *c
+	cp.Key = append([]byte(nil), c.Key...)
+	if cp.CipherSuite == 0 {
+		cp.CipherSuite = TLS_AEGIS_128L_SHA256
+	}
+	switch cp.CipherSuite {
+	case tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256, TLS_AEGIS_128L_SHA256:
+	default:
+		return nil, errors.New("quicpsk: unsupported cipher suite")
+	}
+	if !cp.DisableReplayTimestamp && cp.ReplayWindow <= 0 {
+		cp.ReplayWindow = PSKDefaultReplayWindow
+	}
+	if cp.InitPNWindow <= 0 {
+		cp.InitPNWindow = int64(PSKDefaultInitPNWindow)
+	}
+	return &cp, nil
+}
+
+// DerivePSKStatelessResetKey returns the deterministic StatelessResetKey derived from psk.
+func DerivePSKStatelessResetKey(psk []byte) StatelessResetKey {
+	return StatelessResetKey(handshake.DerivePSKResetKey(psk))
+}
+
+// GeneratePSKConnID generates a stateless 20-byte connection ID:
+// [4B Unix timestamp BE][16B CSPRNG random nonce].
+func GeneratePSKConnID(now time.Time) (protocol.ConnectionID, error) {
+	var raw [PSKConnIDLen]byte
+	binary.BigEndian.PutUint32(raw[:4], uint32(now.Unix()))
+	if _, err := rand.Read(raw[4:]); err != nil {
+		return protocol.ConnectionID{}, err
+	}
+	return protocol.ParseConnectionID(raw[:]), nil
+}
+
+// validatePSKTransportConfig rejects explicit local window/stream limits smaller than
+// the static v1 0-RTT peer contract so mismatched limits fail fast at setup instead of
+// triggering connection-level FLOW_CONTROL_ERROR / STREAM_LIMIT_ERROR after accepting.
+func validatePSKTransportConfig(conf *Config) error {
+	if conf == nil {
+		return nil
+	}
+	if conf.InitialStreamReceiveWindow > 0 && conf.InitialStreamReceiveWindow < pskStaticStreamWindow {
+		return errors.New("quicpsk: InitialStreamReceiveWindow below static v1 minimum (8 MiB)")
+	}
+	if conf.MaxStreamReceiveWindow > 0 && conf.MaxStreamReceiveWindow < pskStaticStreamWindow {
+		return errors.New("quicpsk: MaxStreamReceiveWindow below static v1 minimum (8 MiB)")
+	}
+	if conf.InitialConnectionReceiveWindow > 0 && conf.InitialConnectionReceiveWindow < pskStaticConnWindow {
+		return errors.New("quicpsk: InitialConnectionReceiveWindow below static v1 minimum (20 MiB)")
+	}
+	if conf.MaxConnectionReceiveWindow > 0 && conf.MaxConnectionReceiveWindow < pskStaticConnWindow {
+		return errors.New("quicpsk: MaxConnectionReceiveWindow below static v1 minimum (20 MiB)")
+	}
+	if conf.MaxIncomingStreams < 0 || (conf.MaxIncomingStreams > 0 && conf.MaxIncomingStreams < pskStaticMaxBidi) {
+		return errors.New("quicpsk: MaxIncomingStreams below static v1 minimum (1024)")
+	}
+	if conf.MaxIncomingUniStreams < 0 || (conf.MaxIncomingUniStreams > 0 && conf.MaxIncomingUniStreams < pskStaticMaxUni) {
+		return errors.New("quicpsk: MaxIncomingUniStreams below static v1 minimum (16)")
+	}
+	if conf.MaxIdleTimeout < 0 {
+		return errors.New("quicpsk: MaxIdleTimeout must be non-negative")
+	}
+	return nil
+}
+
+// applyPSKLocalTransportFloors ensures the local receive flow controller and stream map
+// enforce at least the agreed static v1 0-RTT limits while allowing larger max limits to
+// be advertised incrementally via authenticated MAX_DATA / MAX_STREAM_DATA / MAX_STREAMS.
+func applyPSKLocalTransportFloors(popConf *Config) {
+	if popConf.InitialStreamReceiveWindow < pskStaticStreamWindow {
+		popConf.InitialStreamReceiveWindow = pskStaticStreamWindow
+	}
+	if popConf.MaxStreamReceiveWindow < popConf.InitialStreamReceiveWindow {
+		popConf.MaxStreamReceiveWindow = popConf.InitialStreamReceiveWindow
+	}
+	if popConf.InitialConnectionReceiveWindow < pskStaticConnWindow {
+		popConf.InitialConnectionReceiveWindow = pskStaticConnWindow
+	}
+	if popConf.MaxConnectionReceiveWindow < popConf.InitialConnectionReceiveWindow {
+		popConf.MaxConnectionReceiveWindow = popConf.InitialConnectionReceiveWindow
+	}
+	if popConf.MaxIncomingStreams < pskStaticMaxBidi {
+		popConf.MaxIncomingStreams = pskStaticMaxBidi
+	}
+	if popConf.MaxIncomingUniStreams < pskStaticMaxUni {
+		popConf.MaxIncomingUniStreams = pskStaticMaxUni
+	}
+	if popConf.MaxIdleTimeout <= 0 {
+		popConf.MaxIdleTimeout = pskStaticIdleTimeout
+	}
+	if popConf.MaxDatagramFrameSize < int64(wire.MaxDatagramSize) {
+		popConf.MaxDatagramFrameSize = int64(wire.MaxDatagramSize)
+	}
+}
+
+// staticPSKPeerParams returns the fixed v1 out-of-band initial transport parameters assumed
+// for the remote peer. Both ends MUST start from identical initial limits regardless of
+// asymmetric local max configs; larger receive windows grow via authenticated QUIC frames.
+// MaxIdleTimeout is set to 0 (RFC 9000 "peer imposes no extra limit") so each endpoint
+// honors its own configured local idleTimeoutSec (default 30s) without silently truncating
+// values > 30s (#33).
+func staticPSKPeerParams(cid protocol.ConnectionID, _ *Config, resetToken *protocol.StatelessResetToken) *wire.TransportParameters {
+	return &wire.TransportParameters{
+		InitialMaxStreamDataBidiLocal:   pskStaticStreamWindow,
+		InitialMaxStreamDataBidiRemote:  pskStaticStreamWindow,
+		InitialMaxStreamDataUni:         pskStaticStreamWindow,
+		InitialMaxData:                  pskStaticConnWindow,
+		MaxIdleTimeout:                  0,
+		MaxBidiStreamNum:                pskStaticMaxBidi,
+		MaxUniStreamNum:                 pskStaticMaxUni,
+		MaxAckDelay:                     protocol.MaxAckDelayInclGranularity,
+		AckDelayExponent:                protocol.AckDelayExponent,
+		MaxUDPPayloadSize:               protocol.MaxPacketBufferSize,
+		ActiveConnectionIDLimit:         2,
+		OriginalDestinationConnectionID: cid,
+		InitialSourceConnectionID:       cid,
+		StatelessResetToken:             resetToken,
+		MaxDatagramFrameSize:            protocol.ByteCount(wire.MaxDatagramSize),
+		EnableResetStreamAt:             false,
+	}
+}
+
+func newPSKConnWithLogger(
+	ctx context.Context,
+	ctxCancel context.CancelCauseFunc,
+	conn sendConn,
+	runner connRunner,
+	cid protocol.ConnectionID,
+	connIDGen ConnectionIDGenerator,
+	statelessResetter *statelessResetter,
+	conf *Config,
+	pskConf *PSKConfig,
+	perspective protocol.Perspective,
+	resetToken *protocol.StatelessResetToken,
+	logger utils.Logger,
+) *wrappedConn {
+	v := protocol.Version1
+	s := &Conn{
+		ctx:                 ctx,
+		ctxCancel:           ctxCancel,
+		conn:                conn,
+		config:              conf,
+		origDestConnID:      cid,
+		handshakeDestConnID: cid,
+		srcConnIDLen:        cid.Len(),
+		oneRTTStream:        newCryptoStream(),
+		perspective:         perspective,
+		logID:               cid.String(),
+		logger:              logger,
+		versionNegotiated:   true,
+		version:             v,
+		pskMode:             true,
+	}
+	s.connIDManager = newConnIDManager(
+		cid,
+		func(token protocol.StatelessResetToken) { runner.AddResetToken(token, s) },
+		runner.RemoveResetToken,
+		s.queueControlFrame,
+	)
+	// Pass nil for initialClientDestConnID so server does NOT retire cid (= srcConnID) after 3 PTOs.
+	s.connIDGenerator = newConnIDGenerator(
+		runner,
+		cid,
+		nil,
+		statelessResetter,
+		connRunnerCallbacks{
+			AddConnectionID:    func(connID protocol.ConnectionID) { runner.Add(connID, s) },
+			RemoveConnectionID: runner.Remove,
+			ReplaceWithClosed:  runner.ReplaceWithClosed,
+		},
+		s.queueControlFrame,
+		connIDGen,
+	)
+	s.preSetup()
+	addrValidated := perspective == protocol.PerspectiveClient || !pskConf.StrictAntiAmplification
+	s.sentPacketHandler = ackhandler.NewSentPacketHandler(
+		0,
+		protocol.ByteCount(s.config.InitialPacketSize),
+		s.rttStats,
+		&s.connStats,
+		addrValidated,
+		s.conn.capabilities().ECN,
+		s.receivedPacketHandler.IgnorePacketsBelow,
+		s.perspective,
+		false,
+		nil,
+		s.logger,
+	)
+	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
+	peerParams := staticPSKPeerParams(cid, conf, resetToken)
+	cs := handshake.NewPSKCryptoSetup(
+		pskConf.Key,
+		cid,
+		pskConf.CipherSuite,
+		perspective,
+		peerParams,
+		s.rttStats,
+		s.logger,
+		v,
+	)
+	s.cryptoStreamHandler = cs
+	s.cryptoStreamManager = newCryptoStreamManager(s.initialStream, s.handshakeStream, s.oneRTTStream)
+	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
+	s.packer = newPacketPacker(
+		cid,
+		s.connIDManager.Get,
+		s.initialStream,
+		s.handshakeStream,
+		s.sentPacketHandler,
+		s.retransmissionQueue,
+		cs,
+		s.framer,
+		&s.receivedPacketHandler,
+		s.datagramQueue,
+		s.perspective,
+		false,
+	)
+	if s.config.InitialConnectionReceiveWindow > pskStaticConnWindow {
+		// In 0-RTT PSK mode (no TLS transport parameters handshake), the remote peer starts
+		// with static InitialMaxData = pskStaticConnWindow (20 MiB). Advertise any larger local
+		// receive window immediately via a reliable MAX_DATA frame so RTT #1 can utilize it and
+		// high-loss flows can never deadlock below WindowUpdateThreshold.
+		s.framer.QueueControlFrame(&wire.MaxDataFrame{
+			MaximumData: protocol.ByteCount(s.config.InitialConnectionReceiveWindow),
+		})
+	}
+	return &wrappedConn{Conn: s}
+}
+
+// DialPSK immediately establishes a cold-start 0-RTT QUIC connection using PSK
+// without performing a TLS handshake. It returns immediately so the first packet
+// sent on the wire already carries application STREAM / DATAGRAM frames.
+func (t *Transport) DialPSK(ctx context.Context, addr net.Addr, pskConf *PSKConfig, conf *Config) (*Conn, error) {
+	normPSK, err := normalizePSKConfig(pskConf)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateConfig(conf); err != nil {
+		return nil, err
+	}
+	if err := validatePSKTransportConfig(conf); err != nil {
+		return nil, err
+	}
+	popConf := populateConfig(conf)
+	applyPSKLocalTransportFloors(popConf)
+	popConf.DisablePathMTUDiscovery = true
+	popConf.EnableDatagrams = true
+	popConf.DisablePathManager = true
+
+	t.mutex.Lock()
+	t.ConnectionIDLength = PSKConnIDLen
+	if t.StatelessResetKey == nil {
+		rk := DerivePSKStatelessResetKey(normPSK.Key)
+		t.StatelessResetKey = &rk
+	}
+	t.mutex.Unlock()
+	if err := t.init(false); err != nil {
+		return nil, err
+	}
+
+	var cid protocol.ConnectionID
+	var conn *wrappedConn
+	connCtx, connCancel := context.WithCancelCause(context.Background())
+	for attempt := 0; attempt < 4; attempt++ {
+		cid, err = GeneratePSKConnID(time.Now())
+		if err != nil {
+			connCancel(err)
+			return nil, err
+		}
+		rst := t.statelessResetter.GetStatelessResetToken(cid)
+		conn = newPSKConnWithLogger(
+			connCtx,
+			connCancel,
+			newSendConn(t.conn, addr, packetInfo{}, t.logger),
+			(*packetHandlerMap)(t),
+			cid,
+			t.connIDGenerator,
+			t.statelessResetter,
+			popConf,
+			normPSK,
+			protocol.PerspectiveClient,
+			&rst,
+			t.logger,
+		)
+		if (*packetHandlerMap)(t).Add(cid, conn) {
+			break
+		}
+		conn = nil
+	}
+	if conn == nil {
+		connCancel(errors.New("quicpsk: failed to allocate unique connection ID"))
+		return nil, errors.New("quicpsk: failed to allocate unique connection ID")
+	}
+
+	errChan := make(chan error, 1)
+	go func() {
+		errChan <- conn.run()
+	}()
+
+	select {
+	case <-ctx.Done():
+		conn.destroy(ctx.Err())
+		return nil, ctx.Err()
+	case err := <-errChan:
+		return nil, err
+	case <-conn.HandshakeComplete():
+		return conn.Conn, nil
+	}
+}
+
+// PSKListener accepts cold-start 0-RTT PSK QUIC connections.
+type PSKListener struct {
+	s *pskServer
+}
+
+// Accept returns the next authenticated 0-RTT PSK connection.
+func (l *PSKListener) Accept(ctx context.Context) (*Conn, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-l.s.closed:
+		return nil, l.s.closeErr
+	case c := <-l.s.acceptQueue:
+		return c, nil
+	}
+}
+
+// Addr returns the listener's local network address.
+func (l *PSKListener) Addr() net.Addr {
+	return l.s.tr.conn.LocalAddr()
+}
+
+// Close closes the PSK listener without closing already-accepted connections.
+func (l *PSKListener) Close() error {
+	l.s.close(ErrServerClosed)
+	return nil
+}
+
+// ListenPSK starts accepting incoming 0-RTT PSK short-header packets on t.
+func (t *Transport) ListenPSK(pskConf *PSKConfig, conf *Config) (*PSKListener, error) {
+	normPSK, err := normalizePSKConfig(pskConf)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateConfig(conf); err != nil {
+		return nil, err
+	}
+	if err := validatePSKTransportConfig(conf); err != nil {
+		return nil, err
+	}
+	popConf := populateConfig(conf)
+	applyPSKLocalTransportFloors(popConf)
+	popConf.DisablePathMTUDiscovery = true
+	popConf.EnableDatagrams = true
+	popConf.DisablePathManager = true
+
+	t.mutex.Lock()
+	t.ConnectionIDLength = PSKConnIDLen
+	if t.StatelessResetKey == nil {
+		rk := DerivePSKStatelessResetKey(normPSK.Key)
+		t.StatelessResetKey = &rk
+	}
+	t.mutex.Unlock()
+	if err := t.init(false); err != nil {
+		return nil, err
+	}
+
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.closeErr != nil {
+		return nil, t.closeErr
+	}
+	if t.pskServer != nil {
+		return nil, errors.New("quicpsk: PSK listener already active on Transport")
+	}
+	window := normPSK.ReplayWindow
+	if window <= 0 {
+		window = PSKDefaultReplayWindow
+	}
+	s := &pskServer{
+		tr:          t,
+		pskConf:     normPSK,
+		conf:        popConf,
+		acceptQueue: make(chan *Conn, pskAcceptQueueSize),
+		closed:      make(chan struct{}),
+		seen:        newSeenCIDCache(window, pskSeenCIDMaxEntries),
+	}
+	t.pskServer = s
+	return &PSKListener{s: s}, nil
+}
+
+type pskServer struct {
+	tr          *Transport
+	pskConf     *PSKConfig
+	conf        *Config
+	acceptQueue chan *Conn
+
+	closeOnce sync.Once
+	closed    chan struct{}
+	closeErr  error
+
+	seen *seenCIDCache
+}
+
+func (s *pskServer) close(err error) {
+	s.closeOnce.Do(func() {
+		s.closeErr = err
+		close(s.closed)
+		s.tr.mutex.Lock()
+		if s.tr.pskServer == s {
+			s.tr.pskServer = nil
+		}
+		s.tr.mutex.Unlock()
+	})
+}
+
+// handleUnknownShortHeader authenticates an unknown incoming short-header packet
+// and instantaneously opens a 1-RTT QUIC connection if valid.
+// Returns true if p was consumed (ownership transferred or released).
+func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.ConnectionID) bool {
+	select {
+	case <-s.closed:
+		return false
+	default:
+	}
+	if cid.Len() != PSKConnIDLen || len(p.data) < 1+PSKConnIDLen+4+16 || len(p.data) > protocol.MaxPacketBufferSize {
+		return false
+	}
+
+	now := time.Now()
+	// Compute exact retention deadline: when timestamp checks are enabled, a CID
+	// embedded with timestamp pktSec remains acceptable until pktSec + ReplayWindow + 1s
+	// (including future clock skew up to +ReplayWindow). Never evict before deadline!
+	deadline := now.Add(s.pskConf.ReplayWindow)
+	if !s.pskConf.DisableReplayTimestamp {
+		pktSec := int64(binary.BigEndian.Uint32(cid.Bytes()[:4]))
+		diff := now.Unix() - pktSec
+		if diff < 0 {
+			diff = -diff
+		}
+		if time.Duration(diff)*time.Second > s.pskConf.ReplayWindow {
+			// Stale connection ID (e.g. after server restart or clock drift): fall through to stateless reset.
+			return false
+		}
+		deadline = time.Unix(pktSec, 0).Add(s.pskConf.ReplayWindow + time.Second)
+	} else if s.pskConf.ReplayWindow <= 0 {
+		deadline = now.Add(PSKDefaultReplayWindow)
+	}
+
+	var cidKey [PSKConnIDLen]byte
+	copy(cidKey[:], cid.Bytes())
+	if s.seen.Contains(cidKey, now) {
+		return false
+	}
+
+	// Copy packet into a stack buffer because UnpackShortHeader decrypts in place.
+	var probeBuf [protocol.MaxPacketBufferSize]byte
+	n := copy(probeBuf[:], p.data)
+	pn, ok := probePSKPacket(s.pskConf.Key, cid, s.pskConf.CipherSuite, probeBuf[:n], p.rcvTime)
+	if !ok || pn < 0 || int64(pn) >= s.pskConf.InitPNWindow {
+		return false
+	}
+
+	// Mark CID as seen before publishing to eliminate replay races.
+	// If the bounded cache is full of unexpired CIDs, fail closed (reject) rather than evicting live entries.
+	if !s.seen.MarkIfAbsentUntil(cidKey, now, deadline) {
+		if existing, found := (*packetHandlerMap)(s.tr).Get(cid); found {
+			existing.handlePacket(p)
+			return true
+		}
+		return false
+	}
+	if auth, ok := s.tr.Conn.(interface{ MarkPeerAuthenticated(net.Addr) }); ok {
+		auth.MarkPeerAuthenticated(p.remoteAddr)
+	}
+
+	connCtx, connCancel := context.WithCancelCause(context.Background())
+	conn := newPSKConnWithLogger(
+		connCtx,
+		connCancel,
+		newSendConn(s.tr.conn, p.remoteAddr, p.info, s.tr.logger),
+		(*packetHandlerMap)(s.tr),
+		cid,
+		s.tr.connIDGenerator,
+		s.tr.statelessResetter,
+		s.conf,
+		s.pskConf,
+		protocol.PerspectiveServer,
+		nil,
+		s.tr.logger,
+	)
+
+	if !(*packetHandlerMap)(s.tr).Add(cid, conn) {
+		connCancel(errors.New("duplicate cid"))
+		if existing, found := (*packetHandlerMap)(s.tr).Get(cid); found {
+			existing.handlePacket(p)
+			return true
+		}
+		p.buffer.Release()
+		return true
+	}
+
+	// Queue the unmutated packet before dispatching the connection loop.
+	conn.handlePacket(p)
+	go conn.run()
+
+	select {
+	case s.acceptQueue <- conn.Conn:
+	default:
+		conn.destroy(errors.New("quicpsk: accept queue full"))
+	}
+	return true
+}
+
+func probePSKPacket(psk []byte, cid protocol.ConnectionID, cipherSuite uint16, buf []byte, rcvTime monotime.Time) (protocol.PacketNumber, bool) {
+	opener := handshake.NewPSKClientOpener(psk, cid, cipherSuite, protocol.Version1)
+	u := &packetUnpacker{shortHdrConnIDLen: cid.Len()}
+	pn, _, kp, decrypted, err := u.unpackShortHeaderPacket(opener, rcvTime, buf)
+	if err != nil || len(decrypted) == 0 || kp != protocol.KeyPhaseZero {
+		return 0, false
+	}
+	// A brand-new cold-start 0-RTT client packet can never start with an ACK frame;
+	// rejecting leading ACK frames provides defense-in-depth against creating zombie
+	// connections from post-restart stale sessions.
+	i := 0
+	for i < len(decrypted) && decrypted[i] == 0x00 {
+		i++
+	}
+	if i >= len(decrypted) || decrypted[i] == 0x02 || decrypted[i] == 0x03 {
+		return 0, false
+	}
+	return pn, true
+}
+
+type seenCIDEntry struct {
+	key      [PSKConnIDLen]byte
+	deadline time.Time
+}
+
+type seenCIDHeap []seenCIDEntry
+
+func (h seenCIDHeap) Len() int           { return len(h) }
+func (h seenCIDHeap) Less(i, j int) bool { return h[i].deadline.Before(h[j].deadline) }
+func (h seenCIDHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *seenCIDHeap) Push(x any)        { *h = append(*h, x.(seenCIDEntry)) }
+func (h *seenCIDHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+// seenCIDCache is a bounded, zero-false-negative replay filter keyed by each CID's exact
+// acceptance deadline. Entries are never dropped before their deadline; when at maxTotal
+// capacity with all entries still unexpired, MarkIfAbsentUntil fails closed (returns false).
+type seenCIDCache struct {
+	mu          sync.Mutex
+	entries     map[[PSKConnIDLen]byte]time.Time
+	expiry      seenCIDHeap
+	defaultTTL  time.Duration
+	maxTotal    int
+}
+
+func newSeenCIDCache(defaultTTL time.Duration, maxTotal int) *seenCIDCache {
+	if defaultTTL <= 0 {
+		defaultTTL = PSKDefaultReplayWindow
+	}
+	if maxTotal < 1024 {
+		maxTotal = 1024
+	}
+	return &seenCIDCache{
+		entries:    make(map[[PSKConnIDLen]byte]time.Time, min(maxTotal, 1024)),
+		expiry:     make(seenCIDHeap, 0, min(maxTotal, 1024)),
+		defaultTTL: defaultTTL,
+		maxTotal:   maxTotal,
+	}
+}
+
+func (c *seenCIDCache) purgeExpiredLocked(now time.Time) {
+	for len(c.expiry) > 0 && !now.Before(c.expiry[0].deadline) {
+		it := heap.Pop(&c.expiry).(seenCIDEntry)
+		if curDL, ok := c.entries[it.key]; ok && !now.Before(curDL) {
+			delete(c.entries, it.key)
+		}
+	}
+}
+
+func (c *seenCIDCache) Contains(key [PSKConnIDLen]byte, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.purgeExpiredLocked(now)
+	dl, ok := c.entries[key]
+	return ok && now.Before(dl)
+}
+
+func (c *seenCIDCache) MarkIfAbsent(key [PSKConnIDLen]byte, now time.Time) bool {
+	return c.MarkIfAbsentUntil(key, now, now.Add(c.defaultTTL))
+}
+
+func (c *seenCIDCache) MarkIfAbsentUntil(key [PSKConnIDLen]byte, now, deadline time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.purgeExpiredLocked(now)
+	if dl, ok := c.entries[key]; ok && now.Before(dl) {
+		return false
+	}
+	if !now.Before(deadline) {
+		return false
+	}
+	if len(c.entries) >= c.maxTotal {
+		// Refuse to forget unexpired CIDs; caller rejects new connection safely.
+		return false
+	}
+	c.entries[key] = deadline
+	heap.Push(&c.expiry, seenCIDEntry{key: key, deadline: deadline})
+	return true
+}
