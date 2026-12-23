@@ -1,6 +1,7 @@
 # 上游源码快照 pin（third_party/）
 
 浏览器/构建不再联网克隆上游；升级时改这里并同步 `third_party/` 源码。
+升级规则：仅允许升级到上游已发布的正式稳定版 Git Tag（无新 tag 的上游跳过，禁止拉取未打 tag 的分支 HEAD），详见 `AGENTS.md`。
 
 XRAY_CORE=cb0b20ee851d7fd68a903756b0c6ae3cd6486349
 ANDROIDLIB=00e805b705cbdb1bd935450e62bdf56558241e3c
