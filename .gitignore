@@ -40,8 +40,10 @@ third_party/v2rayNG/V2rayNG/app/src/main/assets/geo*.dat
 third_party/v2rayN/v2rayN/bin/geo*.dat
 
 # 下载的 geo 数据
-data/
+/data/
 third_party/**/data/
+!third_party/Xray-core/common/buf/data/
+!third_party/Xray-core/common/buf/data/**
 
 # 其余
 .DS_Store

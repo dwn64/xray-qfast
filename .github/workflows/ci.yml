@@ -85,7 +85,7 @@ jobs:
           ./dist/xray-qfast-linux-amd64 run -test -c /tmp/qfast-ci.json
 
       - name: Upload Xray CI artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: xray-qfast-core
           path: |
@@ -110,7 +110,7 @@ jobs:
             third_party/3x-ui/go.sum
             third_party/Xray-core/go.sum
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -143,7 +143,7 @@ jobs:
           XUI_TARGETS="linux/amd64 linux/arm64" SKIP_FRONTEND=1 bash scripts/build-3xui.sh
 
       - name: Upload 3x-ui CI artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: xray-qfast-3x-ui
           path: |
@@ -178,7 +178,7 @@ jobs:
           packages: "platforms;android-37.0 build-tools;37.0.0 platform-tools"
 
       - name: Cache Gradle & Android NDK
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.gradle/caches
@@ -212,7 +212,7 @@ jobs:
         run: ./gradlew testFdroidDebugUnitTest --no-daemon
 
       - name: Upload Android CI artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: xray-qfast-android-debug
           path: |
@@ -238,7 +238,7 @@ jobs:
           dotnet-version: "10.0.1xx"
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.nuget/packages
           key: nuget-${{ runner.os }}-${{ hashFiles('third_party/v2rayN/v2rayN/**/*.csproj') }}
@@ -254,7 +254,7 @@ jobs:
         run: bash scripts/build-v2rayn.sh
 
       - name: Upload Windows CI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: xray-qfast-win-x64
           path: dist/xray-qfast-win-x64.zip
