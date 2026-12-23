@@ -145,7 +145,6 @@ public partial class DNSSettingViewModel : MyReactiveObject, ICloseable
         _config.SimpleDNSItem.ParallelQuery = ParallelQuery;
         _config.SimpleDNSItem.ServeStale = ServeStale;
         _config.SimpleDNSItem.EnableHappyEyeballs = EnableHappyEyeballs;
-        ConfigDbHandler.NormalizeSimpleDNSItem(_config.SimpleDNSItem);
         if (NormalDNSCompatible.IsNotEmpty())
         {
             var obj = JsonUtils.ParseJson(NormalDNSCompatible);

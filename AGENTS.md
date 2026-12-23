@@ -23,4 +23,4 @@
 4. **锁文件与文档同步**
    - `docs/upstream.lock` 记录目标 tag 对应的完整 40 位 commit SHA。
    - `NOTICE.md` 同时标明完整 commit SHA 与精确的正式 tag 名称（不再出现 `<tag>+` 或无 tag 标注）。
-   - 升级后仍需保留全部 `qfast` / Smart Split FakeDNS / TUN 防环路 / 自更新定制，并通过对应组件的构建与测试验证。
+   - 升级后仍需保留全部 `qfast` / 无 `sing-box` 时 Xray 原生 TUN 兼容与防环路 / 自更新定制，并通过对应组件的构建与测试验证。

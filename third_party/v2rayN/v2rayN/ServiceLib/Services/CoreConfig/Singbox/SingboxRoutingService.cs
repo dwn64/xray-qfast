@@ -7,7 +7,7 @@ public partial class CoreConfigSingboxService
         try
         {
             _coreConfig.route.final = Global.ProxyTag;
-            var simpleDnsItem = ResolveSimpleDnsItem();
+            var simpleDnsItem = context.SimpleDnsItem;
 
             var defaultDomainResolverTag = Global.SingboxDirectDNSTag;
             var dialDnsStrategy = GetDefaultDomainResolverStrategy();

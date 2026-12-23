@@ -49,11 +49,7 @@ public static class ConfigTextHandler
             }
         }
 
-        var isNewConfig = config == null;
-        config ??= new Config
-        {
-            ConfigSchemaVersion = Global.CurrentConfigSchemaVersion,
-        };
+        config ??= new Config();
 
         config.CoreBasicItem ??= new()
         {
@@ -70,8 +66,7 @@ public static class ConfigTextHandler
                 LocalPort = 10808,
                 UdpEnabled = true,
                 SniffingEnabled = true,
-                DestOverride = ["fakedns", "http", "tls"],
-                RouteOnly = true,
+                RouteOnly = false,
             };
 
             config.Inbound.Add(inItem);
@@ -88,7 +83,7 @@ public static class ConfigTextHandler
         config.RoutingBasicItem ??= new();
         if (config.RoutingBasicItem.DomainStrategy.IsNullOrEmpty())
         {
-            config.RoutingBasicItem.DomainStrategy = Global.AsIs;
+            config.RoutingBasicItem.DomainStrategy = Global.DomainStrategies.First();
         }
 
         config.KcpItem ??= new KcpItem
@@ -159,7 +154,15 @@ public static class ConfigTextHandler
         }
 
         config.SimpleDNSItem ??= ConfigDbHandler.InitBuiltinSimpleDNS();
-        ConfigDbHandler.NormalizeSimpleDNSItem(config.SimpleDNSItem);
+        config.SimpleDNSItem.BlockAAAAQuery ??= false;
+        config.SimpleDNSItem.FakeIPRange ??= Global.FakeIPRanges.FirstOrDefault();
+        config.SimpleDNSItem.FakeIPv6 ??= false;
+        config.SimpleDNSItem.FakeIPv6Range ??= Global.FakeIPv6Ranges.First();
+        config.SimpleDNSItem.GlobalFakeIp ??= true;
+        config.SimpleDNSItem.BootstrapDNS ??= Global.DomainPureIPDNSAddress.FirstOrDefault();
+        config.SimpleDNSItem.ServeStale ??= false;
+        config.SimpleDNSItem.ParallelQuery ??= false;
+        config.SimpleDNSItem.EnableHappyEyeballs ??= false;
 
         config.SpeedTestItem ??= new();
         if (config.SpeedTestItem.SpeedTestTimeout < 10)
@@ -197,10 +200,7 @@ public static class ConfigTextHandler
         };
         config.ClashUIItem ??= new();
         config.ClashUIItem.ConnectionsColumnItem ??= [];
-        config.SystemProxyItem ??= new()
-        {
-            SysProxyType = ESysProxyType.ForcedChange,
-        };
+        config.SystemProxyItem ??= new();
         config.WebDavItem ??= new();
         config.CheckUpdateItem ??= new()
         {
@@ -240,126 +240,7 @@ public static class ConfigTextHandler
             config.SystemProxyItem.SystemProxyExceptions = Utils.IsWindows() ? Global.SystemProxyExceptionsWindows : Global.SystemProxyExceptionsLinux;
         }
 
-        if (!isNewConfig && config.ConfigSchemaVersion < Global.CurrentConfigSchemaVersion)
-        {
-            MigrateConfigSchema(config);
-        }
-
         return config;
-    }
-
-    /// <summary>
-    /// One-time safe upgrade from legacy configs to the 0-RTT Remote-DNS / error-free TUN profile.
-    /// Preserves all user nodes, subscriptions, TUN/SysProxy toggles (including EnableLegacyProtect),
-    /// AutoRun, and UI settings.
-    /// </summary>
-    public static void MigrateConfigSchema(Config config)
-    {
-        if (config.ConfigSchemaVersion >= Global.CurrentConfigSchemaVersion)
-        {
-            return;
-        }
-
-        config.SimpleDNSItem ??= ConfigDbHandler.InitBuiltinSimpleDNS();
-        var dns = config.SimpleDNSItem;
-
-        if (config.ConfigSchemaVersion < 2)
-        {
-            config.RoutingBasicItem ??= new();
-            config.RoutingBasicItem.DomainStrategy = Global.AsIs;
-
-            dns.UseSystemHosts = true;
-            dns.AddCommonHosts = true;
-            dns.FakeIP = true;
-            dns.GlobalFakeIp = false;
-            if (string.IsNullOrWhiteSpace(dns.FakeIPRange)
-                || string.Equals(dns.FakeIPRange.Trim(), "11.0.0.0/8", StringComparison.OrdinalIgnoreCase))
-            {
-                dns.FakeIPRange = Global.FakeIPRanges.FirstOrDefault();
-            }
-            dns.Strategy4Proxy = Global.AsIs;
-            dns.EnableHappyEyeballs = false;
-            dns.ServeStale = true;
-            dns.ParallelQuery = true;
-
-            var directDns = dns.DirectDNS?.Trim() ?? string.Empty;
-            if (string.IsNullOrEmpty(directDns)
-                || directDns is "119.29.29.29" or "223.5.5.5" or "223.5.5.5,119.29.29.29,https://doh.pub/dns-query")
-            {
-                dns.DirectDNS = Global.DomainDirectDNSAddress.FirstOrDefault();
-            }
-            var remoteDns = dns.RemoteDNS?.Trim() ?? string.Empty;
-            if (string.IsNullOrEmpty(remoteDns)
-                || string.Equals(remoteDns, "https://cloudflare-dns.com/dns-query", StringComparison.OrdinalIgnoreCase))
-            {
-                dns.RemoteDNS = Global.DomainRemoteDNSAddress.FirstOrDefault();
-            }
-            if (string.IsNullOrWhiteSpace(dns.BootstrapDNS))
-            {
-                dns.BootstrapDNS = Global.DomainPureIPDNSAddress.FirstOrDefault();
-            }
-
-            if (config.Inbound is { Count: > 0 })
-            {
-                var inbound = config.Inbound.First();
-                var overrides = (inbound.DestOverride ?? ["http", "tls"]).ToList();
-                if (!overrides.Contains("fakedns", StringComparer.OrdinalIgnoreCase))
-                {
-                    overrides.Insert(0, "fakedns");
-                }
-                if (!overrides.Contains("http", StringComparer.OrdinalIgnoreCase))
-                {
-                    overrides.Add("http");
-                }
-                if (!overrides.Contains("tls", StringComparer.OrdinalIgnoreCase))
-                {
-                    overrides.Add("tls");
-                }
-                inbound.DestOverride = overrides;
-            }
-
-            config.TunModeItem ??= new();
-            if (config.TunModeItem.Mtu is <= 0 or 9000)
-            {
-                config.TunModeItem.Mtu = 1500;
-            }
-
-            config.CheckUpdateItem ??= new();
-            config.CheckUpdateItem.AutoCheckUpdate = true;
-            config.CheckUpdateItem.AutoDownloadUpdate = true;
-            config.CheckUpdateItem.SelectedCoreTypes = (config.CheckUpdateItem.SelectedCoreTypes ?? ["GeoFiles"])
-                .Where(t => !string.Equals(t, nameof(ECoreType.Xray), StringComparison.OrdinalIgnoreCase)
-                         && !string.Equals(t, nameof(ECoreType.v2rayN), StringComparison.OrdinalIgnoreCase))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            if (config.CheckUpdateItem.SelectedCoreTypes.Count == 0)
-            {
-                config.CheckUpdateItem.SelectedCoreTypes.Add("GeoFiles");
-            }
-        }
-
-        if (config.ConfigSchemaVersion < 3)
-        {
-            // Keep proxied target domains AsIs (0-RTT remote DNS), but resolve proxy server
-            // addresses and direct freedom domains via Xray's cached direct-dns instead of
-            // bypassing cache / looping through Windows DNS Client in TUN mode.
-            if (string.IsNullOrWhiteSpace(dns.Strategy4Freedom)
-                || string.Equals(dns.Strategy4Freedom.Trim(), Global.AsIs, StringComparison.OrdinalIgnoreCase))
-            {
-                dns.Strategy4Freedom = "UseIPv4v6";
-            }
-            if (string.IsNullOrWhiteSpace(dns.Strategy4ProxyDial)
-                || string.Equals(dns.Strategy4ProxyDial.Trim(), Global.AsIs, StringComparison.OrdinalIgnoreCase))
-            {
-                dns.Strategy4ProxyDial = "UseIPv4v6";
-            }
-            if (string.IsNullOrWhiteSpace(dns.Strategy4Proxy))
-            {
-                dns.Strategy4Proxy = Global.AsIs;
-            }
-        }
-
-        config.ConfigSchemaVersion = Global.CurrentConfigSchemaVersion;
     }
 
     /// <summary>

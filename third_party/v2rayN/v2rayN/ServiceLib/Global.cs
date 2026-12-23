@@ -3,18 +3,7 @@ namespace ServiceLib;
 public class Global
 {
     public const string AppName = "xray-qfast";
-    public const int CurrentConfigSchemaVersion = 3;
     public const string DefaultAppUpdateBaseUrl = "https://api.github.com/repos/dwn64/xray-qfast";
-    public static readonly List<string> FakeDnsBypassDomains =
-    [
-        "full:dns.msftncsi.com",
-        "domain:msftncsi.com",
-        "domain:msftconnecttest.com",
-        "domain:mshome.net",
-        "domain:local",
-        "domain:lan",
-        "domain:home.arpa",
-    ];
     public const string GithubUrl = "https://github.com";
     public const string GithubApiUrl = "https://api.github.com/repos";
     public const string GeoUrl = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/{0}.dat";
@@ -549,8 +538,6 @@ public class Global
 
     public static readonly List<string> DomainDirectDNSAddress =
     [
-        "223.5.5.5,119.29.29.29",
-        "223.5.5.5,119.29.29.29,https://doh.pub/dns-query",
         "119.29.29.29",
         "223.5.5.5",
         "119.29.29.29,223.5.5.5,https://doh.pub/dns-query",
@@ -562,7 +549,6 @@ public class Global
 
     public static readonly List<string> DomainRemoteDNSAddress =
     [
-        "https://1.1.1.1/dns-query,https://dns.google/dns-query,1.1.1.1",
         "https://cloudflare-dns.com/dns-query",
         "https://dns.google/dns-query",
         "https://cloudflare-dns.com/dns-query,https://dns.google/dns-query,8.8.8.8",
@@ -582,8 +568,8 @@ public class Global
 
     public static readonly List<string> DomainPureIPDNSAddress =
     [
-        "223.5.5.5",
         "119.29.29.29",
+        "223.5.5.5",
         "localhost"
     ];
 

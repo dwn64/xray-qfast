@@ -2741,62 +2741,15 @@ public static class ConfigDbHandler
     {
         return new SimpleDNSItem()
         {
-            UseSystemHosts = true,
+            UseSystemHosts = false,
             AddCommonHosts = true,
-            FakeIP = true,
-            GlobalFakeIp = false,
-            FakeIPRange = Global.FakeIPRanges.FirstOrDefault(),
-            FakeIPv6 = false,
-            FakeIPv6Range = Global.FakeIPv6Ranges.First(),
+            FakeIP = false,
+            GlobalFakeIp = true,
             BlockBindingQuery = true,
-            BlockAAAAQuery = false,
             DirectDNS = Global.DomainDirectDNSAddress.FirstOrDefault(),
             RemoteDNS = Global.DomainRemoteDNSAddress.FirstOrDefault(),
             BootstrapDNS = Global.DomainPureIPDNSAddress.FirstOrDefault(),
-            ServeStale = true,
-            ParallelQuery = true,
-            EnableHappyEyeballs = false,
-            Strategy4Freedom = "UseIPv4v6",
-            Strategy4Proxy = Global.AsIs,
-            Strategy4ProxyDial = "UseIPv4v6",
         };
-    }
-
-    public static void NormalizeSimpleDNSItem(SimpleDNSItem item)
-    {
-        item.UseSystemHosts ??= true;
-        item.AddCommonHosts ??= true;
-        item.FakeIP ??= true;
-        item.GlobalFakeIp ??= false;
-        item.FakeIPv6 ??= false;
-        if (string.IsNullOrWhiteSpace(item.FakeIPv6Range))
-        {
-            item.FakeIPv6Range = Global.FakeIPv6Ranges.First();
-        }
-        item.BlockBindingQuery ??= true;
-        item.BlockAAAAQuery ??= false;
-        if (string.IsNullOrWhiteSpace(item.FakeIPRange))
-        {
-            item.FakeIPRange = Global.FakeIPRanges.FirstOrDefault();
-        }
-        if (string.IsNullOrWhiteSpace(item.DirectDNS))
-        {
-            item.DirectDNS = Global.DomainDirectDNSAddress.FirstOrDefault();
-        }
-        if (string.IsNullOrWhiteSpace(item.RemoteDNS))
-        {
-            item.RemoteDNS = Global.DomainRemoteDNSAddress.FirstOrDefault();
-        }
-        if (string.IsNullOrWhiteSpace(item.BootstrapDNS))
-        {
-            item.BootstrapDNS = Global.DomainPureIPDNSAddress.FirstOrDefault();
-        }
-        item.ServeStale ??= true;
-        item.ParallelQuery ??= true;
-        item.EnableHappyEyeballs ??= false;
-        item.Strategy4Freedom ??= "UseIPv4v6";
-        item.Strategy4Proxy ??= Global.AsIs;
-        item.Strategy4ProxyDial ??= "UseIPv4v6";
     }
 
     public static async Task<SimpleDNSItem?> GetExternalSimpleDNSItem(string url)
@@ -2905,7 +2858,6 @@ public static class ConfigDbHandler
                 }
                 else
                 {
-                    NormalizeSimpleDNSItem(simpleDnsRussia);
                     CurrentConfig.SimpleDNSItem = simpleDnsRussia;
                 }
                 await SaveDNSItems(xrayDnsRussia);
@@ -2929,7 +2881,6 @@ public static class ConfigDbHandler
                 }
                 else
                 {
-                    NormalizeSimpleDNSItem(simpleDnsIran);
                     CurrentConfig.SimpleDNSItem = simpleDnsIran;
                 }
                 await SaveDNSItems(xrayDnsIran);

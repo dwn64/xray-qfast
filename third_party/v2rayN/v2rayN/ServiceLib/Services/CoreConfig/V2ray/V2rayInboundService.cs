@@ -180,7 +180,7 @@ public partial class CoreConfigV2rayService
             .Where(x => !string.IsNullOrWhiteSpace(x))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
-        if (ResolveSimpleDnsItem().FakeIP == true)
+        if ((context.SimpleDnsItem ?? _config.SimpleDNSItem)?.FakeIP == true)
         {
             if (inbound.sniffing.enabled == true)
             {

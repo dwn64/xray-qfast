@@ -2,9 +2,6 @@ namespace ServiceLib.Services.CoreConfig;
 
 public partial class CoreConfigSingboxService
 {
-    private SimpleDNSItem ResolveSimpleDnsItem() =>
-        context.SimpleDnsItem ?? _config.SimpleDNSItem ?? ConfigDbHandler.InitBuiltinSimpleDNS();
-
     private void GenDns()
     {
         try
@@ -20,7 +17,7 @@ public partial class CoreConfigSingboxService
             GenDnsRules();
 
             _coreConfig.dns ??= new Dns4Sbox();
-            _coreConfig.dns.optimistic = ResolveSimpleDnsItem().ServeStale == true ? true : null;
+            _coreConfig.dns.optimistic = context.SimpleDnsItem.ServeStale == true ? true : null;
 
             // final dns
             var useDirectDns = UseDirectDns();
@@ -34,7 +31,7 @@ public partial class CoreConfigSingboxService
 
     private void GenDnsServers()
     {
-        var simpleDnsItem = ResolveSimpleDnsItem();
+        var simpleDnsItem = context.SimpleDnsItem;
         var finalDns = GenBootstrapDns();
 
         var directDnsList = ParseDnsAddresses(simpleDnsItem.DirectDNS, Global.DomainDirectDNSAddress.First());
@@ -125,9 +122,9 @@ public partial class CoreConfigSingboxService
         // fake ip
         if (simpleDnsItem.FakeIP == true)
         {
-            var fakeipRange = string.IsNullOrWhiteSpace(simpleDnsItem.FakeIPRange)
+            var fakeipRange = simpleDnsItem.FakeIPRange.IsNullOrEmpty()
                 ? Global.FakeIPRanges.First()
-                : simpleDnsItem.FakeIPRange.Trim();
+                : simpleDnsItem.FakeIPRange;
             var fakeip = new Server4Sbox
             {
                 tag = Global.SingboxFakeDNSTag,
@@ -148,7 +145,7 @@ public partial class CoreConfigSingboxService
 
     private Server4Sbox GenBootstrapDns()
     {
-        var finalDns = ParseDnsAddresses(ResolveSimpleDnsItem().BootstrapDNS, Global.DomainPureIPDNSAddress.First()).First();
+        var finalDns = ParseDnsAddresses(context.SimpleDnsItem?.BootstrapDNS, Global.DomainPureIPDNSAddress.First()).First();
         finalDns.tag = Global.SingboxLocalDNSTag;
         _coreConfig.dns ??= new Dns4Sbox();
         _coreConfig.dns.servers ??= [];
@@ -158,7 +155,7 @@ public partial class CoreConfigSingboxService
 
     private void GenDnsRules()
     {
-        var simpleDnsItem = ResolveSimpleDnsItem();
+        var simpleDnsItem = context.SimpleDnsItem;
         _coreConfig.dns ??= new Dns4Sbox();
         _coreConfig.dns.rules ??= [];
 
@@ -632,20 +629,13 @@ public partial class CoreConfigSingboxService
         };
     }
 
-    private static List<Server4Sbox> ParseDnsAddresses(string? addresses, string defaultAddresses)
+    private static List<Server4Sbox> ParseDnsAddresses(string? addresses, string defaultAddress)
     {
         var servers = (Utils.String2List(addresses) ?? [])
             .Select(ParseDnsAddress)
             .OfType<Server4Sbox>()
             .ToList();
-        if (servers.Count == 0)
-        {
-            servers = (Utils.String2List(defaultAddresses) ?? [])
-                .Select(ParseDnsAddress)
-                .OfType<Server4Sbox>()
-                .ToList();
-        }
-        return servers;
+        return servers.Count > 0 ? servers : [ParseDnsAddress(defaultAddress)!];
     }
 
     private static Server4Sbox? ParseDnsAddress(string address)
