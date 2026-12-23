@@ -53,9 +53,21 @@ XUI_TARGETS="linux/amd64 linux/arm64" BUILD_DEPS=1 bash scripts/build-3xui.sh
 
 ---
 
-## 3. GitHub Release 发布
+## 3. GitHub Actions CI & Release
 
-### 需要的 Secrets（仅签名 Android Release APK 需要）
+### 自动 CI（`.github/workflows/ci.yml`）
+
+每次 `push` 到 `main`、提交 `pull_request` 或手动触发 `workflow_dispatch` 都会自动并行运行 5 个任务（已开启 Go / npm / Gradle / NuGet 依赖缓存，并上传 7 天有效期的构建产物）：
+
+- **`lint`**：`shellcheck`、`3x-ui` 脚本语法检查、`qfast-updater` 端到端测试、`actionlint`
+- **`xray`**：4 平台 Xray 构建 + 单测 + `qfast` 配置冒烟
+- **`xui`**：3x-ui 前端 `typecheck` / `lint` / `format:check` / `vitest` / `vite build` + Go 单测 + `linux/{amd64,arm64}` 打包
+- **`android`**：`AndroidLibXrayLite` `-race` 单测 + `arm64-v8a` AAR/Debug APK + `v2rayNG` Kotlin 单测
+- **`v2rayn`**：Windows Xray + 160 项 `ServiceLib.Tests` + `xray-qfast-win-x64.zip` 打包
+
+### 自动发布（`.github/workflows/release.yml`）
+
+#### 可选 Secrets（用于正式签名 Android Release APK）
 
 | Secret | 说明 |
 | --- | --- |
@@ -64,11 +76,13 @@ XUI_TARGETS="linux/amd64 linux/arm64" BUILD_DEPS=1 bash scripts/build-3xui.sh
 | `ANDROID_KEY_ALIAS` | 密钥别名 |
 | `ANDROID_KEY_PASSWORD` | 密钥密码 |
 
-### 发布步骤
+> 若尚未配置以上 4 个 Secrets，发布流程会自动回退产出 `debug` 签名 APK 并给出 warning，不会阻断发布。
+
+#### 发布步骤
 
 ```bash
 git tag v1.0.0
 git push origin v1.0.0
 ```
 
-`.github/workflows/release.yml` 会自动构建 `xray`、`3x-ui`、`android`、`v2rayn`，生成 `SHA256SUMS` 并发布公开 GitHub Release；所有客户端与服务端自动更新工具均直接从该 Release 拉取更新。
+`.github/workflows/release.yml` 会自动构建 `xray`（4 平台）、`3x-ui`（Linux `amd64`/`arm64`）、`android`（4 ABI + universal）、`v2rayn`（Windows x64），执行资产校验、生成 `SHA256SUMS` 并正式发布 GitHub Release；所有客户端与服务端自动更新工具均直接从该 Release 拉取更新。

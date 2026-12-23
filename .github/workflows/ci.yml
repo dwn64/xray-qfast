@@ -1,18 +1,22 @@
 name: CI
 
 on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   lint:
-    name: Lint（workflow + scripts）
+    name: Lint & Updater Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -21,7 +25,8 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: third_party/Xray-core/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: third_party/Xray-core/go.sum
 
       - name: Install linters
         run: |
@@ -29,8 +34,11 @@ jobs:
           sudo apt-get install -y -qq shellcheck
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-      - name: Shellcheck build scripts
-        run: shellcheck -x scripts/*.sh tools/verify-release.sh tools/qfast-updater/*.sh
+      - name: Shellcheck scripts
+        run: |
+          shellcheck -x scripts/*.sh tools/verify-release.sh tools/qfast-updater/*.sh
+          bash -n third_party/3x-ui/install.sh third_party/3x-ui/update.sh third_party/3x-ui/x-ui.sh
+          sh -n third_party/3x-ui/DockerInit.sh
 
       - name: Test qfast-updater
         run: bash tools/qfast-updater/test_updater.sh
@@ -40,7 +48,7 @@ jobs:
           "$(go env GOPATH)/bin/actionlint" .github/workflows/*.yml
 
   xray:
-    name: Xray core (qfast)
+    name: Xray Core (qfast)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -49,32 +57,102 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: third_party/Xray-core/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: third_party/Xray-core/go.sum
 
-      - name: Build and test Xray
+      - name: Build and test Xray (4 platforms)
         run: bash scripts/build-xray.sh
 
+      - name: Smoke test qfast config
+        run: |
+          cat > /tmp/qfast-ci.json <<'JSON'
+          {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+              "listen": "127.0.0.1",
+              "port": 49888,
+              "protocol": "qfast",
+              "settings": {"psk": "ci-smoke-psk"},
+              "streamSettings": {
+                "network": "qfast",
+                "security": "none",
+                "qfastSettings": {"cipher": "aegis-128l"}
+              }
+            }],
+            "outbounds": [{"protocol": "freedom"}]
+          }
+          JSON
+          ./dist/xray-qfast-linux-amd64 run -test -c /tmp/qfast-ci.json
+
+      - name: Upload Xray CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-qfast-core
+          path: |
+            dist/xray-qfast-linux-amd64
+            dist/xray-qfast-linux-arm64
+            dist/xray-qfast-windows-amd64.exe
+            dist/xray-qfast-windows-arm64.exe
+          retention-days: 7
+
   xui:
-    name: 3x-ui panel (qfast)
+    name: 3x-ui Panel (qfast)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7.0.1
 
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: third_party/3x-ui/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            third_party/3x-ui/go.sum
+            third_party/Xray-core/go.sum
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: third_party/3x-ui/frontend/package-lock.json
 
-      - name: Build 3x-ui (linux/amd64)
-        run: XUI_TARGETS="linux/amd64" BUILD_DEPS=1 bash scripts/build-3xui.sh
+      - name: Install ARM64 cross compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+
+      - name: Frontend typecheck, lint, unit tests, and build
+        working-directory: third_party/3x-ui/frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run lint
+          npm run format:check
+          npx vitest run --project unit
+          npm run build
+
+      - name: Build bundled Linux Xray cores & geo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          XRAY_TARGETS="linux/amd64 linux/arm64" SKIP_TESTS=1 bash scripts/build-xray.sh
+          bash scripts/fetch-geo.sh dist/geo
+
+      - name: Test and package 3x-ui (linux amd64 + arm64)
+        run: |
+          XUI_TARGETS="linux/amd64 linux/arm64" SKIP_FRONTEND=1 bash scripts/build-3xui.sh
+
+      - name: Upload 3x-ui CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-qfast-3x-ui
+          path: |
+            dist/xray-qfast-3x-ui-linux-amd64.tar.gz
+            dist/xray-qfast-3x-ui-linux-arm64.tar.gz
+          retention-days: 7
 
   android:
-    name: Android（AAR + v2rayNG debug APK）
+    name: Android (AAR + v2rayNG Debug APK)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -83,7 +161,10 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: third_party/AndroidLibXrayLite/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            third_party/AndroidLibXrayLite/go.sum
+            third_party/Xray-core/go.sum
 
       - uses: actions/setup-java@v6.1.0
         with:
@@ -96,6 +177,16 @@ jobs:
           cmdline-tools-version: "14742923"
           packages: "platforms;android-37.0 build-tools;37.0.0 platform-tools"
 
+      - name: Cache Gradle & Android NDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('third_party/v2rayNG/V2rayNG/gradle/libs.versions.toml', 'third_party/v2rayNG/V2rayNG/build.gradle.kts', 'third_party/v2rayNG/V2rayNG/app/build.gradle.kts') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Install NDKs
         run: sdkmanager --channel=0 --install "ndk;29.0.14206865" "ndk;30.0.16248370"
 
@@ -104,7 +195,11 @@ jobs:
           go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261117202452-47699113848a
           go env GOPATH
 
-      - name: Build AAR and debug APK
+      - name: Test AndroidLibXrayLite
+        working-directory: third_party/AndroidLibXrayLite
+        run: go test -race -count=1 ./...
+
+      - name: Build AAR and debug APK (arm64-v8a)
         env:
           GH_TOKEN: ${{ github.token }}
           VARIANT: debug
@@ -112,8 +207,21 @@ jobs:
           ABI_FILTERS: arm64-v8a
         run: bash scripts/build-android.sh
 
+      - name: Run v2rayNG unit tests
+        working-directory: third_party/v2rayNG/V2rayNG
+        run: ./gradlew testFdroidDebugUnitTest --no-daemon
+
+      - name: Upload Android CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-qfast-android-debug
+          path: |
+            dist/xray-qfast-libv2ray.aar
+            dist/xray-qfast_*.apk
+          retention-days: 7
+
   v2rayn:
-    name: v2rayN（Windows 包）
+    name: Windows Client (v2rayN)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -122,16 +230,32 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: third_party/Xray-core/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: third_party/Xray-core/go.sum
 
       - uses: actions/setup-dotnet@v6.0.0
         with:
           dotnet-version: "10.0.1xx"
 
-      - name: Build Windows xray
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('third_party/v2rayN/v2rayN/**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Build Windows Xray
         run: XRAY_TARGETS=windows/amd64 SKIP_TESTS=1 bash scripts/build-xray.sh
 
-      - name: Package v2rayN
+      - name: Test and package Windows client
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/build-v2rayn.sh
+
+      - name: Upload Windows CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xray-qfast-win-x64
+          path: dist/xray-qfast-win-x64.zip
+          retention-days: 7

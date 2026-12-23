@@ -9,6 +9,11 @@ on:
         description: "要发布的 tag，例如 v1.0.0"
         required: true
         type: string
+      prerelease:
+        description: "标记为 Pre-release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -19,16 +24,18 @@ concurrency:
 
 jobs:
   prepare:
-    name: Prepare release
+    name: Prepare Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
       - name: Resolve tag
         id: tag
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRE: ${{ inputs.prerelease }}
         run: |
           TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
           if [ -z "$TAG" ]; then
@@ -39,24 +46,35 @@ jobs:
             echo "workflow_dispatch requires a tag input" >&2
             exit 1
           fi
+          PRE="false"
+          if [ "$INPUT_PRE" = "true" ] || printf '%s' "$TAG" | grep -qE -- '-(alpha|beta|rc)'; then
+            PRE="true"
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
 
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.tag.outputs.tag }}
+          PRE: ${{ steps.tag.outputs.prerelease }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists"
-          elif gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --title "xray-qfast $TAG" --generate-notes
           else
-            gh release create "$TAG" --draft --title "xray-qfast $TAG" --generate-notes --target "$GITHUB_SHA"
+            EXTRA_ARGS=(--draft --title "xray-qfast $TAG" --generate-notes)
+            if [ "$PRE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+              EXTRA_ARGS+=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$TAG" "${EXTRA_ARGS[@]}"
           fi
 
   xray:
-    name: Xray core (qfast)
+    name: Xray Core (4 Platforms)
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -70,12 +88,13 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: third_party/Xray-core/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: third_party/Xray-core/go.sum
 
       - name: Build and test Xray
         run: bash scripts/build-xray.sh
 
-      - name: Upload xray assets
+      - name: Upload Xray assets
         run: |
           gh release upload "$TAG" \
             dist/xray-qfast-linux-amd64 \
@@ -85,7 +104,7 @@ jobs:
             --clobber
 
   xui:
-    name: 3x-ui panel (linux amd64 + arm64)
+    name: 3x-ui Panel (Linux amd64 + arm64)
     needs: [prepare, xray]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -99,11 +118,14 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: third_party/3x-ui/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: third_party/3x-ui/go.sum
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: third_party/3x-ui/frontend/package-lock.json
 
       - name: Install ARM64 cross compiler
         run: |
@@ -132,7 +154,7 @@ jobs:
             --clobber
 
   android:
-    name: Android（AAR + 签名 APK）
+    name: Android (AAR + APK)
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -146,7 +168,10 @@ jobs:
       - uses: actions/setup-go@v7.0.0
         with:
           go-version-file: third_party/AndroidLibXrayLite/go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            third_party/AndroidLibXrayLite/go.sum
+            third_party/Xray-core/go.sum
 
       - uses: actions/setup-java@v6.1.0
         with:
@@ -159,6 +184,16 @@ jobs:
           cmdline-tools-version: "14742923"
           packages: "platforms;android-37.0 build-tools;37.0.0 platform-tools"
 
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('third_party/v2rayNG/V2rayNG/gradle/libs.versions.toml', 'third_party/v2rayNG/V2rayNG/build.gradle.kts', 'third_party/v2rayNG/V2rayNG/app/build.gradle.kts') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Install NDKs
         run: sdkmanager --channel=0 --install "ndk;29.0.14206865" "ndk;30.0.16248370"
 
@@ -167,21 +202,27 @@ jobs:
           go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261117202452-47699113848a
           go env GOPATH
 
-      - name: Build AAR and signed release APK
+      - name: Build AAR and APK
         env:
-          VARIANT: release
           UNIVERSAL: "1"
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: bash scripts/build-android.sh
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] &&
+             [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            VARIANT=release bash scripts/build-android.sh
+          else
+            echo "::warning::未配置 ANDROID_KEYSTORE_* Secrets，回退构建 debug 签名 APK；配置后将自动产出 release 签名包。"
+            VARIANT=debug bash scripts/build-android.sh
+          fi
 
       - name: Upload AAR and APK assets
         run: gh release upload "$TAG" dist/xray-qfast-libv2ray.aar dist/xray-qfast_*.apk --clobber
 
   v2rayn:
-    name: v2rayN（Windows 包）
+    name: Windows Client (v2rayN)
     needs: [prepare, xray]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -196,7 +237,15 @@ jobs:
         with:
           dotnet-version: "10.0.1xx"
 
-      - name: Download Windows xray from release
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('third_party/v2rayN/v2rayN/**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Download Windows Xray from release
         run: |
           mkdir -p dist
           gh release download "$TAG" \
@@ -210,7 +259,7 @@ jobs:
         run: gh release upload "$TAG" dist/xray-qfast-win-x64.zip --clobber
 
   publish:
-    name: Generate checksums and publish
+    name: Checksums, Verify & Publish
     needs: [prepare, xray, xui, android, v2rayn]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -218,21 +267,37 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.prepare.outputs.tag }}
+      PRE: ${{ needs.prepare.outputs.prerelease }}
     steps:
+      - uses: actions/checkout@v7.0.1
+
       - name: Download all release assets
         run: |
           mkdir -p release
           gh release download "$TAG" --dir release --clobber
 
-      - name: Generate SHA256SUMS
+      - name: Generate and verify SHA256SUMS
         run: |
           cd release || exit 1
           find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 |
             sort -z | xargs -0 sha256sum > /tmp/SHA256SUMS
           mv /tmp/SHA256SUMS SHA256SUMS
+          sha256sum -c SHA256SUMS
           cat SHA256SUMS
+
+      - name: Smoke check Linux Xray and 3x-ui tarball
+        run: |
+          chmod +x release/xray-qfast-linux-amd64
+          ./release/xray-qfast-linux-amd64 version
+          tar -tzf release/xray-qfast-3x-ui-linux-amd64.tar.gz | grep -qxF 'x-ui/bin/xray-linux-amd64'
+          tar -tzf release/xray-qfast-3x-ui-linux-arm64.tar.gz | grep -qxF 'x-ui/bin/xray-linux-arm64'
+          unzip -Z1 release/xray-qfast-win-x64.zip | grep -qxF 'xray-qfast.exe'
 
       - name: Upload SHA256SUMS and publish release
         run: |
           gh release upload "$TAG" release/SHA256SUMS --clobber
-          gh release edit "$TAG" --draft=false --title "xray-qfast $TAG"
+          EDIT_ARGS=(--draft=false --title "xray-qfast $TAG")
+          if [ "$PRE" = "true" ]; then
+            EDIT_ARGS+=(--prerelease)
+          fi
+          gh release edit "$TAG" "${EDIT_ARGS[@]}"
