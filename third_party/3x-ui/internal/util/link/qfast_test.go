@@ -53,6 +53,17 @@ func TestParseQFastLink(t *testing.T) {
 		}
 	})
 
+	t.Run("unencoded colon in psk is preserved", func(t *testing.T) {
+		res, err := ParseOutboundImport("qfast://user:pass@example.com:443#Colon")
+		if err != nil {
+			t.Fatalf("ParseOutboundImport: %v", err)
+		}
+		settings := res.Outbound["settings"].(map[string]any)
+		if settings["psk"] != "user:pass" || res.Outbound["tag"] != "Colon" {
+			t.Fatalf("unexpected outbound: %#v", res.Outbound)
+		}
+	})
+
 	t.Run("missing psk fails", func(t *testing.T) {
 		if _, err := ParseLink("qfast://example.com:443#NoPSK"); err == nil {
 			t.Fatal("expected error for qfast link without psk")

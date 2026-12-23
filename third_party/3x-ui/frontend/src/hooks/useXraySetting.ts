@@ -54,7 +54,9 @@ export function isUdpOutbound(outbound: unknown): boolean {
     isOutboundProtocol(o, 'hysteria') ||
     isOutboundProtocol(o, 'amneziawg') ||
     isOutboundProtocol(o, 'openvpn') ||
+    isOutboundProtocol(o, 'qfast') ||
     network === 'hysteria' ||
+    network === 'qfast' ||
     network === 'kcp' ||
     // The core resolves "kcp" and "mkcp" to the same mKCP transport.
     network === 'mkcp' ||

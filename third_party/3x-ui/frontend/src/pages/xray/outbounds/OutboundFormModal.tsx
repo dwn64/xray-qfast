@@ -33,6 +33,7 @@ import {
   FLOW_OPTIONS,
   HYSTERIA_NETWORK_OPTION,
   MASQUE_NETWORK_OPTION,
+  QFAST_NETWORK_OPTION,
   networkOptionsFor,
   PROTOCOL_OPTIONS,
   SERVER_PROTOCOLS,
@@ -43,6 +44,7 @@ import {
   buildAddModeValues,
   hysteriaStreamSlice,
   masqueStreamSlice,
+  qfastStreamSlice,
   newProtocolValues,
   newStreamSlice,
   newTlsAlpn,
@@ -55,6 +57,7 @@ import {
   HttpFields,
   LoopbackFields,
   MasqueFields,
+  QFastFields,
   ServerTarget,
   ShadowsocksFields,
   SocksFields,
@@ -71,6 +74,7 @@ import {
   HysteriaForm,
   KcpForm,
   MasqueForm,
+  QFastForm,
   MultiplexForm,
   RawForm,
   SockoptForm,
@@ -254,6 +258,16 @@ export default function OutboundFormModal({
     const slice = hysteriaStreamSlice();
     if (existing.hysteriaSettings) slice.hysteriaSettings = existing.hysteriaSettings;
     if (existing.tlsSettings) slice.tlsSettings = existing.tlsSettings;
+    methods.setValue('streamSettings', slice as StreamValue);
+  }, [protocol, network, security, methods]);
+
+  useEffect(() => {
+    if (protocol !== 'qfast') return;
+    if (network === 'qfast' && security === 'none') return;
+    const existing = (methods.getValues('streamSettings') ?? {}) as Record<string, unknown>;
+    const slice = qfastStreamSlice();
+    if (existing.qfastSettings) slice.qfastSettings = existing.qfastSettings;
+    if (existing.sockopt) slice.sockopt = existing.sockopt;
     methods.setValue('streamSettings', slice as StreamValue);
   }, [protocol, network, security, methods]);
 
@@ -622,6 +636,7 @@ export default function OutboundFormModal({
                       {protocol === 'http' && <HttpFields />}
                       {protocol === 'socks' && <SocksFields />}
                       {protocol === 'masque' && <MasqueFields />}
+                      {protocol === 'qfast' && <QFastFields />}
 
                       {protocol === 'loopback' && <LoopbackFields />}
                       {protocol === 'blackhole' && <BlackholeFields />}
@@ -661,7 +676,9 @@ export default function OutboundFormModal({
                                   ? [HYSTERIA_NETWORK_OPTION]
                                   : protocol === 'masque'
                                     ? [MASQUE_NETWORK_OPTION]
-                                    : networkOptionsFor(protocol)
+                                    : protocol === 'qfast'
+                                      ? [QFAST_NETWORK_OPTION]
+                                      : networkOptionsFor(protocol)
                               }
                             />
                           </Form.Item>
@@ -683,6 +700,8 @@ export default function OutboundFormModal({
                           {network === 'xdrive' && <XDriveForm />}
 
                           {network === 'masque' && <MasqueForm />}
+
+                          {network === 'qfast' && <QFastForm />}
                         </>
                       )}
 
@@ -751,7 +770,7 @@ export default function OutboundFormModal({
                           />
                         )}
 
-                      {protocol !== 'openvpn' && (
+                      {protocol !== 'openvpn' && protocol !== 'qfast' && (
                         <Controller
                           control={methods.control}
                           name="streamSettings.finalmask"
@@ -788,7 +807,7 @@ export default function OutboundFormModal({
                       <Input.Search
                         aria-label={t('pages.clients.link')}
                         value={linkInput}
-                        placeholder="vmess:// vless:// trojan:// ss:// socks5:// socks5h:// http:// hysteria2:// wireguard:// masque://"
+                        placeholder="vmess:// vless:// trojan:// ss:// socks5:// socks5h:// http:// hysteria2:// wireguard:// masque:// qfast://"
                         enterButton="Import"
                         loading={importing}
                         onChange={(e) => setLinkInput(e.target.value)}

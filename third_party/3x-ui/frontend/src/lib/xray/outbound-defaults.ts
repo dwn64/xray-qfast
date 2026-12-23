@@ -6,6 +6,7 @@ import type { FreedomOutboundSettings } from '@/schemas/protocols/outbound/freed
 import type { HttpOutboundSettings } from '@/schemas/protocols/outbound/http';
 import type { HysteriaOutboundSettings } from '@/schemas/protocols/outbound/hysteria';
 import type { MasqueOutboundSettings } from '@/schemas/protocols/outbound/masque';
+import type { QFastOutboundSettings } from '@/schemas/protocols/outbound/qfast';
 import type { LoopbackOutboundSettings } from '@/schemas/protocols/outbound/loopback';
 import type { ShadowsocksOutboundSettings } from '@/schemas/protocols/outbound/shadowsocks';
 import type { SocksOutboundSettings } from '@/schemas/protocols/outbound/socks';
@@ -112,6 +113,10 @@ export function createDefaultMasqueOutboundSettings(): MasqueOutboundSettings {
   return { address: '', port: 443 };
 }
 
+export function createDefaultQFastOutboundSettings(): QFastOutboundSettings {
+  return { address: '', port: 443, psk: '' };
+}
+
 export type AnyOutboundSettings =
   | BlackholeOutboundSettings
   | DNSOutboundSettings
@@ -119,6 +124,7 @@ export type AnyOutboundSettings =
   | HttpOutboundSettings
   | HysteriaOutboundSettings
   | MasqueOutboundSettings
+  | QFastOutboundSettings
   | LoopbackOutboundSettings
   | ShadowsocksOutboundSettings
   | SocksOutboundSettings
@@ -162,6 +168,8 @@ export function createDefaultOutboundSettings(protocol: string): AnyOutboundSett
       return createDefaultHysteriaOutboundSettings();
     case 'masque':
       return createDefaultMasqueOutboundSettings();
+    case 'qfast':
+      return createDefaultQFastOutboundSettings();
     case 'loopback':
       return createDefaultLoopbackOutboundSettings();
     default:

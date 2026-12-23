@@ -39,7 +39,11 @@ export function QFastSettingsFields() {
   );
 }
 
-export default function QFastStreamFields() {
+export default function QFastStreamFields({
+  side = 'inbound',
+}: {
+  side?: 'inbound' | 'outbound';
+} = {}) {
   const { t } = useTranslation();
   const uid = useId();
   const { control, setValue } = useFormContext();
@@ -97,6 +101,7 @@ export default function QFastStreamFields() {
         name={[...QS, 'mtu']}
         label={t('pages.inbounds.info.mtu')}
         tooltip={t('pages.inbounds.form.qfast.mtuHelp')}
+        transform={{ output: (v) => (v == null ? undefined : v) }}
         rules={{ validate: rhfZodValidate(QFastStreamSettingsSchema.shape.mtu) }}
       >
         <InputNumber min={0} max={1500} placeholder="0 (1280)" style={{ width: '100%' }} />
@@ -225,6 +230,7 @@ export default function QFastStreamFields() {
                     <FormField
                       name={[...FEC, 'smallThreshold']}
                       label={t('pages.inbounds.form.qfast.fecSmallThreshold')}
+                      transform={{ output: (v) => (v == null ? undefined : v) }}
                       rules={{
                         validate: rhfZodValidate(QFastFECSettingsSchema.shape.smallThreshold),
                       }}
@@ -239,7 +245,10 @@ export default function QFastStreamFields() {
                         id={`${uid}-firstPktDup`}
                         checked={firstPktDup !== false}
                         onChange={(checked) =>
-                          setValue('streamSettings.qfastSettings.fec.firstPktDup', checked)
+                          setValue(
+                            'streamSettings.qfastSettings.fec.firstPktDup',
+                            checked ? undefined : false,
+                          )
                         }
                       />
                     </Form.Item>
@@ -282,12 +291,15 @@ export default function QFastStreamFields() {
                     id={`${uid}-swin`}
                     min={0}
                     max={256}
-                    value={streamWinMiB}
+                    value={streamWinMiB > 0 ? streamWinMiB : null}
                     placeholder="0"
                     style={{ width: '100%' }}
                     onChange={(v) => {
                       const mib = typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : 0;
-                      setValue('streamSettings.qfastSettings.streamReceiveWindow', mib * MIB);
+                      setValue(
+                        'streamSettings.qfastSettings.streamReceiveWindow',
+                        mib > 0 ? mib * MIB : undefined,
+                      );
                     }}
                   />
                 </Form.Item>
@@ -300,30 +312,42 @@ export default function QFastStreamFields() {
                     id={`${uid}-cwin`}
                     min={0}
                     max={512}
-                    value={connWinMiB}
+                    value={connWinMiB > 0 ? connWinMiB : null}
                     placeholder="0"
                     style={{ width: '100%' }}
                     onChange={(v) => {
                       const mib = typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : 0;
-                      setValue('streamSettings.qfastSettings.connReceiveWindow', mib * MIB);
+                      setValue(
+                        'streamSettings.qfastSettings.connReceiveWindow',
+                        mib > 0 ? mib * MIB : undefined,
+                      );
                     }}
                   />
                 </Form.Item>
 
-                <FormField
-                  name={[...QS, 'maxIncomingStreams']}
-                  label={t('pages.inbounds.form.qfast.maxIncomingStreams')}
-                >
-                  <InputNumber min={0} max={65536} placeholder="2048" style={{ width: '100%' }} />
-                </FormField>
+                {side === 'inbound' && (
+                  <>
+                    <FormField
+                      name={[...QS, 'maxIncomingStreams']}
+                      label={t('pages.inbounds.form.qfast.maxIncomingStreams')}
+                    >
+                      <InputNumber
+                        min={0}
+                        max={65536}
+                        placeholder="2048"
+                        style={{ width: '100%' }}
+                      />
+                    </FormField>
 
-                <FormField
-                  name={[...QS, 'strictAntiAmplification']}
-                  label={t('pages.inbounds.form.qfast.strictAntiAmplification')}
-                  valueProp="checked"
-                >
-                  <Switch />
-                </FormField>
+                    <FormField
+                      name={[...QS, 'strictAntiAmplification']}
+                      label={t('pages.inbounds.form.qfast.strictAntiAmplification')}
+                      valueProp="checked"
+                    >
+                      <Switch />
+                    </FormField>
+                  </>
+                )}
               </>
             ),
           },

@@ -6,6 +6,7 @@ import {
   createDefaultFreedomOutboundSettings,
   createDefaultHttpOutboundSettings,
   createDefaultHysteriaOutboundSettings,
+  createDefaultQFastOutboundSettings,
   createDefaultLoopbackOutboundSettings,
   createDefaultShadowsocksOutboundSettings,
   createDefaultSocksOutboundSettings,
@@ -21,6 +22,7 @@ import {
   FreedomOutboundSettingsSchema,
   HttpOutboundSettingsSchema,
   HysteriaOutboundSettingsSchema,
+  QFastOutboundSettingsSchema,
   LoopbackOutboundSettingsSchema,
   ShadowsocksOutboundSettingsSchema,
   SocksOutboundSettingsSchema,
@@ -133,6 +135,14 @@ describe('outbound default factories: shape snapshots', () => {
       version: 2,
     });
   });
+
+  it('qfast defaults to port 443 with empty psk', () => {
+    expect(createDefaultQFastOutboundSettings()).toEqual({
+      address: '',
+      port: 443,
+      psk: '',
+    });
+  });
 });
 
 describe('outbound default factories: schema acceptance after stub fill-in', () => {
@@ -214,6 +224,13 @@ describe('outbound default factories: schema acceptance after stub fill-in', () 
     def.address = SAMPLE_ADDRESS;
     expect(HysteriaOutboundSettingsSchema.safeParse(def).success).toBe(true);
   });
+
+  it('qfast parses once address and psk are filled', () => {
+    const def = createDefaultQFastOutboundSettings();
+    def.address = SAMPLE_ADDRESS;
+    def.psk = SAMPLE_SECRET;
+    expect(QFastOutboundSettingsSchema.safeParse(def).success).toBe(true);
+  });
 });
 
 describe('createDefaultOutboundSettings dispatcher', () => {
@@ -229,6 +246,7 @@ describe('createDefaultOutboundSettings dispatcher', () => {
     'http',
     'wireguard',
     'hysteria',
+    'qfast',
     'loopback',
   ];
 

@@ -2,6 +2,7 @@ package link
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -23,6 +24,9 @@ func parseQFast(raw string) (*ParseResult, error) {
 	psk := ""
 	if u.User != nil {
 		psk = u.User.Username()
+		if pass, ok := u.User.Password(); ok {
+			psk += ":" + pass
+		}
 	}
 	if psk == "" {
 		return nil, fmt.Errorf("qfast: missing psk")
@@ -113,10 +117,10 @@ func parseQFast(raw string) (*ParseResult, error) {
 	if udpIdle, ok := parsePositiveUint(q.Get("udp_idle")); ok {
 		qs["udpIdleTimeoutSec"] = udpIdle
 	}
-	if swin, ok := parsePositiveUint(q.Get("swin")); ok {
+	if swin, ok := parsePositiveUint(q.Get("swin")); ok && swin <= math.MaxUint64>>20 {
 		qs["streamReceiveWindow"] = swin * (1 << 20)
 	}
-	if cwin, ok := parsePositiveUint(q.Get("cwin")); ok {
+	if cwin, ok := parsePositiveUint(q.Get("cwin")); ok && cwin <= math.MaxUint64>>20 {
 		qs["connReceiveWindow"] = cwin * (1 << 20)
 	}
 

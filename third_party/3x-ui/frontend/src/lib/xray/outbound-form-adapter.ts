@@ -32,6 +32,7 @@ import type {
   HttpOutboundFormSettings,
   HysteriaOutboundFormSettings,
   MasqueOutboundFormSettings,
+  QFastOutboundFormSettings,
   LoopbackOutboundFormSettings,
   OutboundFormSettings,
   OutboundFormValues,
@@ -347,6 +348,15 @@ function masqueFromWire(raw: Raw): MasqueOutboundFormSettings {
     address: asString(raw.address),
     port: asPort(raw.port, 443),
     remoteDNS: asArray(raw.remoteDNS).filter((v): v is string => typeof v === 'string'),
+  };
+}
+
+function qfastFromWire(raw: Raw, streamSettings?: Raw): QFastOutboundFormSettings {
+  const qs = asObject(streamSettings?.qfastSettings);
+  return {
+    address: asString(raw.address),
+    port: asPort(raw.port, 443),
+    psk: asString(raw.psk) || asString(qs.psk),
   };
 }
 
@@ -673,6 +683,12 @@ export function rawOutboundToFormValues(raw: RawOutboundRow): OutboundFormValues
     case 'masque':
       typed = { protocol: 'masque', settings: masqueFromWire(settings) };
       break;
+    case 'qfast':
+      typed = {
+        protocol: 'qfast',
+        settings: qfastFromWire(settings, streamSettings as Raw | undefined),
+      };
+      break;
     case 'freedom':
       typed = {
         protocol: 'freedom',
@@ -820,6 +836,10 @@ function masqueToWire(s: MasqueOutboundFormSettings) {
   };
 }
 
+function qfastToWire(s: QFastOutboundFormSettings) {
+  return { address: s.address, port: s.port, psk: s.psk };
+}
+
 function freedomToWire(s: FreedomOutboundFormSettings) {
   // Legacy semantics: emit fragment only when the user actually populated
   // at least one of the four sub-fields. Defaults like packets='1-3' alone
@@ -894,7 +914,15 @@ function loopbackToWire(s: LoopbackOutboundFormSettings) {
   return result;
 }
 
-const STREAM_PROTOCOLS = new Set(['vmess', 'vless', 'trojan', 'shadowsocks', 'hysteria', 'masque']);
+const STREAM_PROTOCOLS = new Set([
+  'vmess',
+  'vless',
+  'trojan',
+  'shadowsocks',
+  'hysteria',
+  'masque',
+  'qfast',
+]);
 
 // The core dials these through the whole stream too, but they run fine without one. freedom and dns
 // show only part of it and carry the rest (MITM TLS, DNS over TLS) through untouched.
@@ -1003,6 +1031,9 @@ export function formValuesToWirePayload(values: OutboundFormValues): WireOutboun
       break;
     case 'masque':
       settings = masqueToWire(values.settings);
+      break;
+    case 'qfast':
+      settings = qfastToWire(values.settings);
       break;
     case 'freedom':
       settings = freedomToWire(values.settings);

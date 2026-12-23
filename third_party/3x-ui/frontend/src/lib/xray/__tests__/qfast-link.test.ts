@@ -159,8 +159,20 @@ describe('qfast share URI and schema', () => {
         mtu: 0,
         upMbps: 0,
         brutalLossComp: false,
-        fec: { mode: '', maxOverhead: 0, flushMs: 0, firstPktDup: true },
+        strictAntiAmplification: undefined,
+        fec: { mode: '', maxOverhead: 0, flushMs: 0, firstPktDup: undefined },
       }),
+    ).toEqual({ cipher: 'aegis-128l', priority: 'zero-retx' });
+    expect(
+      normalizeQFastForWire(
+        {
+          cipher: 'aegis-128l',
+          priority: 'zero-retx',
+          maxIncomingStreams: 2048,
+          strictAntiAmplification: true,
+        },
+        'outbound',
+      ),
     ).toEqual({ cipher: 'aegis-128l', priority: 'zero-retx' });
     expect(composeInboundTag({ port: 443, nodeId: null, protocol: 'qfast' })).toBe('in-443-udp');
   });

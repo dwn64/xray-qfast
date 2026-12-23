@@ -134,6 +134,7 @@ func splitLines(s string) []string {
 //   - hysteria2:// (also hy2://)
 //   - wireguard:// (also wg://)
 //   - masque:// (v2rayNG form: WARP key in the userinfo, or a login in headers)
+//   - qfast://
 //   - vpn:// (AmneziaWG: 3x-ui plain .conf or AmneziaVPN app key)
 func ParseLink(link string) (*ParseResult, error) {
 	return parseLink(link, nil)

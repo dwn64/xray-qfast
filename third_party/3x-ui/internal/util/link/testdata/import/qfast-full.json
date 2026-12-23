@@ -1,0 +1,39 @@
+{
+  "link": "qfast://user:sec%2Bret@[2001:db8::1]:8443?cipher=aes-128-gcm&cc=brutal&up=50&down=200&loss_comp=1&fec=8:2&fec_max=40&flush=6&small=192&dup=0&mtu=1400&rw=0&keepalive=0&idle=60&udp_idle=120&swin=32&cwin=64#Full",
+  "outbound": {
+    "protocol": "qfast",
+    "tag": "Full",
+    "settings": {
+      "address": "2001:db8::1",
+      "port": 8443,
+      "psk": "user:sec+ret"
+    },
+    "streamSettings": {
+      "network": "qfast",
+      "security": "none",
+      "qfastSettings": {
+        "cipher": "aes-128-gcm",
+        "congestion": "brutal",
+        "upMbps": 50,
+        "downMbps": 200,
+        "brutalLossComp": true,
+        "fec": {
+          "mode": "fixed",
+          "dataShards": 8,
+          "parityShards": 2,
+          "maxOverhead": 40,
+          "flushMs": 6,
+          "smallThreshold": 192,
+          "firstPktDup": false
+        },
+        "mtu": 1400,
+        "replayWindowSec": 0,
+        "keepAliveSec": 0,
+        "idleTimeoutSec": 60,
+        "udpIdleTimeoutSec": 120,
+        "streamReceiveWindow": 33554432,
+        "connReceiveWindow": 67108864
+      }
+    }
+  }
+}

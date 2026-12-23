@@ -228,6 +228,23 @@ describe('OutboundFormModal: switching the protocol', () => {
     setInput('Address', 's.example');
     expect((await save()).streamSettings).toMatchObject({ network: 'tcp', security: 'none' });
   });
+
+  it('drops previous transport/TLS/masks/sockopt when switching to qfast and emits only Xray-core defaults', async () => {
+    const save = await openModal(stored);
+    await switchProtocol('vless', 'qfast');
+    setInput('Address', 'qf.example');
+    setInput('Pre-Shared Key (PSK)', 'secret-psk');
+    expect(await save()).toEqual({
+      tag: 't',
+      protocol: 'qfast',
+      settings: { address: 'qf.example', port: 443, psk: 'secret-psk' },
+      streamSettings: {
+        network: 'qfast',
+        security: 'none',
+        qfastSettings: { cipher: 'aegis-128l', priority: 'zero-retx' },
+      },
+    });
+  });
 });
 
 describe('OutboundFormModal: DNS', () => {

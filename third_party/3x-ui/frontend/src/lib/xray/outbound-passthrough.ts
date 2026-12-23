@@ -12,6 +12,7 @@ const FORM_KEYS: Readonly<Record<string, readonly string[]>> = {
   wireguard: ['mtu', 'secretKey', 'address', 'reserved', 'remoteDNS', 'peers', 'noKernelTun'],
   hysteria: ['address', 'port', 'version'],
   masque: ['address', 'port', 'remoteDNS'],
+  qfast: ['address', 'port', 'psk'],
   freedom: [
     'redirect',
     'userLevel',

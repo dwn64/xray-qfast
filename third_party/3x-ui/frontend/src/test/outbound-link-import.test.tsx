@@ -31,14 +31,18 @@ function Providers({ children }: { children: ReactNode }) {
   );
 }
 
-function modal(open: boolean, outbound: Record<string, unknown> | null = null) {
+function modal(
+  open: boolean,
+  outbound: Record<string, unknown> | null = null,
+  onConfirm: (outbound: Record<string, unknown>) => void = () => {},
+) {
   return (
     <OutboundFormModal
       open={open}
       outbound={outbound}
       existingTags={[]}
       onClose={() => {}}
-      onConfirm={() => {}}
+      onConfirm={onConfirm}
     />
   );
 }
@@ -103,6 +107,74 @@ describe('OutboundFormModal link import', () => {
     expect(input('Address').value).toBe('example.com');
     expect(input('Password').value).toBe('secret');
     expect(await screen.findByText('Link imported successfully')).toBeTruthy();
+  });
+
+  it('imports a qfast:// link into the outbound form and saves the full qfast outbound', async () => {
+    const qfastLink = 'qfast://my%20pass@qf.example.com:8443?priority=bandwidth&mtu=1400#qf-edge';
+    const qfastParsed = {
+      tag: 'qf-edge',
+      protocol: 'qfast',
+      settings: { address: 'qf.example.com', port: 8443, psk: 'my pass' },
+      streamSettings: {
+        network: 'qfast',
+        security: 'none',
+        qfastSettings: { cipher: 'aegis-128l', priority: 'bandwidth', mtu: 1400 },
+      },
+    };
+    const onConfirm = vi.fn();
+    const { post, pending } = deferParses();
+    render(modal(true, null, onConfirm), { wrapper: Providers });
+
+    const parse = await importLink(qfastLink, pending);
+    await answer(parse, new Msg(true, '', qfastParsed));
+
+    await waitFor(() => expect(input('Tag').value).toBe('qf-edge'));
+    expect(post).toHaveBeenCalledWith(
+      '/panel/api/xray/parseOutboundLink',
+      { link: qfastLink, includeProxy: 'true' },
+      { signal: parse.signal, silent: true },
+    );
+    expect(screen.getByRole('tab', { name: 'Basics' }).getAttribute('aria-selected')).toBe('true');
+    expect(input('Address').value).toBe('qf.example.com');
+    expect(input('Pre-Shared Key (PSK)').value).toBe('my pass');
+    expect(await screen.findByText('Link imported successfully')).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(okButton());
+    });
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
+    expect(onConfirm.mock.calls[0][0]).toEqual(qfastParsed);
+  });
+
+  it('omits all advanced qfast parameters when left untouched even after expanding Advanced tuning', async () => {
+    const minimalLink = 'qfast://plain-secret@qf.example.com:443#qf-default';
+    const minimalParsed = {
+      tag: 'qf-default',
+      protocol: 'qfast',
+      settings: { address: 'qf.example.com', port: 443, psk: 'plain-secret' },
+      streamSettings: {
+        network: 'qfast',
+        security: 'none',
+        qfastSettings: { cipher: 'aegis-128l', priority: 'zero-retx' },
+      },
+    };
+    const onConfirm = vi.fn();
+    const { pending } = deferParses();
+    render(modal(true, null, onConfirm), { wrapper: Providers });
+
+    const parse = await importLink(minimalLink, pending);
+    await answer(parse, new Msg(true, '', minimalParsed));
+    await waitFor(() => expect(input('Tag').value).toBe('qf-default'));
+
+    // Expanding the Advanced tuning Collapse without editing any control must not inject defaults.
+    fireEvent.click(screen.getByText('Advanced Tuning (CC / FEC / Limits / Windows)'));
+    await waitFor(() => expect(screen.getByLabelText('Congestion Control')).toBeTruthy());
+
+    await act(async () => {
+      fireEvent.click(okButton());
+    });
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(JSON.stringify(onConfirm.mock.calls[0][0]))).toEqual(minimalParsed);
   });
 
   it('locks the form and the save button until the server answers', async () => {

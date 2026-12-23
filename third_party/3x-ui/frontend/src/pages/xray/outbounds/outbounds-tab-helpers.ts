@@ -34,7 +34,8 @@ export function outboundAddresses(o: OutboundRow): string[] {
     case isOutboundProtocol(o, Protocols.Shadowsocks):
     case isOutboundProtocol(o, Protocols.Trojan):
     case isOutboundProtocol(o, Protocols.Hysteria):
-    case isOutboundProtocol(o, Protocols.Masque): {
+    case isOutboundProtocol(o, Protocols.Masque):
+    case isOutboundProtocol(o, Protocols.QFast): {
       const { address, port } = flatServerSettings(settings ?? {});
       return address || port ? [`${address || ''}:${port || ''}`] : [];
     }

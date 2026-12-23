@@ -50,6 +50,22 @@ func TestParseOutboundLinkReturnsTheTemplateOutbound(t *testing.T) {
 	}
 }
 
+func TestParseOutboundLinkReturnsQFastOutbound(t *testing.T) {
+	success, msg, obj := postParseOutboundLink(t, "qfast://p%40ss%3Aword@qf.example.com:8443?priority=bandwidth&mtu=1400#qf-edge")
+	if !success {
+		t.Fatalf("parse failed: %s", msg)
+	}
+	server := obj["settings"].(map[string]any)
+	stream := obj["streamSettings"].(map[string]any)
+	qs := stream["qfastSettings"].(map[string]any)
+	if obj["protocol"] != "qfast" || obj["tag"] != "qf-edge" ||
+		server["address"] != "qf.example.com" || server["port"] != float64(8443) || server["psk"] != "p@ss:word" ||
+		stream["network"] != "qfast" || stream["security"] != "none" ||
+		qs["cipher"] != "aegis-128l" || qs["priority"] != "bandwidth" || qs["mtu"] != float64(1400) {
+		t.Fatalf("outbound = %v", obj)
+	}
+}
+
 // url.Parse quotes the whole link in its error, and the response and the warning log must not.
 func TestParseOutboundLinkKeepsTheLinkOutOfTheError(t *testing.T) {
 	success, msg, obj := postParseOutboundLink(t, "vless://secret-uuid@exa%zzmple.com:443?type=tcp")

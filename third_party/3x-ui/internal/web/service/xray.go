@@ -947,6 +947,9 @@ func (s *XrayService) buildXrayConfig(db *gorm.DB, requireComplete, redactOpenVP
 					if mtu, ok := qs["mtu"].(float64); ok && mtu == 0 {
 						delete(qs, "mtu")
 					}
+					if fec, ok := qs["fec"].(map[string]any); ok && len(fec) == 0 {
+						delete(qs, "fec")
+					}
 				}
 			}
 

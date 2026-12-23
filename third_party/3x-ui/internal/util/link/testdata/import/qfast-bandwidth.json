@@ -1,0 +1,21 @@
+{
+  "link": "qfast://secret%2Bkey%2F1%3D@[2001:db8::1]:8443?priority=bandwidth&mtu=1400#BW",
+  "outbound": {
+    "protocol": "qfast",
+    "tag": "BW",
+    "settings": {
+      "address": "2001:db8::1",
+      "port": 8443,
+      "psk": "secret+key/1="
+    },
+    "streamSettings": {
+      "network": "qfast",
+      "security": "none",
+      "qfastSettings": {
+        "cipher": "aegis-128l",
+        "priority": "bandwidth",
+        "mtu": 1400
+      }
+    }
+  }
+}

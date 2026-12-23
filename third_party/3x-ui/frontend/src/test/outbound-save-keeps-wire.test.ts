@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { formValuesToWirePayload, rawOutboundToFormValues } from '@/lib/xray/outbound-form-adapter';
+import { normalizeQFastForWire } from '@/lib/xray/stream-wire-normalize';
 
 type Raw = Record<string, unknown>;
 
@@ -213,5 +214,40 @@ describe('outbound save: settings the form has no control for', () => {
     ['dns', { rewritePort: 53 }, { nonIPQuery: 'skip', blockTypes: [65] }],
   ])('%s does not write back what the core removed', (protocol, settings, retired) => {
     expect(savedSettings(protocol, { ...settings, ...retired })).toEqual(settings);
+  });
+});
+
+describe('outbound save: qfast defaults', () => {
+  it('omits all unset or default advanced qfast fields so Xray-core defaults govern', () => {
+    expect(
+      normalizeQFastForWire(
+        {
+          cipher: 'aegis-128l',
+          priority: 'zero-retx',
+          mtu: 0,
+          congestion: '',
+          upMbps: 0,
+          downMbps: null,
+          brutalLossComp: false,
+          replayWindowSec: null,
+          keepAliveSec: undefined,
+          idleTimeoutSec: 0,
+          udpIdleTimeoutSec: null,
+          streamReceiveWindow: 0,
+          connReceiveWindow: 0,
+          maxIncomingStreams: 2048,
+          strictAntiAmplification: true,
+          fec: {
+            mode: '',
+            profile: undefined,
+            maxOverhead: 0,
+            flushMs: null,
+            smallThreshold: 0,
+            firstPktDup: undefined,
+          },
+        },
+        'outbound',
+      ),
+    ).toEqual({ cipher: 'aegis-128l', priority: 'zero-retx' });
   });
 });

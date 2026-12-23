@@ -350,11 +350,17 @@ export function dropEmptyFinalMask(stream: Record<string, unknown>): void {
   if (!hasUdp) delete fm.udp;
 }
 
-export function normalizeQFastForWire(raw: Record<string, unknown>): Record<string, unknown> {
+export function normalizeQFastForWire(
+  raw: Record<string, unknown>,
+  side: StreamWireSide = 'inbound',
+): Record<string, unknown> {
   const out: Record<string, unknown> = { ...raw };
   if (!nonEmptyString(out.cipher)) out.cipher = 'aegis-128l';
   dropEmptyStrings(out, ['priority', 'congestion', 'bbrProfile']);
-  dropZeroNumbers(out, [
+  for (const key of ['replayWindowSec', 'keepAliveSec'] as const) {
+    if (out[key] == null) delete out[key];
+  }
+  for (const key of [
     'mtu',
     'upMbps',
     'downMbps',
@@ -365,21 +371,36 @@ export function normalizeQFastForWire(raw: Record<string, unknown>): Record<stri
     'streamReceiveWindow',
     'connReceiveWindow',
     'maxIncomingStreams',
-  ]);
-  dropFalseFlags(out, ['brutalLossComp', 'strictAntiAmplification']);
+  ] as const) {
+    if (out[key] === 0 || out[key] == null) delete out[key];
+  }
+  for (const key of ['brutalLossComp', 'strictAntiAmplification'] as const) {
+    if (out[key] !== true) delete out[key];
+  }
+  if (side === 'outbound') {
+    delete out.maxIncomingStreams;
+    delete out.strictAntiAmplification;
+  }
   if (out.congestion !== 'bbr') delete out.bbrProfile;
   if (out.congestion !== 'brutal') delete out.brutalLossComp;
   if (isRecord(out.fec)) {
     const fec: Record<string, unknown> = { ...out.fec };
     dropEmptyStrings(fec, ['mode', 'profile']);
-    dropZeroNumbers(fec, ['maxOverhead', 'flushMs', 'smallThreshold']);
+    for (const key of ['maxOverhead', 'flushMs', 'smallThreshold'] as const) {
+      if (fec[key] === 0 || fec[key] == null) delete fec[key];
+    }
     if (fec.mode !== 'fixed') {
       delete fec.dataShards;
       delete fec.parityShards;
+    } else {
+      if (fec.dataShards == null) delete fec.dataShards;
+      if (fec.parityShards == null) delete fec.parityShards;
     }
-    if (fec.firstPktDup === true) delete fec.firstPktDup;
+    if (fec.firstPktDup !== false) delete fec.firstPktDup;
     if (Object.keys(fec).length === 0) delete out.fec;
     else out.fec = fec;
+  } else {
+    delete out.fec;
   }
   return out;
 }
@@ -397,7 +418,7 @@ export function normalizeStreamSettingsForWire(
 
   const qfast = out.qfastSettings;
   if (isRecord(qfast)) {
-    out.qfastSettings = normalizeQFastForWire(qfast);
+    out.qfastSettings = normalizeQFastForWire(qfast, opts.side);
   }
 
   const tls = out.tlsSettings;
