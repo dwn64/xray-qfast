@@ -289,9 +289,9 @@ jobs:
         run: |
           chmod +x release/xray-qfast-linux-amd64
           ./release/xray-qfast-linux-amd64 version
-          tar -tzf release/xray-qfast-3x-ui-linux-amd64.tar.gz | grep -qxF 'x-ui/bin/xray-linux-amd64'
-          tar -tzf release/xray-qfast-3x-ui-linux-arm64.tar.gz | grep -qxF 'x-ui/bin/xray-linux-arm64'
-          unzip -Z1 release/xray-qfast-win-x64.zip | grep -qxF 'xray-qfast.exe'
+          tar -tzf release/xray-qfast-3x-ui-linux-amd64.tar.gz | grep -xF 'x-ui/bin/xray-linux-amd64' >/dev/null
+          tar -tzf release/xray-qfast-3x-ui-linux-arm64.tar.gz | grep -xF 'x-ui/bin/xray-linux-arm64' >/dev/null
+          unzip -Z1 release/xray-qfast-win-x64.zip | grep -xF 'xray-qfast.exe' >/dev/null
 
       - name: Upload SHA256SUMS and publish release
         run: |
