@@ -2351,7 +2351,7 @@ func validateUpdatedInboundClients(protocol model.Protocol, clients, existing []
 	}
 	for _, client := range clients {
 		switch protocol {
-		case model.Hysteria, model.MASQUE, model.TUIC:
+		case model.Hysteria, model.MASQUE, model.TUIC, model.QFast:
 			if err := validateClientProtocolCredentials(protocol, client); err != nil {
 				return err
 			}

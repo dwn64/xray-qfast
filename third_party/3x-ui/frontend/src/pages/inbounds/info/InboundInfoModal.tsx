@@ -167,7 +167,15 @@ export default function InboundInfoModal({
     const outputs = tunnelInfoOutputs(input);
     setPeerConfigs(outputs.configs);
     setPeerLinks(outputs.links);
-    setQFastLinks(input && info.protocol === Protocols.QFAST ? genQFastInboundLinks(input) : []);
+    setQFastLinks(
+      input && info.protocol === Protocols.QFAST
+        ? genQFastInboundLinks({
+            ...input,
+            clientPassword: clientSet?.password,
+            clientEmail: clientSet?.email,
+          })
+        : [],
+    );
 
     if (clientSet?.subId) {
       setSubLink((subSettings?.subURI || '') + clientSet.subId);
@@ -485,6 +493,35 @@ export default function InboundInfoModal({
               />
             </Tooltip>
           </div>
+        </>
+      )}
+
+      {inbound.protocol === Protocols.QFAST && clientSettings && qfastLinks.length > 0 && (
+        <>
+          <Divider>{t('pages.inbounds.copyLink')}</Divider>
+          {qfastLinks.map((item, idx) => (
+            <Fragment key={`qfast-client-link-${idx}`}>
+              <QrPanel
+                value={item.link}
+                remark={item.remark || clientSettings.email || dbInbound.remark || 'QFast'}
+                size={260}
+              />
+              <div className="link-panel">
+                <div className="link-panel-header">
+                  <Tag color="cyan">QFast</Tag>
+                  <Tooltip title={t('copy')}>
+                    <Button
+                      size="small"
+                      icon={<CopyOutlined aria-hidden />}
+                      aria-label={t('copy')}
+                      onClick={() => copyText(item.link, t)}
+                    />
+                  </Tooltip>
+                </div>
+                <code className="link-panel-text">{item.link}</code>
+              </div>
+            </Fragment>
+          ))}
         </>
       )}
 
@@ -933,21 +970,23 @@ export default function InboundInfoModal({
       {inbound.protocol === Protocols.QFAST && inbound.settings && (
         <>
           <dl className="info-list info-list-block">
-            <div className="info-row">
-              <dt>{t('pages.inbounds.form.qfast.psk')}</dt>
-              <dd className="value-block">
-                <code className="value-code">{String(inbound.settings.psk ?? '')}</code>
-                <Tooltip title={t('copy')}>
-                  <Button
-                    size="small"
-                    className="value-copy"
-                    icon={<CopyOutlined aria-hidden />}
-                    aria-label={t('copy')}
-                    onClick={() => copyText(inbound.settings.psk, t)}
-                  />
-                </Tooltip>
-              </dd>
-            </div>
+            {inbound.clients.length === 0 && Boolean(inbound.settings.psk) && (
+              <div className="info-row">
+                <dt>{t('pages.inbounds.form.qfast.psk')}</dt>
+                <dd className="value-block">
+                  <code className="value-code">{String(inbound.settings.psk ?? '')}</code>
+                  <Tooltip title={t('copy')}>
+                    <Button
+                      size="small"
+                      className="value-copy"
+                      icon={<CopyOutlined aria-hidden />}
+                      aria-label={t('copy')}
+                      onClick={() => copyText(inbound.settings.psk, t)}
+                    />
+                  </Tooltip>
+                </dd>
+              </div>
+            )}
             <div className="info-row">
               <dt>{t('pages.inbounds.form.qfast.cipher')}</dt>
               <dd>
@@ -976,7 +1015,7 @@ export default function InboundInfoModal({
               </dd>
             </div>
           </dl>
-          {qfastLinks.length > 0 && (
+          {!clientSettings && inbound.clients.length === 0 && qfastLinks.length > 0 && (
             <>
               <Divider>{t('pages.inbounds.copyLink')}</Divider>
               {qfastLinks.map((item, idx) => (

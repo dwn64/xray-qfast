@@ -50,7 +50,6 @@ var addClientExcludedProtocols = map[model.Protocol]bool{
 	model.Tunnel: true,
 	model.Mixed:  true,
 	model.HTTP:   true,
-	model.QFast:  true,
 }
 
 // getInboundsAttachPicker builds a toggle picker over multi-client inbounds

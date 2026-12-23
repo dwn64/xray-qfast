@@ -41,6 +41,7 @@ const MULTI_CLIENT_PROTOCOLS = new Set([
   'amneziawg',
   'tuic',
   'masque',
+  'qfast',
 ]);
 
 const EMPTY: ClientBulkAddFormValues = {

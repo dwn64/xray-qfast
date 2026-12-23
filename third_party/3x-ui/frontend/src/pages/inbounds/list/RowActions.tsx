@@ -64,13 +64,6 @@ export function buildRowActionsMenu({
       icon: <InfoCircleOutlined aria-hidden />,
       label: t('pages.inbounds.inboundInfo'),
     });
-    if (record.protocol === 'qfast') {
-      items.push({
-        key: 'export',
-        icon: <ExportOutlined aria-hidden />,
-        label: t('pages.inbounds.export'),
-      });
-    }
   }
   items.push({
     key: 'clipboard',

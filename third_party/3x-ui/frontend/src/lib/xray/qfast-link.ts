@@ -149,10 +149,19 @@ export interface GenQFastLinksInput {
   remark?: string;
   hostOverride?: string;
   fallbackHostname: string;
+  clientPassword?: string;
+  clientEmail?: string;
 }
 
 export function genQFastInboundLinks(input: GenQFastLinksInput): QFastEndpointLink[] {
-  const { inbound, remark = '', hostOverride = '', fallbackHostname } = input;
+  const {
+    inbound,
+    remark = '',
+    hostOverride = '',
+    fallbackHostname,
+    clientPassword = '',
+    clientEmail = '',
+  } = input;
   if (inbound.protocol !== 'qfast') return [];
   const settings = inbound.settings as QFastInboundSettings;
   const stream = inbound.streamSettings as
@@ -162,22 +171,26 @@ export function genQFastInboundLinks(input: GenQFastLinksInput): QFastEndpointLi
       }
     | undefined;
   const qs = stream?.qfastSettings;
-  const psk = settings.psk || (typeof qs?.psk === 'string' ? qs.psk : '');
+  const hasClients = Array.isArray(settings.clients) && settings.clients.length > 0;
+  const psk =
+    clientPassword ||
+    (!hasClients ? settings.psk || (typeof qs?.psk === 'string' ? qs.psk : '') : '');
   if (!psk) return [];
 
+  const baseRemark = [remark, clientEmail].filter(Boolean).join('-');
   const externals = stream?.externalProxy;
   const endpoints =
     Array.isArray(externals) && externals.length > 0
       ? externals.map((ep) => ({
           address: ep.dest,
           port: ep.port,
-          remark: [remark, ep.remark ?? ''].filter(Boolean).join('-'),
+          remark: [baseRemark, ep.remark ?? ''].filter(Boolean).join('-'),
         }))
       : [
           {
             address: resolveAddr(inbound, hostOverride, fallbackHostname),
             port: inbound.port,
-            remark,
+            remark: baseRemark,
           },
         ];
 

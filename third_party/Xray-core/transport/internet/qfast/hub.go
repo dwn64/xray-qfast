@@ -10,6 +10,7 @@ import (
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/internal/quicpsk"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/qfast/congestion/adaptive"
@@ -22,6 +23,7 @@ import (
 type Listener struct {
 	ctx        context.Context
 	config     *Config
+	validator  UserValidator
 	addConn    internet.ConnHandler
 	rawConn    net.PacketConn
 	fecConn    *fec.PacketConn
@@ -95,14 +97,37 @@ func (l *Listener) acceptLoop() {
 }
 
 func (l *Listener) serveConn(conn *quic.Conn) {
+	var user *protocol.MemoryUser
+	var userCtx context.Context
+	if l.validator != nil {
+		user, userCtx = l.validator.LookupUser(conn.PSKIdentity())
+		if user == nil || (userCtx != nil && userCtx.Err() != nil) {
+			_ = conn.CloseWithError(closeErrAuthRevoked, "user revoked")
+			return
+		}
+	}
 	clientCtx, cancel := xctx.ContextWithParents(l.ctx, conn.Context())
 	defer cancel()
+	if userCtx != nil {
+		var cancelUser context.CancelFunc
+		clientCtx, cancelUser = xctx.ContextWithParents(clientCtx, userCtx)
+		defer cancelUser()
+	}
+	if user != nil {
+		clientCtx = ContextWithUser(clientCtx, user)
+	}
 	l.trackConn(conn)
 	closeCode, closeMsg := closeErrOK, ""
 	defer func() {
 		l.untrackConn(conn)
 		_ = conn.CloseWithError(closeCode, closeMsg)
 	}()
+	if userCtx != nil {
+		stopRevoke := context.AfterFunc(userCtx, func() {
+			_ = conn.CloseWithError(closeErrAuthRevoked, "user revoked")
+		})
+		defer stopRevoke()
+	}
 
 	if l.fecConn != nil {
 		l.fecConn.MarkPeerAuthenticated(conn.RemoteAddr())
@@ -207,7 +232,8 @@ func Listen(
 		return nil, errors.New("qfast: listen address cannot be a domain")
 	}
 	cfg, psk := resolveConfigAndPSK(ctx, streamSettings)
-	if psk == "" {
+	validator := ValidatorFromContext(ctx)
+	if validator == nil && psk == "" {
 		return nil, errors.New("qfast: psk is required on inbound")
 	}
 	rawPkt, err := internet.ListenSystemUDP(
@@ -216,7 +242,7 @@ func Listen(
 	if err != nil {
 		return nil, err
 	}
-	fc, pskCfg, tr := openQUICStack(rawPkt, cfg, psk, true)
+	fc, pskCfg, tr := openQUICStack(rawPkt, cfg, psk, validator, true)
 	ln, err := tr.ListenPSK(pskCfg, cfg.BuildQUICConfig(true))
 	if err != nil {
 		_ = tr.Close()
@@ -224,7 +250,7 @@ func Listen(
 		return nil, err
 	}
 	l := &Listener{
-		ctx: ctx, config: cfg, addConn: handler, rawConn: rawPkt, fecConn: fc,
+		ctx: ctx, config: cfg, validator: validator, addConn: handler, rawConn: rawPkt, fecConn: fc,
 		tr: tr, listener: ln, conns: make(map[*quic.Conn]struct{}), stopStats: make(chan struct{}),
 	}
 	l.statsDone = startStatsExporter("server", "server:"+ln.Addr().String(), l.stopStats, l.snapshotStats, fc,

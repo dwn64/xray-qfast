@@ -70,12 +70,24 @@ func settingsForCoreBuild(protocol model.Protocol, settings string) string {
 		return settings
 	}
 	switch protocol {
-	case model.HTTP, model.Mixed, model.Tunnel, "tun", model.QFast:
+	case model.HTTP, model.Mixed, model.Tunnel, "tun":
 		return settings
 	case model.WireGuard:
 		// Without clients the core gets the stored peers as they are.
 		if _, managed := parsed["clients"]; !managed {
 			return settings
+		}
+		parsed["clients"] = json.RawMessage(`[]`)
+	case model.QFast:
+		// Legacy single-PSK inbounds carry settings.psk without a clients list.
+		// Multi-user inbounds (including edit forms that omit clients) validate with clients: [].
+		if _, managed := parsed["clients"]; !managed {
+			if rawPSK, hasPSK := parsed["psk"]; hasPSK {
+				var psk string
+				if json.Unmarshal(rawPSK, &psk) == nil && strings.TrimSpace(psk) != "" {
+					return settings
+				}
+			}
 		}
 		parsed["clients"] = json.RawMessage(`[]`)
 	case model.Shadowsocks:

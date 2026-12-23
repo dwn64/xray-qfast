@@ -6,6 +6,7 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/proxy/qfast"
 	qfasttr "github.com/xtls/xray-core/transport/internet/qfast"
 	"google.golang.org/protobuf/proto"
@@ -18,9 +19,20 @@ type QFastClientConfig struct {
 	PSK     string   `json:"psk"`
 }
 
+// QFastUserConfig configures one multi-user qfast inbound account.
+type QFastUserConfig struct {
+	PSK      string `json:"psk"`
+	Password string `json:"password"`
+	Auth     string `json:"auth"`
+	Level    uint32 `json:"level"`
+	Email    string `json:"email"`
+}
+
 // QFastServerConfig configures the qfast inbound proxy.
 type QFastServerConfig struct {
-	PSK string `json:"psk"`
+	PSK     string             `json:"psk"`
+	Users   []*QFastUserConfig `json:"users"`
+	Clients []*QFastUserConfig `json:"clients"`
 }
 
 func (c *QFastClientConfig) Build() (proto.Message, error) {
@@ -34,6 +46,50 @@ func (c *QFastClientConfig) Build() (proto.Message, error) {
 }
 
 func (c *QFastServerConfig) Build() (proto.Message, error) {
+	if c.Clients != nil || c.Users != nil {
+		rawUsers := c.Users
+		if c.Clients != nil {
+			rawUsers = c.Clients
+		}
+		cfg := &qfast.ServerConfig{
+			HasUsers: true,
+			Users:    make([]*protocol.User, 0, len(rawUsers)),
+		}
+		seenEmails := make(map[string]struct{}, len(rawUsers))
+		seenPSKs := make(map[string]struct{}, len(rawUsers))
+		for _, user := range rawUsers {
+			if user == nil {
+				return nil, errors.New("qfast: nil user entry in clients/users")
+			}
+			psk := user.PSK
+			if psk == "" {
+				psk = user.Password
+			}
+			if psk == "" {
+				psk = user.Auth
+			}
+			if psk == "" {
+				return nil, errors.New("qfast: psk/password is required for user ", user.Email)
+			}
+			if _, dup := seenPSKs[psk]; dup {
+				return nil, errors.New("qfast: duplicate psk in inbound clients")
+			}
+			seenPSKs[psk] = struct{}{}
+			if user.Email != "" {
+				le := strings.ToLower(user.Email)
+				if _, dup := seenEmails[le]; dup {
+					return nil, errors.New("qfast: duplicate email ", user.Email)
+				}
+				seenEmails[le] = struct{}{}
+			}
+			cfg.Users = append(cfg.Users, &protocol.User{
+				Email:   user.Email,
+				Level:   user.Level,
+				Account: serial.ToTypedMessage(&qfast.Account{Psk: psk}),
+			})
+		}
+		return cfg, nil
+	}
 	return &qfast.ServerConfig{Psk: c.PSK}, nil
 }
 

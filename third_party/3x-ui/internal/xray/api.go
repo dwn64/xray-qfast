@@ -51,6 +51,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -1325,6 +1326,17 @@ func buildUserAccount(protocolName string, user map[string]any) (*serial.TypedMe
 		return serial.ToTypedMessage(&masque.Account{
 			Password: pass,
 		}), nil
+	case "qfast":
+		psk, err := qfastUserPSK(user)
+		if err != nil {
+			return nil, err
+		}
+		raw := protowire.AppendTag(nil, 1, protowire.BytesType)
+		raw = protowire.AppendString(raw, psk)
+		return &serial.TypedMessage{
+			Type:  "xray.proxy.qfast.Account",
+			Value: raw,
+		}, nil
 	case "wireguard":
 		pubB64, err := getRequiredUserString(user, "publicKey")
 		if err != nil {
@@ -1370,6 +1382,16 @@ func buildUserAccount(protocolName string, user map[string]any) (*serial.TypedMe
 func masqueUserPassword(user map[string]any) (string, error) {
 	if pass, err := getOptionalUserString(user, "pass"); err != nil || pass != "" {
 		return pass, err
+	}
+	return getRequiredUserString(user, "password")
+}
+
+// qfastUserPSK reads a QFast user's PSK from psk, password, or auth.
+func qfastUserPSK(user map[string]any) (string, error) {
+	for _, key := range []string{"psk", "password", "auth"} {
+		if v, err := getOptionalUserString(user, key); err != nil || v != "" {
+			return v, err
+		}
 	}
 	return getRequiredUserString(user, "password")
 }

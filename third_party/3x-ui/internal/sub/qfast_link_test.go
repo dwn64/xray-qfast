@@ -217,3 +217,89 @@ func TestQFastInboundLinksAndSubscription(t *testing.T) {
 		t.Fatalf("GetJson did not include a qfast outbound; body=%s", body)
 	}
 }
+
+func TestQFastMultiUserPerClientSubscriptionAndIsolation(t *testing.T) {
+	initSubDB(t)
+	db := database.GetDB()
+
+	// Create an unrelated VLESS subscriber "carol-sub" who is NOT attached to the multi-user QFast inbound.
+	seedSubProtocolInbound(t, "carol-sub", "carol@example.test", 1444, 1, `{"network":"tcp","security":"none"}`, model.VLESS)
+
+	// Create a multi-user QFast inbound with two distinct clients: alice and bob.
+	qfastMulti := &model.Inbound{
+		UserId:         1,
+		Enable:         true,
+		Listen:         "203.0.113.9",
+		Port:           9443,
+		Protocol:       model.QFast,
+		Remark:         "QFast-Multi",
+		Tag:            "in-9443-udp",
+		SubSortIndex:   2,
+		ExcludeFromSub: false,
+		Settings:       `{"clients":[{"email":"alice@qf","password":"alice-only-psk","subId":"alice-sub","enable":true},{"email":"bob@qf","password":"bob-only-psk","subId":"bob-sub","enable":true}]}`,
+		StreamSettings: `{"network":"qfast","security":"none","qfastSettings":{"cipher":"aegis-128l","mtu":1360}}`,
+	}
+	if err := db.Create(qfastMulti).Error; err != nil {
+		t.Fatalf("create multi qfast inbound: %v", err)
+	}
+	for _, rec := range []*model.ClientRecord{
+		{Email: "alice@qf", Password: "alice-only-psk", SubID: "alice-sub", Enable: true},
+		{Email: "bob@qf", Password: "bob-only-psk", SubID: "bob-sub", Enable: true},
+	} {
+		if err := db.Create(rec).Error; err != nil {
+			t.Fatalf("create client %s: %v", rec.Email, err)
+		}
+		if err := db.Create(&model.ClientInbound{ClientId: rec.Id, InboundId: qfastMulti.Id}).Error; err != nil {
+			t.Fatalf("link client %s: %v", rec.Email, err)
+		}
+	}
+
+	// 1. Alice gets ONLY her own PSK, never Bob's.
+	svc := NewSubService("")
+	aliceSubs, _, _, _, err := svc.GetSubs("alice-sub", "panel.example.com")
+	if err != nil {
+		t.Fatalf("GetSubs(alice): %v", err)
+	}
+	aliceJoined := strings.Join(aliceSubs, "\n")
+	if !strings.Contains(aliceJoined, "qfast://alice-only-psk@203.0.113.9:9443?mtu=1360#") {
+		t.Fatalf("alice missing her qfast link; got:\n%s", aliceJoined)
+	}
+	if strings.Contains(aliceJoined, "bob-only-psk") {
+		t.Fatalf("alice leaked bob's qfast PSK:\n%s", aliceJoined)
+	}
+
+	// 2. Unattached subscriber Carol MUST NOT receive the multi-user QFast inbound!
+	carolSubs, _, _, _, err := svc.GetSubs("carol-sub", "panel.example.com")
+	if err != nil {
+		t.Fatalf("GetSubs(carol): %v", err)
+	}
+	carolJoined := strings.Join(carolSubs, "\n")
+	if strings.Contains(carolJoined, "qfast://") {
+		t.Fatalf("unattached subscriber carol leaked multi-user qfast link:\n%s", carolJoined)
+	}
+
+	// 3. Export all inbound links emits both clients with their individual PSKs.
+	provider := NewLinkProvider()
+	allLinks := strings.Join(provider.LinksForInbounds("panel.example.com", []*model.Inbound{qfastMulti}), "\n")
+	if !strings.Contains(allLinks, "qfast://alice-only-psk@203.0.113.9:9443?mtu=1360#") ||
+		!strings.Contains(allLinks, "qfast://bob-only-psk@203.0.113.9:9443?mtu=1360#") {
+		t.Fatalf("LinksForInbounds missing per-client qfast links:\n%s", allLinks)
+	}
+
+	// 4. JSON subscription for Alice emits her own PSK (not Bob's) and Carol gets no QFast outbound.
+	jsonSvc := NewSubJsonService("", "", "", "", svc)
+	aliceBody, _, err := jsonSvc.GetJson("alice-sub", "panel.example.com", true)
+	if err != nil {
+		t.Fatalf("GetJson(alice): %v", err)
+	}
+	if !strings.Contains(aliceBody, `"psk": "alice-only-psk"`) || strings.Contains(aliceBody, `"bob-only-psk"`) {
+		t.Fatalf("unexpected GetJson(alice) body:\n%s", aliceBody)
+	}
+	carolBody, _, err := jsonSvc.GetJson("carol-sub", "panel.example.com", true)
+	if err != nil {
+		t.Fatalf("GetJson(carol): %v", err)
+	}
+	if strings.Contains(carolBody, `"protocol": "qfast"`) {
+		t.Fatalf("GetJson(carol) leaked multi-user qfast outbound:\n%s", carolBody)
+	}
+}

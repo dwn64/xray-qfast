@@ -15,6 +15,7 @@ const LINK_PROTOCOLS: ReadonlySet<string> = new Set([
   Protocols.MTPROTO,
   Protocols.TUIC,
   Protocols.MASQUE,
+  Protocols.QFAST,
 ]);
 
 export function hasShareLink(protocol: string): boolean {

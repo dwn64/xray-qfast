@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/internal/quicpsk"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/qfast/congestion/bbr"
@@ -31,12 +32,21 @@ const (
 	closeErrOK             quic.ApplicationErrorCode = 0
 	closeErrMTUMismatch    quic.ApplicationErrorCode = 0x4d54
 	closeErrInvalidControl quic.ApplicationErrorCode = 0x4943
+	closeErrAuthRevoked    quic.ApplicationErrorCode = 0x4152
 	idleCleanupInterval                              = time.Second
 )
 
+// UserValidator supplies the active multi-user PSK keyring and resolves authenticated user identities.
+type UserValidator interface {
+	KeyRing() []quic.PSKIdentity
+	LookupUser(id string) (*protocol.MemoryUser, context.Context)
+}
+
 type (
-	datagramKey struct{}
-	pskKey      struct{}
+	datagramKey  struct{}
+	pskKey       struct{}
+	validatorKey struct{}
+	userKey      struct{}
 )
 
 // ContextWithDatagram marks a dial context to open a QUIC datagram session instead of a stream.
@@ -58,6 +68,28 @@ func ContextWithPSK(ctx context.Context, psk string) context.Context {
 // PSKFromContext returns any PSK attached to ctx.
 func PSKFromContext(ctx context.Context) string {
 	v, _ := ctx.Value(pskKey{}).(string)
+	return v
+}
+
+// ContextWithValidator attaches a multi-user PSK validator to a listen context.
+func ContextWithValidator(ctx context.Context, v UserValidator) context.Context {
+	return context.WithValue(ctx, validatorKey{}, v)
+}
+
+// ValidatorFromContext returns any multi-user PSK validator attached to ctx.
+func ValidatorFromContext(ctx context.Context) UserValidator {
+	v, _ := ctx.Value(validatorKey{}).(UserValidator)
+	return v
+}
+
+// ContextWithUser attaches the authenticated user to an accepted connection context.
+func ContextWithUser(ctx context.Context, user *protocol.MemoryUser) context.Context {
+	return context.WithValue(ctx, userKey{}, user)
+}
+
+// UserFromContext returns the authenticated user attached to ctx, if any.
+func UserFromContext(ctx context.Context) *protocol.MemoryUser {
+	v, _ := ctx.Value(userKey{}).(*protocol.MemoryUser)
 	return v
 }
 
@@ -217,9 +249,16 @@ func resolveConfigAndPSK(ctx context.Context, ss *internet.MemoryStreamConfig) (
 }
 
 func openQUICStack(
-	rawPkt net.PacketConn, cfg *Config, psk string, isServer bool,
+	rawPkt net.PacketConn, cfg *Config, psk string, validator UserValidator, isServer bool,
 ) (*fec.PacketConn, *quic.PSKConfig, *quic.Transport) {
-	fc, pskCfg := fec.Wrap(rawPkt, cfg.BuildFECConfig(isServer)), cfg.BuildPSKConfig(psk)
+	fc := fec.Wrap(rawPkt, cfg.BuildFECConfig(isServer))
+	if isServer && validator != nil {
+		pskCfg := cfg.BuildPSKConfig("")
+		pskCfg.Key = nil
+		pskCfg.KeyRing = validator.KeyRing
+		return fc, pskCfg, &quic.Transport{Conn: fc, ConnectionIDLength: quic.PSKConnIDLen}
+	}
+	pskCfg := cfg.BuildPSKConfig(psk)
 	resetKey := quic.DerivePSKStatelessResetKey(pskCfg.Key)
 	return fc, pskCfg, &quic.Transport{Conn: fc, ConnectionIDLength: quic.PSKConnIDLen, StatelessResetKey: &resetKey}
 }

@@ -716,6 +716,18 @@ type rawUnwrappedWriter interface {
 }
 
 func (t *Transport) sendStatelessReset(p receivedPacket) {
+	t.sendStatelessResetWithResetter(p, t.statelessResetter)
+}
+
+func (t *Transport) sendStatelessResetWithKey(p receivedPacket, key StatelessResetKey) {
+	if len(p.data) <= protocol.MinStatelessResetSize || !t.allowStatelessReset() {
+		p.buffer.Release()
+		return
+	}
+	t.sendStatelessResetWithResetter(p, newStatelessResetter(&key))
+}
+
+func (t *Transport) sendStatelessResetWithResetter(p receivedPacket, resetter *statelessResetter) {
 	defer p.buffer.Release()
 
 	connID, err := wire.ParseConnectionID(p.data, t.connIDLen)
@@ -723,7 +735,7 @@ func (t *Transport) sendStatelessReset(p receivedPacket) {
 		t.logger.Errorf("error parsing connection ID on packet from %s: %s", p.remoteAddr, err)
 		return
 	}
-	token := t.statelessResetter.GetStatelessResetToken(connID)
+	token := resetter.GetStatelessResetToken(connID)
 	t.logger.Debugf("Sending stateless reset to %s (connection ID: %s). Token: %#x", p.remoteAddr, connID, token)
 	resetLen := max(protocol.MinStatelessResetSize, 1+t.connIDLen+16)
 	data := make([]byte, resetLen-16, resetLen)

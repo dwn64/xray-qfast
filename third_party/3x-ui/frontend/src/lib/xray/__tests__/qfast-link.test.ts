@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 
 import { buildQFastURI, genQFastInboundLinks } from '@/lib/xray/qfast-link';
 import { composeInboundTag } from '@/lib/xray/inbound-tag';
+import { createDefaultQFastInboundSettings } from '@/lib/xray/inbound-defaults';
 import { normalizeQFastForWire } from '@/lib/xray/stream-wire-normalize';
+import { isInboundMultiUser } from '@/pages/inbounds/list/helpers';
 import { InboundSettingsSchema } from '@/schemas/protocols/inbound';
 import { QFastStreamSettingsSchema } from '@/schemas/protocols/stream/qfast';
 import type { Inbound } from '@/schemas/api/inbound';
@@ -83,8 +85,8 @@ describe('qfast share URI and schema', () => {
     );
   });
 
-  it('generates links from a QFast inbound without clients', () => {
-    const inbound = {
+  it('generates per-client and legacy single-PSK links from QFast inbounds', () => {
+    const legacyInbound = {
       protocol: 'qfast',
       listen: '203.0.113.5',
       port: 443,
@@ -98,18 +100,48 @@ describe('qfast share URI and schema', () => {
         qfastSettings: { cipher: 'aegis-128l', priority: 'zero-retx' },
       },
     } as unknown as Inbound;
-    const links = genQFastInboundLinks({
-      inbound,
+    const legacyLinks = genQFastInboundLinks({
+      inbound: legacyInbound,
       remark: 'Edge',
       fallbackHostname: 'panel.example.com',
     });
-    expect(links).toHaveLength(1);
-    expect(links[0].link).toBe('qfast://edge-secret@203.0.113.5:443#Edge');
+    expect(legacyLinks).toHaveLength(1);
+    expect(legacyLinks[0].link).toBe('qfast://edge-secret@203.0.113.5:443#Edge');
+
+    const multiInbound = {
+      ...legacyInbound,
+      settings: {
+        clients: [{ email: 'alice@qf', password: 'alice-psk', enable: true }],
+      },
+    } as unknown as Inbound;
+    const aliceLinks = genQFastInboundLinks({
+      inbound: multiInbound,
+      remark: 'Edge',
+      fallbackHostname: 'panel.example.com',
+      clientPassword: 'alice-psk',
+      clientEmail: 'alice@qf',
+    });
+    expect(aliceLinks).toHaveLength(1);
+    expect(aliceLinks[0].link).toBe('qfast://alice-psk@203.0.113.5:443#Edge-alice%40qf');
   });
 
-  it('validates schemas, wire normalization, and UDP auto tag', () => {
+  it('validates multi-user schemas, defaults, wire normalization, and UDP auto tag', () => {
+    expect(isInboundMultiUser({ protocol: 'qfast' })).toBe(true);
+    expect(createDefaultQFastInboundSettings()).toEqual({ clients: [] });
     expect(
-      InboundSettingsSchema.safeParse({ protocol: 'qfast', settings: { psk: '' } }).success,
+      InboundSettingsSchema.safeParse({ protocol: 'qfast', settings: { clients: [] } }).success,
+    ).toBe(true);
+    expect(
+      InboundSettingsSchema.safeParse({
+        protocol: 'qfast',
+        settings: { clients: [{ email: 'alice', password: 'secret' }] },
+      }).success,
+    ).toBe(true);
+    expect(
+      InboundSettingsSchema.safeParse({
+        protocol: 'qfast',
+        settings: { clients: [{ email: 'alice', password: '' }] },
+      }).success,
     ).toBe(false);
     expect(QFastStreamSettingsSchema.safeParse({ cipher: 'aegis-128l', mtu: 700 }).success).toBe(
       false,

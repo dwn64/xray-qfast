@@ -81,6 +81,13 @@ func checkQFastOpt(name, raw, val string, allowed ...string) error {
 	return nil
 }
 
+type qfastUserConfig struct {
+	PSK      string `json:"psk"`
+	Password string `json:"password"`
+	Auth     string `json:"auth"`
+	Email    string `json:"email"`
+}
+
 // ValidateQFastInboundConfig checks a qfast inbound against the xray-qfast Xray-core schema.
 func ValidateQFastInboundConfig(inbound []byte) error {
 	var parsed struct {
@@ -95,6 +102,55 @@ func ValidateQFastInboundConfig(inbound []byte) error {
 	if !strings.EqualFold(strings.TrimSpace(parsed.Protocol), "qfast") {
 		return common.NewErrorf("qfast transport requires protocol \"qfast\", got %q", parsed.Protocol)
 	}
+	var rawMap map[string]json.RawMessage
+	if len(parsed.Settings) > 0 {
+		if err := json.Unmarshal(parsed.Settings, &rawMap); err != nil {
+			return err
+		}
+	}
+	rawUsers, hasUsers := rawMap["clients"]
+	if !hasUsers || strings.TrimSpace(string(rawUsers)) == "null" {
+		rawUsers, hasUsers = rawMap["users"]
+		if hasUsers && strings.TrimSpace(string(rawUsers)) == "null" {
+			hasUsers = false
+		}
+	}
+	if hasUsers {
+		var users []*qfastUserConfig
+		if err := json.Unmarshal(rawUsers, &users); err != nil {
+			return err
+		}
+		seenPSKs := make(map[string]struct{}, len(users))
+		seenEmails := make(map[string]struct{}, len(users))
+		for _, u := range users {
+			if u == nil {
+				return common.NewError("qfast: nil user entry in clients/users")
+			}
+			psk := u.PSK
+			if psk == "" {
+				psk = u.Password
+			}
+			if psk == "" {
+				psk = u.Auth
+			}
+			if psk == "" {
+				return common.NewErrorf("qfast: psk/password is required for user %q", u.Email)
+			}
+			if _, dup := seenPSKs[psk]; dup {
+				return common.NewError("qfast: duplicate psk in inbound clients")
+			}
+			seenPSKs[psk] = struct{}{}
+			if u.Email != "" {
+				le := strings.ToLower(u.Email)
+				if _, dup := seenEmails[le]; dup {
+					return common.NewErrorf("qfast: duplicate email %q", u.Email)
+				}
+				seenEmails[le] = struct{}{}
+			}
+		}
+		return validateQFastStream(parsed.StreamSettings)
+	}
+
 	var settings struct {
 		PSK string `json:"psk"`
 	}
@@ -108,7 +164,7 @@ func ValidateQFastInboundConfig(inbound []byte) error {
 		psk = strings.TrimSpace(parsed.StreamSettings.QFastSettings.PSK)
 	}
 	if psk == "" {
-		return common.NewError("qfast: settings.psk is required")
+		return common.NewError("qfast: settings.psk or settings.clients is required")
 	}
 	return validateQFastStream(parsed.StreamSettings)
 }

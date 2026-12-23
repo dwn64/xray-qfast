@@ -50,10 +50,20 @@ const (
 // 16-byte key, 16-byte IV, 16-byte tag, SHA-256 KDF, AES-128 header protection).
 const TLS_AEGIS_128L_SHA256 uint16 = handshake.TLS_AEGIS_128L_SHA256
 
+// PSKIdentity pairs an opaque user identity (e.g. email or account ID) with a PSK.
+type PSKIdentity struct {
+	ID  string
+	Key []byte
+}
+
 // PSKConfig configures handshake-less 0-RTT PSK mode.
 type PSKConfig struct {
-	// Key is the pre-shared password/key bytes (required, non-empty).
+	// Key is the pre-shared password/key bytes (required for DialPSK and single-key ListenPSK).
 	Key []byte
+	// KeyRing, when non-nil on ListenPSK, enables multi-user 0-RTT PSK authentication.
+	// Called on unknown short-header packets to obtain the active (ID, Key) candidates.
+	// When KeyRing is set, Key may be empty.
+	KeyRing func() []PSKIdentity
 	// CipherSuite selects the 1-RTT AEAD cipher.
 	// Defaults to TLS_AEGIS_128L_SHA256 when 0.
 	CipherSuite uint16
@@ -71,12 +81,17 @@ type PSKConfig struct {
 	StrictAntiAmplification bool
 }
 
+// PSKIdentity returns the matched PSKIdentity.ID for server connections accepted via KeyRing.
+func (c *Conn) PSKIdentity() string { return c.pskIdentity }
+
 func normalizePSKConfig(c *PSKConfig) (*PSKConfig, error) {
-	if c == nil || len(c.Key) == 0 {
+	if c == nil || (len(c.Key) == 0 && c.KeyRing == nil) {
 		return nil, errors.New("quicpsk: PSK key is required")
 	}
 	cp := *c
-	cp.Key = append([]byte(nil), c.Key...)
+	if len(c.Key) > 0 {
+		cp.Key = append([]byte(nil), c.Key...)
+	}
 	if cp.CipherSuite == 0 {
 		cp.CipherSuite = TLS_AEGIS_128L_SHA256
 	}
@@ -313,6 +328,9 @@ func (t *Transport) DialPSK(ctx context.Context, addr net.Addr, pskConf *PSKConf
 	if err != nil {
 		return nil, err
 	}
+	if len(normPSK.Key) == 0 {
+		return nil, errors.New("quicpsk: PSK key is required for DialPSK")
+	}
 	if err := validateConfig(conf); err != nil {
 		return nil, err
 	}
@@ -327,7 +345,7 @@ func (t *Transport) DialPSK(ctx context.Context, addr net.Addr, pskConf *PSKConf
 
 	t.mutex.Lock()
 	t.ConnectionIDLength = PSKConnIDLen
-	if t.StatelessResetKey == nil {
+	if t.StatelessResetKey == nil && len(normPSK.Key) > 0 && normPSK.KeyRing == nil {
 		rk := DerivePSKStatelessResetKey(normPSK.Key)
 		t.StatelessResetKey = &rk
 	}
@@ -434,7 +452,7 @@ func (t *Transport) ListenPSK(pskConf *PSKConfig, conf *Config) (*PSKListener, e
 
 	t.mutex.Lock()
 	t.ConnectionIDLength = PSKConnIDLen
-	if t.StatelessResetKey == nil {
+	if t.StatelessResetKey == nil && len(normPSK.Key) > 0 && normPSK.KeyRing == nil {
 		rk := DerivePSKStatelessResetKey(normPSK.Key)
 		t.StatelessResetKey = &rk
 	}
@@ -478,6 +496,42 @@ type pskServer struct {
 	closeErr  error
 
 	seen *seenCIDCache
+
+	probeMu         sync.Mutex
+	probeBudget     float64
+	probeLastRefill time.Time
+}
+
+func (s *pskServer) allowMultiKeyProbe(numKeys int) bool {
+	if numKeys <= 1 {
+		return true
+	}
+	const (
+		maxBurst   = 4096.0
+		refillRate = 20000.0 // failed key evaluations per second
+	)
+	now := time.Now()
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.probeLastRefill.IsZero() {
+		s.probeBudget = maxBurst
+		s.probeLastRefill = now
+		return true
+	}
+	if elapsed := now.Sub(s.probeLastRefill).Seconds(); elapsed > 0 {
+		s.probeBudget = min(maxBurst, s.probeBudget+elapsed*refillRate)
+		s.probeLastRefill = now
+	}
+	return s.probeBudget >= 1.0
+}
+
+func (s *pskServer) chargeFailedProbe(numKeys int) {
+	if numKeys <= 1 {
+		return
+	}
+	s.probeMu.Lock()
+	s.probeBudget = max(0, s.probeBudget-float64(numKeys))
+	s.probeMu.Unlock()
 }
 
 func (s *pskServer) close(err error) {
@@ -510,6 +564,7 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 	// embedded with timestamp pktSec remains acceptable until pktSec + ReplayWindow + 1s
 	// (including future clock skew up to +ReplayWindow). Never evict before deadline!
 	deadline := now.Add(s.pskConf.ReplayWindow)
+	staleTS := false
 	if !s.pskConf.DisableReplayTimestamp {
 		pktSec := int64(binary.BigEndian.Uint32(cid.Bytes()[:4]))
 		diff := now.Unix() - pktSec
@@ -517,26 +572,67 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 			diff = -diff
 		}
 		if time.Duration(diff)*time.Second > s.pskConf.ReplayWindow {
-			// Stale connection ID (e.g. after server restart or clock drift): fall through to stateless reset.
-			return false
+			// Stale connection ID (e.g. after server restart or clock drift).
+			staleTS = true
+		} else {
+			deadline = time.Unix(pktSec, 0).Add(s.pskConf.ReplayWindow + time.Second)
 		}
-		deadline = time.Unix(pktSec, 0).Add(s.pskConf.ReplayWindow + time.Second)
 	} else if s.pskConf.ReplayWindow <= 0 {
 		deadline = now.Add(PSKDefaultReplayWindow)
 	}
 
 	var cidKey [PSKConnIDLen]byte
 	copy(cidKey[:], cid.Bytes())
-	if s.seen.Contains(cidKey, now) {
-		return false
-	}
+	alreadySeen := !staleTS && s.seen.Contains(cidKey, now)
 
 	// Copy packet into a stack buffer because UnpackShortHeader decrypts in place.
 	var probeBuf [protocol.MaxPacketBufferSize]byte
-	n := copy(probeBuf[:], p.data)
-	pn, ok := probePSKPacket(s.pskConf.Key, cid, s.pskConf.CipherSuite, probeBuf[:n], p.rcvTime)
-	if !ok || pn < 0 || int64(pn) >= s.pskConf.InitPNWindow {
-		return false
+	n := len(p.data)
+
+	var matchedKey []byte
+	var matchedID string
+
+	if s.pskConf.KeyRing != nil {
+		candidates := s.pskConf.KeyRing()
+		if len(candidates) == 0 || !s.allowMultiKeyProbe(len(candidates)) {
+			return false
+		}
+		probed := 0
+		for _, cand := range candidates {
+			if len(cand.Key) == 0 {
+				continue
+			}
+			probed++
+			copy(probeBuf[:n], p.data)
+			pn, coldStartOK, decrypted := probePSKPacketRaw(cand.Key, cid, s.pskConf.CipherSuite, probeBuf[:n], p.rcvTime)
+			if !decrypted {
+				continue
+			}
+			if !staleTS && !alreadySeen && coldStartOK && pn >= 0 && int64(pn) < s.pskConf.InitPNWindow {
+				matchedKey = cand.Key
+				matchedID = cand.ID
+				break
+			}
+			// Authenticated packet from a real user whose CID is stale, already closed, or
+			// past the cold-start PN window (e.g. after server restart): emit a per-user
+			// stateless reset so the client reconnects in 1 RTT without reflecting to attackers.
+			s.tr.sendStatelessResetWithKey(p, DerivePSKStatelessResetKey(cand.Key))
+			return true
+		}
+		if len(matchedKey) == 0 {
+			s.chargeFailedProbe(probed)
+			return false
+		}
+	} else {
+		if staleTS || alreadySeen {
+			return false
+		}
+		copy(probeBuf[:n], p.data)
+		pn, ok := probePSKPacket(s.pskConf.Key, cid, s.pskConf.CipherSuite, probeBuf[:n], p.rcvTime)
+		if !ok || pn < 0 || int64(pn) >= s.pskConf.InitPNWindow {
+			return false
+		}
+		matchedKey = s.pskConf.Key
 	}
 
 	// Mark CID as seen before publishing to eliminate replay races.
@@ -552,6 +648,13 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 		auth.MarkPeerAuthenticated(p.remoteAddr)
 	}
 
+	connPSKConf := *s.pskConf
+	connPSKConf.Key = matchedKey
+	connResetter := s.tr.statelessResetter
+	if s.pskConf.KeyRing != nil {
+		rk := DerivePSKStatelessResetKey(matchedKey)
+		connResetter = newStatelessResetter(&rk)
+	}
 	connCtx, connCancel := context.WithCancelCause(context.Background())
 	conn := newPSKConnWithLogger(
 		connCtx,
@@ -560,13 +663,14 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 		(*packetHandlerMap)(s.tr),
 		cid,
 		s.tr.connIDGenerator,
-		s.tr.statelessResetter,
+		connResetter,
 		s.conf,
-		s.pskConf,
+		&connPSKConf,
 		protocol.PerspectiveServer,
 		nil,
 		s.tr.logger,
 	)
+	conn.Conn.pskIdentity = matchedID
 
 	if !(*packetHandlerMap)(s.tr).Add(cid, conn) {
 		connCancel(errors.New("duplicate cid"))
@@ -591,11 +695,16 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 }
 
 func probePSKPacket(psk []byte, cid protocol.ConnectionID, cipherSuite uint16, buf []byte, rcvTime monotime.Time) (protocol.PacketNumber, bool) {
+	pn, coldStartOK, decrypted := probePSKPacketRaw(psk, cid, cipherSuite, buf, rcvTime)
+	return pn, decrypted && coldStartOK
+}
+
+func probePSKPacketRaw(psk []byte, cid protocol.ConnectionID, cipherSuite uint16, buf []byte, rcvTime monotime.Time) (protocol.PacketNumber, bool, bool) {
 	opener := handshake.NewPSKClientOpener(psk, cid, cipherSuite, protocol.Version1)
 	u := &packetUnpacker{shortHdrConnIDLen: cid.Len()}
 	pn, _, kp, decrypted, err := u.unpackShortHeaderPacket(opener, rcvTime, buf)
 	if err != nil || len(decrypted) == 0 || kp != protocol.KeyPhaseZero {
-		return 0, false
+		return 0, false, false
 	}
 	// A brand-new cold-start 0-RTT client packet can never start with an ACK frame;
 	// rejecting leading ACK frames provides defense-in-depth against creating zombie
@@ -605,9 +714,9 @@ func probePSKPacket(psk []byte, cid protocol.ConnectionID, cipherSuite uint16, b
 		i++
 	}
 	if i >= len(decrypted) || decrypted[i] == 0x02 || decrypted[i] == 0x03 {
-		return 0, false
+		return pn, false, true
 	}
-	return pn, true
+	return pn, true, true
 }
 
 type seenCIDEntry struct {

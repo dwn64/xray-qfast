@@ -7,6 +7,7 @@ const USERS_KEY: Record<string, string> = {
   shadowsocks: 'clients',
   hysteria: 'clients',
   masque: 'clients',
+  qfast: 'clients',
 };
 
 // The core also reads each account list as "users"; the panel stores it as accounts or clients.

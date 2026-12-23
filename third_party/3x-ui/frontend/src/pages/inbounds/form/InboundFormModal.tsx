@@ -1,5 +1,5 @@
 import { NativeSelect } from '@/components/form/NativeSelect';
-import { useEffect, useRef, useState, useId } from 'react';
+import { useEffect, useMemo, useRef, useState, useId } from 'react';
 import type { KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -308,6 +308,21 @@ export default function InboundFormModal({
     protocol,
     settings: typeof ssMethod === 'string' ? { method: ssMethod } : {},
   });
+  const isLegacyQFastInbound = useMemo(() => {
+    if (protocol !== Protocols.QFAST || mode !== 'edit' || !dbInbound) return false;
+    const raw =
+      typeof dbInbound.settings === 'string'
+        ? (() => {
+            try {
+              return JSON.parse(dbInbound.settings) as Record<string, unknown>;
+            } catch {
+              return {};
+            }
+          })()
+        : ((dbInbound.settings ?? {}) as Record<string, unknown>);
+    const hasClients = Array.isArray(raw.clients) && raw.clients.length > 0;
+    return !hasClients && typeof raw.psk === 'string' && raw.psk.trim().length > 0;
+  }, [protocol, mode, dbInbound]);
   const mixedUdpOn = (useWatch({ control, name: 'settings.udp' }) ?? false) as boolean;
   const network = (useWatch({ control, name: 'streamSettings.network' }) ?? '') as string;
   const security = (useWatch({ control, name: 'streamSettings.security' }) ?? 'none') as string;
@@ -946,7 +961,7 @@ export default function InboundFormModal({
 
       {protocol === Protocols.MASQUE && <MasqueSettingsFields />}
 
-      {protocol === Protocols.QFAST && <QFastSettingsFields />}
+      {protocol === Protocols.QFAST && isLegacyQFastInbound && <QFastSettingsFields />}
 
       {protocol === Protocols.TUN && <TunFields />}
 
@@ -1366,9 +1381,9 @@ export default function InboundFormModal({
                     Protocols.AMNEZIAWG,
                     Protocols.TUIC,
                     Protocols.MASQUE,
-                    Protocols.QFAST,
                   ] as string[]
                 ).includes(protocol) ||
+                isLegacyQFastInbound ||
                 isFallbackHost ||
                 fallbacks.length > 0
                   ? [

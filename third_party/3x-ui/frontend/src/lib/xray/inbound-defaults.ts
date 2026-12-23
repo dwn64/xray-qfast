@@ -10,7 +10,7 @@ import {
 } from '@/schemas/protocols/inbound/masque';
 import type { MixedInboundSettings } from '@/schemas/protocols/inbound/mixed';
 import type { MtprotoClient, MtprotoInboundSettings } from '@/schemas/protocols/inbound/mtproto';
-import type { QFastInboundSettings } from '@/schemas/protocols/inbound/qfast';
+import type { QFastClient, QFastInboundSettings } from '@/schemas/protocols/inbound/qfast';
 import type {
   ShadowsocksClient,
   ShadowsocksInboundSettings,
@@ -347,8 +347,19 @@ export function createDefaultMasqueInboundSettings(): MasqueInboundSettings {
   return { clients: [], address: [...MASQUE_DEFAULT_ADDRESS_POOL] };
 }
 
+export interface QFastClientSeed extends ClientBaseSeed {
+  password?: string;
+}
+
+export function createDefaultQFastClient(seed: QFastClientSeed = {}): QFastClient {
+  return {
+    password: seed.password ?? RandomUtil.randomSeq(32),
+    ...clientBase(seed),
+  };
+}
+
 export function createDefaultQFastInboundSettings(): QFastInboundSettings {
-  return { psk: RandomUtil.randomSeq(32) };
+  return { clients: [] };
 }
 
 export function createDefaultTuicInboundSettings(): TuicInboundSettings {

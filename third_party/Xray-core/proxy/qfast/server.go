@@ -22,6 +22,7 @@ import (
 // Server is the qfast inbound proxy handler.
 type Server struct {
 	psk           string
+	validator     *Validator
 	policyManager *policy.Instance
 	nextPktID     atomic.Uint32
 }
@@ -33,6 +34,25 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 	if parent == nil {
 		return nil, errors.New("qfast: inbound handler context missing")
 	}
+	if config.HasUsers || len(config.Users) > 0 {
+		if parent.StreamSettings == nil {
+			return nil, errors.New("qfast: streamSettings missing")
+		}
+		if _, ok := parent.StreamSettings.ProtocolSettings.(*qfasttr.Config); !ok {
+			return nil, errors.New("qfast: inbound requires network \"qfast\"")
+		}
+		validator := NewValidator(ctx)
+		for _, user := range config.Users {
+			u, err := user.ToMemoryUser()
+			if err != nil {
+				return nil, errors.New("qfast: failed to parse user ", user.GetEmail()).Base(err)
+			}
+			if err := validator.Add(u); err != nil {
+				return nil, errors.New("qfast: failed to add user ", u.Email).Base(err)
+			}
+		}
+		return &Server{validator: validator, policyManager: instance.Policy}, nil
+	}
 	psk, err := extractQFastPSK(parent.StreamSettings, config.Psk, "inbound")
 	if err != nil {
 		return nil, err
@@ -42,9 +62,52 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 
 func (s *Server) QFastPSK() string { return s.psk }
 func (s *Server) ListenerContext(ctx context.Context) context.Context {
+	if s.validator != nil {
+		return qfasttr.ContextWithValidator(ctx, s.validator)
+	}
 	return qfasttr.ContextWithPSK(ctx, s.psk)
 }
 func (s *Server) Network() []net.Network { return []net.Network{net.Network_TCP} }
+
+// AddUser implements proxy.UserManager.AddUser().
+func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
+	if s.validator == nil {
+		return errors.New("qfast: inbound is in single-psk mode; configure clients/users for user management")
+	}
+	return s.validator.Add(user)
+}
+
+// RemoveUser implements proxy.UserManager.RemoveUser().
+func (s *Server) RemoveUser(ctx context.Context, email string) error {
+	if s.validator == nil {
+		return errors.New("qfast: inbound is in single-psk mode; configure clients/users for user management")
+	}
+	return s.validator.DelByEmail(email)
+}
+
+// GetUser implements proxy.UserManager.GetUser().
+func (s *Server) GetUser(ctx context.Context, email string) *protocol.MemoryUser {
+	if s.validator == nil {
+		return nil
+	}
+	return s.validator.GetByEmail(email)
+}
+
+// GetUsers implements proxy.UserManager.GetUsers().
+func (s *Server) GetUsers(ctx context.Context) []*protocol.MemoryUser {
+	if s.validator == nil {
+		return nil
+	}
+	return s.validator.GetAll()
+}
+
+// GetUsersCount implements proxy.UserManager.GetUsersCount().
+func (s *Server) GetUsersCount(context.Context) int64 {
+	if s.validator == nil {
+		return 0
+	}
+	return s.validator.GetCount()
+}
 
 // Process dispatches an accepted TCP stream or UDP datagram session.
 func (s *Server) Process(
@@ -54,6 +117,9 @@ func (s *Server) Process(
 	inbound.Name = "qfast"
 	inbound.CanSpliceCopy = 3
 	inbound.User = &protocol.MemoryUser{}
+	if user := qfasttr.UserFromContext(ctx); user != nil {
+		inbound.User = user
+	}
 
 	if _, ok := stat.TryUnwrapStatsConn(conn).(*qfasttr.DatagramConn); ok {
 		r := &udpReader{reader: conn}
@@ -63,14 +129,22 @@ func (s *Server) Process(
 		}
 		r.firstBuf = mb[0]
 		dest := *mb[0].UDP
+		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
+			From:   conn.RemoteAddr(),
+			To:     dest,
+			Status: log.AccessAccepted,
+			Email:  inbound.User.Email,
+		})
+		errors.LogInfo(ctx, "tunneling request to ", dest)
 		w := &udpWriter{writer: conn, dest: dest, nextPktID: &s.nextPktID}
 		return dispatcher.DispatchLink(ctx, dest, &buf.Link{Reader: r, Writer: w})
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(s.policyManager.ForLevel(0).Timeouts.Handshake))
+	sessionPolicy := s.policyManager.ForLevel(inbound.User.Level)
+	_ = conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake))
 	dest, firstBuf, err := readAddressAndFirstBuffer(conn, net.Network_TCP)
 	if err != nil {
-		log.Record(&log.AccessMessage{From: conn.RemoteAddr(), Status: log.AccessRejected, Reason: err})
+		log.Record(&log.AccessMessage{From: conn.RemoteAddr(), Status: log.AccessRejected, Reason: err, Email: inbound.User.Email})
 		return errors.New("qfast: failed to read target address from ", conn.RemoteAddr()).Base(err)
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -78,6 +152,7 @@ func (s *Server) Process(
 		From:   conn.RemoteAddr(),
 		To:     dest,
 		Status: log.AccessAccepted,
+		Email:  inbound.User.Email,
 	})
 	errors.LogInfo(ctx, "tunneling request to ", dest)
 	reader := buf.NewReader(conn)

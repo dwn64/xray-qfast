@@ -30,7 +30,7 @@ type FECConfig struct {
 	FlushMs            uint32                 `protobuf:"varint,5,opt,name=flush_ms,json=flushMs,proto3" json:"flush_ms,omitempty"`                                      // early flush timeout ms (1..100, default 8)
 	DisableFirstPktDup bool                   `protobuf:"varint,6,opt,name=disable_first_pkt_dup,json=disableFirstPktDup,proto3" json:"disable_first_pkt_dup,omitempty"` // invert so proto3 zero-value enables cold-start dup by default
 	SmallThreshold     uint32                 `protobuf:"varint,7,opt,name=small_threshold,json=smallThreshold,proto3" json:"small_threshold,omitempty"`                 // small-bucket threshold bytes (64..600, default 256)
-	Profile            string                 `protobuf:"bytes,8,opt,name=profile,proto3" json:"profile,omitempty"`                                                      // auto mode profile: "zero-retx" (default), "balanced", "extreme"
+	Profile            string                 `protobuf:"bytes,8,opt,name=profile,proto3" json:"profile,omitempty"`                                                      // auto mode profile: "zero-retx" (default), "balanced", "bandwidth", "extreme"
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -124,9 +124,9 @@ func (x *FECConfig) GetProfile() string {
 type Config struct {
 	state                   protoimpl.MessageState `protogen:"open.v1"`
 	Psk                     string                 `protobuf:"bytes,1,opt,name=psk,proto3" json:"psk,omitempty"`                                                // optional fallback if not supplied via proxy settings
-	Cipher                  string                 `protobuf:"bytes,2,opt,name=cipher,proto3" json:"cipher,omitempty"`                                          // "aes-128-gcm" (default), "aes-256-gcm", "chacha20-poly1305"
+	Cipher                  string                 `protobuf:"bytes,2,opt,name=cipher,proto3" json:"cipher,omitempty"`                                          // "aegis-128l" (default), "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"
 	Mtu                     uint32                 `protobuf:"varint,3,opt,name=mtu,proto3" json:"mtu,omitempty"`                                               // QUIC InitialPacketSize (800..1420, default 1200)
-	Congestion              string                 `protobuf:"bytes,4,opt,name=congestion,proto3" json:"congestion,omitempty"`                                  // "brutal", "bbr", "reno" (default auto from up_mbps)
+	Congestion              string                 `protobuf:"bytes,4,opt,name=congestion,proto3" json:"congestion,omitempty"`                                  // "auto" (default), "auto-bandwidth" ("dynamic-brutal"), "brutal", "bbr", "reno"
 	BbrProfile              string                 `protobuf:"bytes,5,opt,name=bbr_profile,json=bbrProfile,proto3" json:"bbr_profile,omitempty"`                // "aggressive" (default), "standard", "conservative"
 	UpMbps                  uint64                 `protobuf:"varint,6,opt,name=up_mbps,json=upMbps,proto3" json:"up_mbps,omitempty"`                           // uplink physical wire budget in Mbps
 	DownMbps                uint64                 `protobuf:"varint,7,opt,name=down_mbps,json=downMbps,proto3" json:"down_mbps,omitempty"`                     // downlink hint sent to server in 0-RTT control stream (Mbps)
@@ -142,8 +142,8 @@ type Config struct {
 	ConnReceiveWindow       uint64                 `protobuf:"varint,17,opt,name=conn_receive_window,json=connReceiveWindow,proto3" json:"conn_receive_window,omitempty"`       // default 20 MiB
 	MaxIncomingStreams      int64                  `protobuf:"varint,18,opt,name=max_incoming_streams,json=maxIncomingStreams,proto3" json:"max_incoming_streams,omitempty"`    // default 1024
 	StrictAntiAmplification bool                   `protobuf:"varint,19,opt,name=strict_anti_amplification,json=strictAntiAmplification,proto3" json:"strict_anti_amplification,omitempty"`
-	DeviceId                string                 `protobuf:"bytes,20,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`                                       // optional user-configured client identity for server profile & BDP caching
-	DeviceCacheFile         string                 `protobuf:"bytes,21,opt,name=device_cache_file,json=deviceCacheFile,proto3" json:"device_cache_file,omitempty"`                // optional server JSON path to persist cached device profiles
+	DeviceId                string                 `protobuf:"bytes,20,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`                        // optional user-configured client identity for server profile & BDP caching
+	DeviceCacheFile         string                 `protobuf:"bytes,21,opt,name=device_cache_file,json=deviceCacheFile,proto3" json:"device_cache_file,omitempty"` // optional server JSON file path to persist cached device profiles across restarts
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -327,7 +327,46 @@ func (x *Config) GetDeviceCacheFile() string {
 
 var File_transport_internet_qfast_config_proto protoreflect.FileDescriptor
 
-const file_transport_internet_qfast_config_proto_rawDesc = "\n%transport/internet/qfast/config.proto\x12\x1dxray.transport.internet.qfast\"\x99\x02\n\tFECConfig\x12\x12\n\x04mode\x18\x01 \x01(\tR\x04mode\x12!\n\fmax_overhead\x18\x02 \x01(\rR\vmaxOverhead\x12\x1f\n\vdata_shards\x18\x03 \x01(\rR\ndataShards\x12#\n\rparity_shards\x18\x04 \x01(\rR\fparityShards\x12\x19\n\bflush_ms\x18\x05 \x01(\rR\aflushMs\x121\n\x15disable_first_pkt_dup\x18\x06 \x01(\bR\x12disableFirstPktDup\x12'\n\x0fsmall_threshold\x18\a \x01(\rR\x0esmallThreshold\x12\x18\n\aprofile\x18\b \x01(\tR\aprofile\"\xd1\x06\n\x06Config\x12\x10\n\x03psk\x18\x01 \x01(\tR\x03psk\x12\x16\n\x06cipher\x18\x02 \x01(\tR\x06cipher\x12\x10\n\x03mtu\x18\x03 \x01(\rR\x03mtu\x12\x1e\n\ncongestion\x18\x04 \x01(\tR\ncongestion\x12\x1f\n\vbbr_profile\x18\x05 \x01(\tR\nbbrProfile\x12\x17\n\aup_mbps\x18\x06 \x01(\x04R\x06upMbps\x12\x1b\n\tdown_mbps\x18\a \x01(\x04R\bdownMbps\x12(\n\x10brutal_loss_comp\x18\b \x01(\bR\x0ebrutalLossComp\x12:\n\x03fec\x18\t \x01(\v2(.xray.transport.internet.qfast.FECConfigR\x03fec\x12*\n\x11replay_window_sec\x18\n \x01(\x05R\x0freplayWindowSec\x128\n\x18disable_replay_timestamp\x18\v \x01(\bR\x16disableReplayTimestamp\x12(\n\x10idle_timeout_sec\x18\f \x01(\rR\x0eidleTimeoutSec\x12$\n\x0ekeep_alive_sec\x18\r \x01(\rR\fkeepAliveSec\x12,\n\x12disable_keep_alive\x18\x0e \x01(\bR\x10disableKeepAlive\x12/\n\x14udp_idle_timeout_sec\x18\x0f \x01(\rR\x11udpIdleTimeoutSec\x122\n\x15stream_receive_window\x18\x10 \x01(\x04R\x13streamReceiveWindow\x12.\n\x13conn_receive_window\x18\x11 \x01(\x04R\x11connReceiveWindow\x120\n\x14max_incoming_streams\x18\x12 \x01(\x03R\x12maxIncomingStreams\x12:\n\x19strict_anti_amplification\x18\x13 \x01(\bR\x17strictAntiAmplification\x12\x1b\n\tdevice_id\x18\x14 \x01(\tR\bdeviceId\x12*\n\x11device_cache_file\x18\x15 \x01(\tR\x0fdeviceCacheFileBy\n!com.xray.transport.internet.qfastP\x01Z2github.com/xtls/xray-core/transport/internet/qfast\xaa\x02\x1dXray.Transport.Internet.Qfastb\x06proto3"
+const file_transport_internet_qfast_config_proto_rawDesc = "" +
+	"\n" +
+	"%transport/internet/qfast/config.proto\x12\x1dxray.transport.internet.qfast\"\x99\x02\n" +
+	"\tFECConfig\x12\x12\n" +
+	"\x04mode\x18\x01 \x01(\tR\x04mode\x12!\n" +
+	"\fmax_overhead\x18\x02 \x01(\rR\vmaxOverhead\x12\x1f\n" +
+	"\vdata_shards\x18\x03 \x01(\rR\n" +
+	"dataShards\x12#\n" +
+	"\rparity_shards\x18\x04 \x01(\rR\fparityShards\x12\x19\n" +
+	"\bflush_ms\x18\x05 \x01(\rR\aflushMs\x121\n" +
+	"\x15disable_first_pkt_dup\x18\x06 \x01(\bR\x12disableFirstPktDup\x12'\n" +
+	"\x0fsmall_threshold\x18\a \x01(\rR\x0esmallThreshold\x12\x18\n" +
+	"\aprofile\x18\b \x01(\tR\aprofile\"\xd1\x06\n" +
+	"\x06Config\x12\x10\n" +
+	"\x03psk\x18\x01 \x01(\tR\x03psk\x12\x16\n" +
+	"\x06cipher\x18\x02 \x01(\tR\x06cipher\x12\x10\n" +
+	"\x03mtu\x18\x03 \x01(\rR\x03mtu\x12\x1e\n" +
+	"\n" +
+	"congestion\x18\x04 \x01(\tR\n" +
+	"congestion\x12\x1f\n" +
+	"\vbbr_profile\x18\x05 \x01(\tR\n" +
+	"bbrProfile\x12\x17\n" +
+	"\aup_mbps\x18\x06 \x01(\x04R\x06upMbps\x12\x1b\n" +
+	"\tdown_mbps\x18\a \x01(\x04R\bdownMbps\x12(\n" +
+	"\x10brutal_loss_comp\x18\b \x01(\bR\x0ebrutalLossComp\x12:\n" +
+	"\x03fec\x18\t \x01(\v2(.xray.transport.internet.qfast.FECConfigR\x03fec\x12*\n" +
+	"\x11replay_window_sec\x18\n" +
+	" \x01(\x05R\x0freplayWindowSec\x128\n" +
+	"\x18disable_replay_timestamp\x18\v \x01(\bR\x16disableReplayTimestamp\x12(\n" +
+	"\x10idle_timeout_sec\x18\f \x01(\rR\x0eidleTimeoutSec\x12$\n" +
+	"\x0ekeep_alive_sec\x18\r \x01(\rR\fkeepAliveSec\x12,\n" +
+	"\x12disable_keep_alive\x18\x0e \x01(\bR\x10disableKeepAlive\x12/\n" +
+	"\x14udp_idle_timeout_sec\x18\x0f \x01(\rR\x11udpIdleTimeoutSec\x122\n" +
+	"\x15stream_receive_window\x18\x10 \x01(\x04R\x13streamReceiveWindow\x12.\n" +
+	"\x13conn_receive_window\x18\x11 \x01(\x04R\x11connReceiveWindow\x120\n" +
+	"\x14max_incoming_streams\x18\x12 \x01(\x03R\x12maxIncomingStreams\x12:\n" +
+	"\x19strict_anti_amplification\x18\x13 \x01(\bR\x17strictAntiAmplification\x12\x1b\n" +
+	"\tdevice_id\x18\x14 \x01(\tR\bdeviceId\x12*\n" +
+	"\x11device_cache_file\x18\x15 \x01(\tR\x0fdeviceCacheFileBy\n" +
+	"!com.xray.transport.internet.qfastP\x01Z2github.com/xtls/xray-core/transport/internet/qfast\xaa\x02\x1dXray.Transport.Internet.Qfastb\x06proto3"
 
 var (
 	file_transport_internet_qfast_config_proto_rawDescOnce sync.Once

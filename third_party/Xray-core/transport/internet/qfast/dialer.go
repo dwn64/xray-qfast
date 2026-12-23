@@ -126,7 +126,7 @@ func (c *client) ensureConnLocked(ctx context.Context) error {
 		return errors.New("qfast: unsupported system UDP conn type ", reflect.TypeOf(rawNetConn))
 	}
 
-	fc, pskCfg, tr := openQUICStack(rawPkt, c.config, c.psk, false)
+	fc, pskCfg, tr := openQUICStack(rawPkt, c.config, c.psk, nil, false)
 	qc, err := tr.DialPSK(ctx, udpAddr, pskCfg, c.config.BuildQUICConfig(false))
 	if err != nil {
 		_ = tr.Close()

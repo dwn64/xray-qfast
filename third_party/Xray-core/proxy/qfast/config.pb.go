@@ -22,6 +22,50 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type Account struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Psk           string                 `protobuf:"bytes,1,opt,name=psk,proto3" json:"psk,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Account) Reset() {
+	*x = Account{}
+	mi := &file_proxy_qfast_config_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Account) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Account) ProtoMessage() {}
+
+func (x *Account) ProtoReflect() protoreflect.Message {
+	mi := &file_proxy_qfast_config_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Account.ProtoReflect.Descriptor instead.
+func (*Account) Descriptor() ([]byte, []int) {
+	return file_proxy_qfast_config_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *Account) GetPsk() string {
+	if x != nil {
+		return x.Psk
+	}
+	return ""
+}
+
 type ClientConfig struct {
 	state         protoimpl.MessageState   `protogen:"open.v1"`
 	Server        *protocol.ServerEndpoint `protobuf:"bytes,1,opt,name=server,proto3" json:"server,omitempty"`
@@ -32,7 +76,7 @@ type ClientConfig struct {
 
 func (x *ClientConfig) Reset() {
 	*x = ClientConfig{}
-	mi := &file_proxy_qfast_config_proto_msgTypes[0]
+	mi := &file_proxy_qfast_config_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -44,7 +88,7 @@ func (x *ClientConfig) String() string {
 func (*ClientConfig) ProtoMessage() {}
 
 func (x *ClientConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proxy_qfast_config_proto_msgTypes[0]
+	mi := &file_proxy_qfast_config_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -57,7 +101,7 @@ func (x *ClientConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClientConfig.ProtoReflect.Descriptor instead.
 func (*ClientConfig) Descriptor() ([]byte, []int) {
-	return file_proxy_qfast_config_proto_rawDescGZIP(), []int{0}
+	return file_proxy_qfast_config_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *ClientConfig) GetServer() *protocol.ServerEndpoint {
@@ -77,13 +121,15 @@ func (x *ClientConfig) GetPsk() string {
 type ServerConfig struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Psk           string                 `protobuf:"bytes,1,opt,name=psk,proto3" json:"psk,omitempty"`
+	Users         []*protocol.User       `protobuf:"bytes,2,rep,name=users,proto3" json:"users,omitempty"`
+	HasUsers      bool                   `protobuf:"varint,3,opt,name=has_users,json=hasUsers,proto3" json:"has_users,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ServerConfig) Reset() {
 	*x = ServerConfig{}
-	mi := &file_proxy_qfast_config_proto_msgTypes[1]
+	mi := &file_proxy_qfast_config_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -95,7 +141,7 @@ func (x *ServerConfig) String() string {
 func (*ServerConfig) ProtoMessage() {}
 
 func (x *ServerConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_proxy_qfast_config_proto_msgTypes[1]
+	mi := &file_proxy_qfast_config_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -108,7 +154,7 @@ func (x *ServerConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerConfig.ProtoReflect.Descriptor instead.
 func (*ServerConfig) Descriptor() ([]byte, []int) {
-	return file_proxy_qfast_config_proto_rawDescGZIP(), []int{1}
+	return file_proxy_qfast_config_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *ServerConfig) GetPsk() string {
@@ -118,16 +164,34 @@ func (x *ServerConfig) GetPsk() string {
 	return ""
 }
 
+func (x *ServerConfig) GetUsers() []*protocol.User {
+	if x != nil {
+		return x.Users
+	}
+	return nil
+}
+
+func (x *ServerConfig) GetHasUsers() bool {
+	if x != nil {
+		return x.HasUsers
+	}
+	return false
+}
+
 var File_proxy_qfast_config_proto protoreflect.FileDescriptor
 
 const file_proxy_qfast_config_proto_rawDesc = "" +
 	"\n" +
-	"\x18proxy/qfast/config.proto\x12\x10xray.proxy.qfast\x1a!common/protocol/server_spec.proto\"^\n" +
+	"\x18proxy/qfast/config.proto\x12\x10xray.proxy.qfast\x1a!common/protocol/server_spec.proto\x1a\x1acommon/protocol/user.proto\"\x1b\n" +
+	"\aAccount\x12\x10\n" +
+	"\x03psk\x18\x01 \x01(\tR\x03psk\"^\n" +
 	"\fClientConfig\x12<\n" +
 	"\x06server\x18\x01 \x01(\v2$.xray.common.protocol.ServerEndpointR\x06server\x12\x10\n" +
-	"\x03psk\x18\x02 \x01(\tR\x03psk\" \n" +
+	"\x03psk\x18\x02 \x01(\tR\x03psk\"o\n" +
 	"\fServerConfig\x12\x10\n" +
-	"\x03psk\x18\x01 \x01(\tR\x03pskBR\n" +
+	"\x03psk\x18\x01 \x01(\tR\x03psk\x120\n" +
+	"\x05users\x18\x02 \x03(\v2\x1a.xray.common.protocol.UserR\x05users\x12\x1b\n" +
+	"\thas_users\x18\x03 \x01(\bR\bhasUsersBR\n" +
 	"\x14com.xray.proxy.qfastP\x01Z%github.com/xtls/xray-core/proxy/qfast\xaa\x02\x10Xray.Proxy.Qfastb\x06proto3"
 
 var (
@@ -142,19 +206,22 @@ func file_proxy_qfast_config_proto_rawDescGZIP() []byte {
 	return file_proxy_qfast_config_proto_rawDescData
 }
 
-var file_proxy_qfast_config_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_proxy_qfast_config_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_proxy_qfast_config_proto_goTypes = []any{
-	(*ClientConfig)(nil),            // 0: xray.proxy.qfast.ClientConfig
-	(*ServerConfig)(nil),            // 1: xray.proxy.qfast.ServerConfig
-	(*protocol.ServerEndpoint)(nil), // 2: xray.common.protocol.ServerEndpoint
+	(*Account)(nil),                 // 0: xray.proxy.qfast.Account
+	(*ClientConfig)(nil),            // 1: xray.proxy.qfast.ClientConfig
+	(*ServerConfig)(nil),            // 2: xray.proxy.qfast.ServerConfig
+	(*protocol.ServerEndpoint)(nil), // 3: xray.common.protocol.ServerEndpoint
+	(*protocol.User)(nil),           // 4: xray.common.protocol.User
 }
 var file_proxy_qfast_config_proto_depIdxs = []int32{
-	2, // 0: xray.proxy.qfast.ClientConfig.server:type_name -> xray.common.protocol.ServerEndpoint
-	1, // [1:1] is the sub-list for method output_type
-	1, // [1:1] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	3, // 0: xray.proxy.qfast.ClientConfig.server:type_name -> xray.common.protocol.ServerEndpoint
+	4, // 1: xray.proxy.qfast.ServerConfig.users:type_name -> xray.common.protocol.User
+	2, // [2:2] is the sub-list for method output_type
+	2, // [2:2] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_proxy_qfast_config_proto_init() }
@@ -168,7 +235,7 @@ func file_proxy_qfast_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proxy_qfast_config_proto_rawDesc), len(file_proxy_qfast_config_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

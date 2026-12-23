@@ -158,7 +158,7 @@ func (s *SubJsonService) getJSON(subId, host string, alwaysReturnArray bool, obs
 	var hidden []subConfigEntry
 	// Prepare Inbounds
 	for _, inbound := range inbounds {
-		if inbound.Protocol == model.QFast {
+		if subReq.isLegacySinglePSKQFast(inbound) {
 			if inbound.ExcludeFromSub {
 				continue
 			}
@@ -831,7 +831,7 @@ func (s *SubJsonService) getConfig(subReq *SubService, inbound *model.Inbound, c
 		case "masque":
 			newOutbounds = append(newOutbounds, s.genMasque(inbound, newStream, client))
 		case "qfast":
-			if qfastOb := s.genQFast(subReq, inbound, newStream); qfastOb != nil {
+			if qfastOb := s.genQFast(subReq, inbound, newStream, client); qfastOb != nil {
 				newOutbounds = append(newOutbounds, qfastOb)
 			} else {
 				continue
@@ -1232,12 +1232,15 @@ func (s *SubJsonService) genMasque(inbound *model.Inbound, newStream map[string]
 	return result
 }
 
-func (s *SubJsonService) genQFast(subReq *SubService, inbound *model.Inbound, newStream map[string]any) json_util.RawMessage {
-	settings := subReq.linkSettings(inbound)
-	psk, _ := settings["psk"].(string)
+func (s *SubJsonService) genQFast(subReq *SubService, inbound *model.Inbound, newStream map[string]any, client model.Client) json_util.RawMessage {
+	psk := client.Password
 	qs, _ := newStream["qfastSettings"].(map[string]any)
-	if psk == "" && qs != nil {
-		psk, _ = qs["psk"].(string)
+	if psk == "" && client.Email == "" && subReq.isLegacySinglePSKQFast(inbound) {
+		settings := subReq.linkSettings(inbound)
+		psk, _ = settings["psk"].(string)
+		if psk == "" && qs != nil {
+			psk, _ = qs["psk"].(string)
+		}
 	}
 	if psk == "" {
 		return nil

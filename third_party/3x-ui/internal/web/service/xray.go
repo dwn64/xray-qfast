@@ -821,7 +821,7 @@ func (s *XrayService) buildXrayConfig(db *gorm.DB, requireComplete, redactOpenVP
 				if c.Auth != "" {
 					entry["auth"] = c.Auth
 				}
-			case model.MASQUE:
+			case model.MASQUE, model.QFast:
 				if c.Password != "" {
 					entry["password"] = c.Password
 				}
@@ -858,8 +858,11 @@ func (s *XrayService) buildXrayConfig(db *gorm.DB, requireComplete, redactOpenVP
 			settings["peers"] = wgPeers
 			mutated = true
 		case model.QFast:
-			if _, hadClients := settings["clients"]; hadClients {
-				delete(settings, "clients")
+			_, hadClients := settings["clients"]
+			psk, _ := settings["psk"].(string)
+			if hadClients || len(dbClients) > 0 || len(finalClients) > 0 || strings.TrimSpace(psk) == "" {
+				settings["clients"] = finalClients
+				delete(settings, "psk")
 				mutated = true
 			}
 		default:

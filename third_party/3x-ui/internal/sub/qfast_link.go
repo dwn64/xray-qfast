@@ -6,11 +6,50 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 )
 
 type qfastParam struct {
 	key, val string
+}
+
+// isLegacySinglePSKQFast reports whether inbound is a legacy single-PSK QFast inbound
+// without managed per-user clients.
+func (s *SubService) isLegacySinglePSKQFast(inbound *model.Inbound) bool {
+	if inbound == nil || inbound.Protocol != model.QFast {
+		return false
+	}
+	settings := s.linkSettings(inbound)
+	stream := unmarshalStreamSettings(inbound.StreamSettings)
+	qs, _ := stream["qfastSettings"].(map[string]any)
+	psk, _ := settings["psk"].(string)
+	if psk == "" && qs != nil {
+		psk, _ = qs["psk"].(string)
+	}
+	if psk == "" {
+		return false
+	}
+	if inbound.Settings != "" {
+		var raw map[string]json.RawMessage
+		if json.Unmarshal([]byte(inbound.Settings), &raw) == nil {
+			if c, ok := raw["clients"]; ok && strings.TrimSpace(string(c)) != "null" {
+				return false
+			}
+			if u, ok := raw["users"]; ok && strings.TrimSpace(string(u)) != "null" {
+				return false
+			}
+		}
+	}
+	if inbound.Id > 0 {
+		if db := database.GetDB(); db != nil {
+			var count int64
+			if err := db.Model(&model.ClientInbound{}).Where("inbound_id = ?", inbound.Id).Limit(1).Count(&count).Error; err == nil && count > 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // genQFastLink renders qfast:// share URIs across all advertised endpoints for a QFast inbound.
@@ -21,9 +60,18 @@ func (s *SubService) genQFastLink(inbound *model.Inbound, email string) string {
 	settings := s.linkSettings(inbound)
 	stream := unmarshalStreamSettings(inbound.StreamSettings)
 	qs, _ := stream["qfastSettings"].(map[string]any)
-	psk, _ := settings["psk"].(string)
-	if psk == "" && qs != nil {
-		psk, _ = qs["psk"].(string)
+	var psk string
+	if email != "" {
+		client, ok := s.clientForLink(inbound, email)
+		if !ok {
+			return ""
+		}
+		psk = client.Password
+	} else if s.isLegacySinglePSKQFast(inbound) {
+		psk, _ = settings["psk"].(string)
+		if psk == "" && qs != nil {
+			psk, _ = qs["psk"].(string)
+		}
 	}
 	if psk == "" {
 		return ""

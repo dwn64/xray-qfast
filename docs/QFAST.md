@@ -7,7 +7,7 @@
 ## 1. 设计目标与架构隔离
 
 - **冷启动 0-RTT**：跳过 TLS 握手与 HTTP/3 认证，客户端用 `PSK + 20B ConnID` 瞬时派生 1-RTT 密钥，首个 UDP 短包头即携带 `[目标地址 + 首个业务载荷]`；服务端拦截未知短包头并瞬时解密建连。
-- **单密码 PSK**：像 Shadowsocks 一样只需单一密码 `psk`（任意 UTF-8 字符串或 Base64，经 HKDF-SHA256 归一化，无长度限制），无多用户开销。
+- **多用户 PSK 与单密码兼容**：客户端保持极简单密码（`qfast://<psk>@host:port`），任意 UTF-8 字符串或 Base64 经 HKDF-SHA256 归一化；服务端同时支持**多用户 `settings.clients`**（每用户独立唯一 `password`/`psk`/`auth` + `email` + `level`，原生支持按用户路由分流 `user`、流量统计、在线 IP、`limitIP` 与 gRPC `UserManager` 热增删/即时踢断）与**旧版单密码 `settings.psk`**（零破坏兼容，无需升级客户端）。
 - **硬件加速 AEAD**：默认 `aegis-128l`（`TLS_AEGIS_128L_SHA256 = 0x1307`，约比 `aes-128-gcm` 快 2×），可选 `aes-128-gcm`、`aes-256-gcm`、`chacha20-poly1305`，复用 QUIC RFC 9001 头部保护与 `updatableAEAD`。
 - **物理隔离 `quic-go`**：裁剪重命名 `apernet/quic-go@v0.61.1` 至 `third_party/Xray-core/internal/quicpsk`（移除 `http3/`、`interop/`、`integrationtests/`、`metrics/`、`fuzzing/` 等无用目录），**完全不改动** `github.com/apernet/quic-go`，原版 Hysteria2 / MASQUE / XHTTP / DoQ 零回归，且消除 `Xray-core`（v0.61.1）与 `AndroidLibXrayLite`（v0.63.1）的版本分裂。
 
@@ -39,10 +39,10 @@ resetToken   = HKDF-Expand(prk, "qfast-rst-v1", 16)
 - 仅拦截 QUIC 短包头（`byte0 & 0xC0 == 0x40`）且 `ConnID` 不在 `packetHandlerMap` 中的包。
 - 解密前先校验时间窗：当 `replayWindowSec > 0`（默认 `300` 秒）时，要求 `|now - ts_4B| <= replayWindowSec`；**已建长连接不再校验时间戳**。
 - 校验 `seenCID` 双缓冲去重表（TTL = `2 * replayWindowSec`，内存有界）。
-- 派生 `clientSecret` 尝试解包头与 AEAD 解密：
-  - 仅当 `0 <= decodedPN < 32` 时允许自动建连（容忍首轮乱序与丢包，同时阻止重启后半截流生成僵尸连接）。
+- 派生 `clientSecret` 尝试解包头与 AEAD 解密（多用户模式下遍历无锁快照 `KeyRing` 并对失败探测做令牌桶限速；匹配后将用户身份写入连接上下文并绑定撤销上下文，支持 `RemoveUser` 立即以应用错误码 `0x4152` 断开该用户活跃连接）：
+  - 仅当 `0 <= decodedPN < 256`（`PSKDefaultInitPNWindow`）且首帧非 ACK 帧时允许自动建连（容忍首轮乱序与丢包，同时阻止重启后半截流生成僵尸连接）。
   - 原子 `GetOrInsert` 写入 `packetHandlerMap`，确保重复首包严格只建连一次。
-  - 若 `ts` 超窗、`cid` 已关闭或 `decodedPN >= 32`，回发确定性 Stateless Reset（尾部 16B = `resetToken`），让客户端立刻换新 `ConnID` 0-RTT 重建。
+  - 若单密码模式下 `ts` 超窗、`cid` 已关闭或 `decodedPN` 越界，回发确定性 Stateless Reset（尾部 16B = `resetToken`）；多用户模式下仅对通过某用户密钥 AEAD 解密的过期/已关闭包回发该用户的确定性 Stateless Reset（零反射给未知探测者），让客户端立刻换新 `ConnID` 0-RTT 重建。
   - 解密通过即置 `addressValidated = true`（跳过 3× 放大限制，首 RTT 即可返回完整 TLS 证书链）。
 - **NAT 重绑定**：开启 `DisablePathManager = true`，但**仅在 AEAD 解密通过且 `pn > largestRcvdAppData` 时**切换 `remoteAddr`。
 - **静态传输参数 Profile（v1）**：双端固化一致的 `TransportParameters`（流控窗口默认 Stream 8 MiB / Conn 20 MiB，`MaxIncomingStreams = 1024`，`MaxIncomingUniStreams = 16`，`EnableDatagrams = true`），绑定至密钥派生版本 `v1`。
@@ -144,14 +144,25 @@ Bytes 8..11: GroupID (uint32 BE; Type=3 时为单调递增 32-bit 序号)
 ```
 > 未配置的 `congestion`、`fec`、`mtu`、`streamReceiveWindow`、`connReceiveWindow` 与超时等字段均**省略**，完全交由内核按 `priority`（`"zero-retx"` 或 `"bandwidth"`）连续探测与计算；仅在「高级配置」中显式覆盖时才输出对应字段。
 
-### 服务端 Inbound（极简默认）
+### 服务端 Inbound（多用户默认，3x-ui 推荐）
 ```json
 {
   "tag": "qfast-in",
   "port": 443,
   "protocol": "qfast",
   "settings": {
-    "psk": "your-password"
+    "clients": [
+      {
+        "email": "alice@example.com",
+        "password": "alice-unique-psk-password",
+        "level": 0
+      },
+      {
+        "email": "bob@example.com",
+        "psk": "bob-unique-psk-password",
+        "level": 0
+      }
+    ]
   },
   "streamSettings": {
     "network": "qfast",
@@ -162,6 +173,8 @@ Bytes 8..11: GroupID (uint32 BE; Type=3 时为单调递增 32-bit 序号)
   }
 }
 ```
+> - 每个用户条目接受 `psk`、`password` 或 `auth` 作为该用户的独立 PSK（同一入站内不允许重复 PSK；`email` 非空时大小写不敏感唯一）。`clients` 也可写作别名 `users`；`clients: []` 合法（监听启动但拒绝所有连接，直至通过 gRPC `AddUser` 热添加用户）。
+> - **单密码向后兼容**：若未提供 `clients`/`users`，仍支持旧版 `"settings": { "psk": "your-password" }`（或 `qfastSettings.psk`），行为与历史版本完全一致。
 
 ### 默认值规则
 | 字段 | 默认值 | 说明 |

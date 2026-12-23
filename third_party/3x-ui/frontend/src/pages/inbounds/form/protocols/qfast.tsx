@@ -13,7 +13,6 @@ import {
   QFastFECSettingsSchema,
   QFastStreamSettingsSchema,
 } from '@/schemas/protocols/stream/qfast';
-import { QFastInboundSettingsSchema } from '@/schemas/protocols/inbound/qfast';
 import { RandomUtil } from '@/utils';
 
 const QS = ['streamSettings', 'qfastSettings'] as const;
@@ -25,13 +24,9 @@ export function QFastSettingsFields() {
   const uid = useId();
   const { setValue } = useFormContext();
   return (
-    <Form.Item htmlFor={`${uid}-psk`} label={t('pages.inbounds.form.qfast.psk')} required>
+    <Form.Item htmlFor={`${uid}-psk`} label={t('pages.inbounds.form.qfast.psk')}>
       <Space.Compact block>
-        <FormField
-          name={['settings', 'psk']}
-          noStyle
-          rules={{ validate: rhfZodValidate(QFastInboundSettingsSchema.shape.psk) }}
-        >
+        <FormField name={['settings', 'psk']} noStyle>
           <Input id={`${uid}-psk`} style={{ width: 'calc(100% - 32px)' }} />
         </FormField>
         <Button

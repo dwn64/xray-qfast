@@ -46,6 +46,10 @@ func userAuthorizationKey(protocol string, user map[string]any) (authorizationKe
 		if password, err := masqueUserPassword(user); err == nil && password != "" {
 			return credentialKey(protocol, "password", password), true
 		}
+	case "qfast":
+		if psk, err := qfastUserPSK(user); err == nil && psk != "" {
+			return credentialKey(protocol, "password", psk), true
+		}
 	case "wireguard":
 		public, _ := user["publicKey"].(string)
 		if public == "" {

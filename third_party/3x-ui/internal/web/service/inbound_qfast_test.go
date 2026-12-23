@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -124,6 +125,126 @@ func TestQFastInboundLifecycleAndXrayConfig(t *testing.T) {
 	}
 	if _, err := svc.DelInbound(updated.Id); err != nil {
 		t.Fatalf("DelInbound(qfast): %v", err)
+	}
+}
+
+func TestQFastMultiUserClientsLifecycle(t *testing.T) {
+	dbDir := t.TempDir()
+	t.Setenv("XUI_DB_FOLDER", dbDir)
+	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
+
+	inSvc := &InboundService{}
+	cliSvc := &ClientService{}
+
+	// 1. Create a multi-user QFast inbound starting with clients: [] (no legacy psk).
+	qf, _, err := inSvc.AddInbound(&model.Inbound{
+		UserId:         1,
+		Enable:         true,
+		Listen:         "0.0.0.0",
+		Port:           25443,
+		Protocol:       model.QFast,
+		Remark:         "qfast-multi",
+		Settings:       `{"clients":[]}`,
+		StreamSettings: `{"network":"qfast","security":"none","qfastSettings":{"cipher":"aegis-128l","priority":"zero-retx"}}`,
+	})
+	if err != nil {
+		t.Fatalf("AddInbound(qfast multi): %v", err)
+	}
+
+	// 2. Create client Alice with explicit password, and Bob with blank password (must auto-mint).
+	if _, err := cliSvc.Create(inSvc, &ClientCreatePayload{
+		Client:     model.Client{Email: "alice@qfast", Password: "alice-secret-psk", Enable: true},
+		InboundIds: []int{qf.Id},
+	}); err != nil {
+		t.Fatalf("Create alice: %v", err)
+	}
+	if _, err := cliSvc.Create(inSvc, &ClientCreatePayload{
+		Client:     model.Client{Email: "bob@qfast", Enable: true},
+		InboundIds: []int{qf.Id},
+	}); err != nil {
+		t.Fatalf("Create bob: %v", err)
+	}
+
+	// 3. Duplicate PSK on the same QFast inbound MUST be rejected.
+	if _, err := cliSvc.Create(inSvc, &ClientCreatePayload{
+		Client:     model.Client{Email: "mallory@qfast", Password: "alice-secret-psk", Enable: true},
+		InboundIds: []int{qf.Id},
+	}); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected duplicate PSK error, got %v", err)
+	}
+
+	// 4. GetXrayConfig emits settings.clients with both users' passwords and no legacy psk key.
+	cfg, err := (&XrayService{}).GetXrayConfig()
+	if err != nil {
+		t.Fatalf("GetXrayConfig: %v", err)
+	}
+	var qfCfg *xray.InboundConfig
+	for i := range cfg.InboundConfigs {
+		if cfg.InboundConfigs[i].Tag == qf.Tag {
+			qfCfg = &cfg.InboundConfigs[i]
+			break
+		}
+	}
+	if qfCfg == nil {
+		t.Fatalf("missing qfast inbound %s in Xray config", qf.Tag)
+	}
+	var parsed struct {
+		PSK     *string          `json:"psk"`
+		Clients []map[string]any `json:"clients"`
+	}
+	if err := json.Unmarshal(qfCfg.Settings, &parsed); err != nil {
+		t.Fatalf("unmarshal settings: %v", err)
+	}
+	if parsed.PSK != nil {
+		t.Fatalf("multi-user qfast must not emit legacy psk, got %q", *parsed.PSK)
+	}
+	if len(parsed.Clients) != 2 {
+		t.Fatalf("emitted clients count = %d, want 2: %#v", len(parsed.Clients), parsed.Clients)
+	}
+	for _, c := range parsed.Clients {
+		if pw, _ := c["password"].(string); pw == "" {
+			t.Fatalf("emitted qfast client missing password: %#v", c)
+		}
+	}
+
+	// 5. GetInboundSummaries tracks clients for QFast.
+	rows, err := inSvc.GetInboundSummaries(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("GetInboundSummaries: %v", err)
+	}
+	var foundSummary bool
+	for _, r := range rows {
+		if r.ID == qf.Id {
+			foundSummary = true
+			if r.Counts.Total != 2 || r.Counts.Active != 2 {
+				t.Fatalf("summary counts = %+v, want Total=2 Active=2", r.Counts)
+			}
+		}
+	}
+	if !foundSummary {
+		t.Fatalf("qfast inbound %d not in summaries", qf.Id)
+	}
+
+	// 6. UpdateInboundClient rotates Alice's password cleanly.
+	updatedPayload := `{"clients":[{"email":"alice@qfast","password":"alice-rotated-psk","enable":true}]}`
+	if _, err := cliSvc.UpdateInboundClient(inSvc, &model.Inbound{Id: qf.Id, Settings: updatedPayload}, "alice@qfast"); err != nil {
+		t.Fatalf("UpdateInboundClient(qfast): %v", err)
+	}
+
+	// 7. Editing the multi-user QFast inbound with omitted clients (matching InboundFormModal edit mode)
+	// preserves stored clients and passes core build validation.
+	reloaded, err := inSvc.GetInbound(qf.Id)
+	if err != nil {
+		t.Fatalf("GetInbound: %v", err)
+	}
+	reloaded.Remark = "qfast-multi-edited"
+	reloaded.Settings = `{}`
+	if _, _, err := inSvc.UpdateInbound(reloaded); err != nil {
+		t.Fatalf("UpdateInbound(omitted clients): %v", err)
+	}
+	afterClients, err := cliSvc.ListForInbound(nil, qf.Id)
+	if err != nil || len(afterClients) != 2 {
+		t.Fatalf("clients after edit = %d (err=%v), want 2", len(afterClients), err)
 	}
 }
 

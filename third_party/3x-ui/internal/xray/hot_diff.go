@@ -212,6 +212,9 @@ func diffInbounds(oldCfg, newCfg *Config, diff *HotDiff) bool {
 			return false
 		}
 		if strings.EqualFold(oldIb.Protocol, "qfast") || (exists && strings.EqualFold(newIb.Protocol, "qfast")) {
+			if exists && strings.EqualFold(oldIb.Protocol, "qfast") && strings.EqualFold(newIb.Protocol, "qfast") && diffInboundUsers(oldIb, newIb, diff) {
+				continue
+			}
 			return false
 		}
 		if oldIb.TuicRelay && (!exists || newIb.TuicRelay) {
@@ -353,7 +356,7 @@ func InboundUserOps(oldIb, newIb *InboundConfig) (*HotDiff, bool) {
 	return diff, true
 }
 
-var userDiffableProtocols = map[string]struct{}{"vless": {}, "vmess": {}, "trojan": {}, "hysteria": {}, "masque": {}, "shadowsocks": {}}
+var userDiffableProtocols = map[string]struct{}{"vless": {}, "vmess": {}, "trojan": {}, "hysteria": {}, "masque": {}, "qfast": {}, "shadowsocks": {}}
 
 // diffInboundUsers emits AlterInbound ops for changes to users or WireGuard peers
 // while keeping the existing handler and listener.

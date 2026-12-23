@@ -194,6 +194,7 @@ type Conn struct {
 	handshakeComplete  bool
 	handshakeConfirmed  bool
 	pskMode             bool
+	pskIdentity         string
 	onRemoteAddrChanged atomic.Pointer[func(oldAddr, newAddr net.Addr)]
 
 	receivedRetry       bool

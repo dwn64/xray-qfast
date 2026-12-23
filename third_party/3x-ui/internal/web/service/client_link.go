@@ -1085,7 +1085,10 @@ type inboundClientValidationError struct {
 func (e *inboundClientValidationError) Error() string { return e.cause.Error() }
 func (e *inboundClientValidationError) Unwrap() error { return e.cause }
 
-var errTuicDuplicateUUID = errors.New("TUIC: duplicate client UUID within inbound")
+var (
+	errTuicDuplicateUUID = errors.New("TUIC: duplicate client UUID within inbound")
+	errQFastDuplicatePSK = errors.New("QFast: duplicate client password/PSK within inbound")
+)
 
 // validateProtocolClients runs inside the write every path linking clients to an inbound
 // shares, so a client the protocol's core config would refuse never reaches it.
@@ -1097,6 +1100,42 @@ func (s *ClientService) validateProtocolClients(tx *gorm.DB, protocol model.Prot
 		if err := validateMasqueEmails(changed); err != nil {
 			return &inboundClientValidationError{inboundID, err}
 		}
+	case model.QFast:
+		return s.validateQFastIdentities(tx, inboundID, changed, detached, prune)
+	}
+	return nil
+}
+
+func (s *ClientService) validateQFastIdentities(tx *gorm.DB, inboundID int, changed []model.Client, detached []string, prune bool) error {
+	candidates := append([]model.Client(nil), changed...)
+	if !prune {
+		current, err := s.ListForInbound(tx, inboundID)
+		if err != nil {
+			return err
+		}
+		excluded := make(map[string]bool)
+		for _, client := range changed {
+			excluded[strings.ToLower(strings.TrimSpace(client.Email))] = true
+		}
+		for _, email := range detached {
+			excluded[strings.ToLower(strings.TrimSpace(email))] = true
+		}
+		for _, client := range current {
+			if !excluded[strings.ToLower(strings.TrimSpace(client.Email))] {
+				candidates = append(candidates, client)
+			}
+		}
+	}
+	seen := make(map[string]string, len(candidates))
+	for _, client := range candidates {
+		if client.Password == "" {
+			continue
+		}
+		emailKey := strings.ToLower(strings.TrimSpace(client.Email))
+		if owner, exists := seen[client.Password]; exists && owner != emailKey {
+			return &inboundClientValidationError{inboundID, errQFastDuplicatePSK}
+		}
+		seen[client.Password] = emailKey
 	}
 	return nil
 }

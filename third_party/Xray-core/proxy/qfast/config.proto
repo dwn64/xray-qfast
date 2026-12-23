@@ -7,6 +7,11 @@ option java_package = "com.xray.proxy.qfast";
 option java_multiple_files = true;
 
 import "common/protocol/server_spec.proto";
+import "common/protocol/user.proto";
+
+message Account {
+  string psk = 1;
+}
 
 message ClientConfig {
   xray.common.protocol.ServerEndpoint server = 1;
@@ -15,4 +20,6 @@ message ClientConfig {
 
 message ServerConfig {
   string psk = 1;
+  repeated xray.common.protocol.User users = 2;
+  bool has_users = 3;
 }

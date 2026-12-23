@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestValidateQFastInboundConfig(t *testing.T) {
@@ -24,6 +25,32 @@ func TestValidateQFastInboundConfig(t *testing.T) {
 					"security": "none",
 					"qfastSettings": {"cipher": "aegis-128l", "priority": "zero-retx"}
 				}
+			}`,
+		},
+		{
+			name: "multi-user clients empty",
+			raw: `{
+				"listen": "0.0.0.0",
+				"port": 443,
+				"protocol": "qfast",
+				"tag": "in-443-udp",
+				"settings": {"clients": []},
+				"streamSettings": {"network": "qfast", "security": "none"}
+			}`,
+		},
+		{
+			name: "multi-user clients password psk auth",
+			raw: `{
+				"listen": "0.0.0.0",
+				"port": 443,
+				"protocol": "qfast",
+				"tag": "in-443-udp",
+				"settings": {"clients": [
+					{"email": "a@t", "password": "pw1"},
+					{"email": "b@t", "psk": "pw2"},
+					{"email": "c@t", "auth": "pw3"}
+				]},
+				"streamSettings": {"network": "qfast", "security": "none"}
 			}`,
 		},
 		{
@@ -104,6 +131,18 @@ func TestValidateQFastInboundConfig(t *testing.T) {
 			raw:  `{"protocol":"qfast","port":443,"settings":{"psk":"k"},"streamSettings":{"network":"qfast","security":"none","qfastSettings":{"fec":{"mode":"fixed","dataShards":30,"parityShards":20}}}}`,
 		},
 		{
+			name: "duplicate client psk",
+			raw:  `{"protocol":"qfast","port":443,"settings":{"clients":[{"email":"a@t","password":"dup"},{"email":"b@t","password":"dup"}]},"streamSettings":{"network":"qfast","security":"none"}}`,
+		},
+		{
+			name: "duplicate client email",
+			raw:  `{"protocol":"qfast","port":443,"settings":{"clients":[{"email":"A@t","password":"p1"},{"email":"a@t","password":"p2"}]},"streamSettings":{"network":"qfast","security":"none"}}`,
+		},
+		{
+			name: "client empty psk",
+			raw:  `{"protocol":"qfast","port":443,"settings":{"clients":[{"email":"a@t","password":""}]},"streamSettings":{"network":"qfast","security":"none"}}`,
+		},
+		{
 			name: "negative replayWindowSec",
 			raw:  `{"protocol":"qfast","port":443,"settings":{"psk":"k"},"streamSettings":{"network":"qfast","security":"none","qfastSettings":{"replayWindowSec":-1}}}`,
 		},
@@ -156,5 +195,49 @@ func TestComputeHotDiffForcesRestartForQFast(t *testing.T) {
 	}
 	if _, ok := ComputeHotDiff(base, withQFastOutbound); ok {
 		t.Fatal("ComputeHotDiff must force restart when adding a qfast outbound")
+	}
+
+	// Client-only changes on an existing multi-user qfast inbound hot-diff cleanly.
+	multiV1 := &Config{
+		InboundConfigs: []InboundConfig{
+			{Tag: "api", Protocol: "dokodemo-door", Port: 62789},
+			{Tag: "in-443-udp", Protocol: "qfast", Port: 443, Settings: json_util.RawMessage(`{"clients":[{"email":"a@t","password":"p1"}]}`)},
+		},
+		OutboundConfigs: base.OutboundConfigs,
+	}
+	multiV2 := &Config{
+		InboundConfigs: []InboundConfig{
+			{Tag: "api", Protocol: "dokodemo-door", Port: 62789},
+			{Tag: "in-443-udp", Protocol: "qfast", Port: 443, Settings: json_util.RawMessage(`{"clients":[{"email":"a@t","password":"p1"},{"email":"b@t","password":"p2"}]}`)},
+		},
+		OutboundConfigs: base.OutboundConfigs,
+	}
+	diff, ok := ComputeHotDiff(multiV1, multiV2)
+	if !ok {
+		t.Fatal("client-only add on existing multi-user qfast inbound should be hot-diffable")
+	}
+	if len(diff.AddedInbounds) != 0 || len(diff.RemovedInboundTags) != 0 || len(diff.AddedUsers) != 1 || diff.AddedUsers[0].Email != "b@t" {
+		t.Fatalf("unexpected qfast hot diff: %+v", diff)
+	}
+}
+
+func TestBuildUserAccountQFast(t *testing.T) {
+	msg, err := buildUserAccount("qfast", map[string]any{"email": "a@t", "password": "secret-psk"})
+	if err != nil {
+		t.Fatalf("buildUserAccount(qfast): %v", err)
+	}
+	if msg.Type != "xray.proxy.qfast.Account" {
+		t.Fatalf("Type = %q, want xray.proxy.qfast.Account", msg.Type)
+	}
+	num, typ, n := protowire.ConsumeTag(msg.Value)
+	if n <= 0 || num != 1 || typ != protowire.BytesType {
+		t.Fatalf("unexpected proto tag: num=%d typ=%d n=%d", num, typ, n)
+	}
+	gotPSK, m := protowire.ConsumeString(msg.Value[n:])
+	if m <= 0 || gotPSK != "secret-psk" {
+		t.Fatalf("decoded psk = %q (m=%d), want secret-psk", gotPSK, m)
+	}
+	if _, err := buildUserAccount("qfast", map[string]any{"email": "a@t"}); err == nil {
+		t.Fatal("buildUserAccount(qfast) must fail when password/psk is empty")
 	}
 }
