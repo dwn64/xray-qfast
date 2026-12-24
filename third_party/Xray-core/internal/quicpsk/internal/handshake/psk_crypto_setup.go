@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"io"
 
 	"golang.org/x/crypto/hkdf"
@@ -78,11 +79,35 @@ func DerivePSKClientSecret(psk []byte, connID protocol.ConnectionID, cipherSuite
 // NewPSKClientOpener constructs a lightweight single-use 1-RTT opener for the
 // server to probe and authenticate an unknown incoming short-header packet.
 func NewPSKClientOpener(psk []byte, connID protocol.ConnectionID, cipherSuiteID uint16, v protocol.Version) ShortHeaderOpener {
-	suite := getCipherSuite(cipherSuiteID)
 	clientSecret := DerivePSKClientSecret(psk, connID, cipherSuiteID)
+	return NewPSKClientOpenerFromSecret(clientSecret, cipherSuiteID, v)
+}
+
+// NewPSKClientOpenerFromSecret constructs a generation-0 probe opener from a pre-derived clientSecret.
+func NewPSKClientOpenerFromSecret(clientSecret []byte, cipherSuiteID uint16, v protocol.Version) ShortHeaderOpener {
+	suite := getCipherSuite(cipherSuiteID)
 	aead := newUpdatableAEAD(utils.NewRTTStats(), nil, utils.DefaultLogger, v)
 	aead.SetReadKeyProbeOnly(suite, clientSecret)
 	return aead
+}
+
+// OpenPSKClientPhase1FromSecret attempts to decrypt a KeyPhaseOne 1-RTT packet using
+// the generation-1 client traffic secret derived from clientSecret. Used only on
+// multi-user servers to authenticate stale post-restart packets for per-user Stateless Reset.
+func OpenPSKClientPhase1FromSecret(
+	clientSecret []byte,
+	cipherSuiteID uint16,
+	v protocol.Version,
+	dst, src []byte,
+	pn protocol.PacketNumber,
+	ad []byte,
+) ([]byte, error) {
+	suite := getCipherSuite(cipherSuiteID)
+	nextSecret := hkdfExpandLabel(suite.Hash, clientSecret, []byte{}, "quic ku", suite.Hash.Size())
+	aead := createAEAD(suite, nextSecret, v)
+	nonce := make([]byte, aead.NonceSize())
+	binary.BigEndian.PutUint64(nonce[len(nonce)-8:], uint64(pn))
+	return aead.Open(dst, nonce, src, ad)
 }
 
 type pskCryptoSetup struct {

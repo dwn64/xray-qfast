@@ -1014,6 +1014,17 @@ func (p *packetPacker) appendShortHeaderPacket(
 		paddingLen = 4 - protocol.ByteCount(pnLen) - pl.length
 	}
 	paddingLen += padding
+	// Ensure client PSK ack-eliciting packets (notably keepalive / PTO PINGs, which
+	// are otherwise 41 bytes) exceed MinStatelessResetSize (42 bytes) so a server
+	// that already timed out or restarted can immediately reply with a Stateless Reset.
+	if p.perspective == protocol.PerspectiveClient && connID.Len() == PSKConnIDLen &&
+		(len(pl.frames) > 0 || len(pl.streamFrames) > 0) {
+		minTriggerSize := protocol.ByteCount(protocol.MinStatelessResetSize + 1)
+		curSize := wire.ShortHeaderLen(connID, pnLen) + pl.length + paddingLen + protocol.ByteCount(sealer.Overhead())
+		if curSize < minTriggerSize && minTriggerSize <= maxPacketSize {
+			paddingLen += minTriggerSize - curSize
+		}
+	}
 
 	startLen := len(buffer.Data)
 	raw := buffer.Data[startLen:]

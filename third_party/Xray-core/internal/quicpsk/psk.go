@@ -38,6 +38,13 @@ const (
 	// pskSeenCIDMaxEntries caps total tracked CIDs across both cache generations.
 	pskSeenCIDMaxEntries = 1 << 17
 
+	// pskResetTokenCacheMaxEntries bounds per-CID Stateless Reset tokens remembered
+	// for previously authenticated multi-user connections so idle-expired sessions
+	// (including connections that already rotated past KeyPhaseZero or pn >= 256)
+	// receive an immediate O(1) Stateless Reset when a sleeping client wakes up.
+	pskResetTokenCacheMaxEntries = 1 << 16
+	pskResetTokenCacheTTL        = 24 * time.Hour
+
 	// Static v1 peer transport parameters agreed out-of-band by client & server.
 	pskStaticStreamWindow = 8 * 1024 * 1024
 	pskStaticConnWindow   = 20 * 1024 * 1024
@@ -481,6 +488,9 @@ func (t *Transport) ListenPSK(pskConf *PSKConfig, conf *Config) (*PSKListener, e
 		closed:      make(chan struct{}),
 		seen:        newSeenCIDCache(window, pskSeenCIDMaxEntries),
 	}
+	if normPSK.KeyRing != nil {
+		s.resetTokens = newResetTokenCache(pskResetTokenCacheMaxEntries)
+	}
 	t.pskServer = s
 	return &PSKListener{s: s}, nil
 }
@@ -495,7 +505,8 @@ type pskServer struct {
 	closed    chan struct{}
 	closeErr  error
 
-	seen *seenCIDCache
+	seen        *seenCIDCache
+	resetTokens *resetTokenCache
 
 	probeMu         sync.Mutex
 	probeBudget     float64
@@ -593,6 +604,16 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 	var matchedID string
 
 	if s.pskConf.KeyRing != nil {
+		// Fast O(1) path for previously authenticated multi-user sessions that closed
+		// (e.g. server idle timeout during client sleep/Doze): works regardless of
+		// KeyPhase generation or packet number without scanning KeyRing or reflecting
+		// to unknown CIDs.
+		if s.resetTokens != nil {
+			if token, ok := s.resetTokens.Get(cidKey, now); ok {
+				s.tr.sendStatelessResetWithToken(p, token)
+				return true
+			}
+		}
 		candidates := s.pskConf.KeyRing()
 		if len(candidates) == 0 || !s.allowMultiKeyProbe(len(candidates)) {
 			return false
@@ -604,7 +625,7 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 			}
 			probed++
 			copy(probeBuf[:n], p.data)
-			pn, coldStartOK, decrypted := probePSKPacketRaw(cand.Key, cid, s.pskConf.CipherSuite, probeBuf[:n], p.rcvTime)
+			pn, coldStartOK, decrypted := probePSKPacketRaw(cand.Key, cid, s.pskConf.CipherSuite, probeBuf[:n], p.rcvTime, true)
 			if !decrypted {
 				continue
 			}
@@ -614,8 +635,9 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 				break
 			}
 			// Authenticated packet from a real user whose CID is stale, already closed, or
-			// past the cold-start PN window (e.g. after server restart): emit a per-user
-			// stateless reset so the client reconnects in 1 RTT without reflecting to attackers.
+			// past the cold-start PN/KeyPhase window (e.g. after server restart): emit a
+			// per-user stateless reset so the client reconnects in 1 RTT without reflecting
+			// to unauthenticated attackers.
 			s.tr.sendStatelessResetWithKey(p, DerivePSKStatelessResetKey(cand.Key))
 			return true
 		}
@@ -681,6 +703,9 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 		p.buffer.Release()
 		return true
 	}
+	if s.resetTokens != nil {
+		s.resetTokens.Put(cidKey, connResetter.GetStatelessResetToken(cid), now, now.Add(pskResetTokenCacheTTL))
+	}
 
 	// Queue the unmutated packet before dispatching the connection loop.
 	conn.handlePacket(p)
@@ -695,28 +720,58 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 }
 
 func probePSKPacket(psk []byte, cid protocol.ConnectionID, cipherSuite uint16, buf []byte, rcvTime monotime.Time) (protocol.PacketNumber, bool) {
-	pn, coldStartOK, decrypted := probePSKPacketRaw(psk, cid, cipherSuite, buf, rcvTime)
+	pn, coldStartOK, decrypted := probePSKPacketRaw(psk, cid, cipherSuite, buf, rcvTime, false)
 	return pn, decrypted && coldStartOK
 }
 
-func probePSKPacketRaw(psk []byte, cid protocol.ConnectionID, cipherSuite uint16, buf []byte, rcvTime monotime.Time) (protocol.PacketNumber, bool, bool) {
-	opener := handshake.NewPSKClientOpener(psk, cid, cipherSuite, protocol.Version1)
+func probePSKPacketRaw(
+	psk []byte,
+	cid protocol.ConnectionID,
+	cipherSuite uint16,
+	buf []byte,
+	rcvTime monotime.Time,
+	allowPhase1Reset bool,
+) (protocol.PacketNumber, bool, bool) {
+	clientSecret := handshake.DerivePSKClientSecret(psk, cid, cipherSuite)
+	opener := handshake.NewPSKClientOpenerFromSecret(clientSecret, cipherSuite, protocol.Version1)
 	u := &packetUnpacker{shortHdrConnIDLen: cid.Len()}
-	pn, _, kp, decrypted, err := u.unpackShortHeaderPacket(opener, rcvTime, buf)
-	if err != nil || len(decrypted) == 0 || kp != protocol.KeyPhaseZero {
+	l, wirePN, pnLen, kp, parseErr := u.unpackShortHeader(opener, buf)
+	if parseErr != nil && parseErr != wire.ErrInvalidReservedBits {
 		return 0, false, false
 	}
-	// A brand-new cold-start 0-RTT client packet can never start with an ACK frame;
-	// rejecting leading ACK frames provides defense-in-depth against creating zombie
-	// connections from post-restart stale sessions.
-	i := 0
-	for i < len(decrypted) && decrypted[i] == 0x00 {
-		i++
+	pn := opener.DecodePacketNumber(wirePN, pnLen)
+
+	if kp == protocol.KeyPhaseZero {
+		decrypted, err := opener.Open(buf[l:l], buf[l:], rcvTime, pn, kp, buf[:l])
+		if err != nil || parseErr != nil || len(decrypted) == 0 {
+			return 0, false, false
+		}
+		// A brand-new cold-start 0-RTT client packet can never start with an ACK frame;
+		// rejecting leading ACK frames provides defense-in-depth against creating zombie
+		// connections from post-restart stale sessions.
+		i := 0
+		for i < len(decrypted) && decrypted[i] == 0x00 {
+			i++
+		}
+		if i >= len(decrypted) || decrypted[i] == 0x02 || decrypted[i] == 0x03 {
+			return pn, false, true
+		}
+		return pn, true, true
 	}
-	if i >= len(decrypted) || decrypted[i] == 0x02 || decrypted[i] == 0x03 {
-		return pn, false, true
+
+	// KeyPhaseOne packets are never valid for cold-start connection creation, but on
+	// multi-user servers after a restart (when resetTokens cache is empty) verifying
+	// generation-1 AEAD lets the server emit the user's Stateless Reset immediately.
+	if !allowPhase1Reset || parseErr != nil || len(buf) <= protocol.MinStatelessResetSize {
+		return 0, false, false
 	}
-	return pn, true, true
+	decrypted, err := handshake.OpenPSKClientPhase1FromSecret(
+		clientSecret, cipherSuite, protocol.Version1, buf[l:l], buf[l:], pn, buf[:l],
+	)
+	if err != nil || len(decrypted) == 0 {
+		return 0, false, false
+	}
+	return pn, false, true
 }
 
 type seenCIDEntry struct {
@@ -802,4 +857,63 @@ func (c *seenCIDCache) MarkIfAbsentUntil(key [PSKConnIDLen]byte, now, deadline t
 	c.entries[key] = deadline
 	heap.Push(&c.expiry, seenCIDEntry{key: key, deadline: deadline})
 	return true
+}
+
+type resetTokenEntry struct {
+	token    protocol.StatelessResetToken
+	deadline time.Time
+}
+
+// resetTokenCache remembers per-CID Stateless Reset tokens for previously authenticated
+// multi-user sessions with bounded memory (oldest-deadline eviction on overflow).
+type resetTokenCache struct {
+	mu       sync.Mutex
+	entries  map[[PSKConnIDLen]byte]resetTokenEntry
+	expiry   seenCIDHeap
+	maxTotal int
+}
+
+func newResetTokenCache(maxTotal int) *resetTokenCache {
+	if maxTotal < 1024 {
+		maxTotal = 1024
+	}
+	return &resetTokenCache{
+		entries:  make(map[[PSKConnIDLen]byte]resetTokenEntry, min(maxTotal, 1024)),
+		expiry:   make(seenCIDHeap, 0, min(maxTotal, 1024)),
+		maxTotal: maxTotal,
+	}
+}
+
+func (c *resetTokenCache) purgeExpiredLocked(now time.Time) {
+	for len(c.expiry) > 0 && !now.Before(c.expiry[0].deadline) {
+		it := heap.Pop(&c.expiry).(seenCIDEntry)
+		if cur, ok := c.entries[it.key]; ok && !now.Before(cur.deadline) {
+			delete(c.entries, it.key)
+		}
+	}
+}
+
+func (c *resetTokenCache) Put(key [PSKConnIDLen]byte, token protocol.StatelessResetToken, now, deadline time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.purgeExpiredLocked(now)
+	for len(c.entries) >= c.maxTotal && len(c.expiry) > 0 {
+		it := heap.Pop(&c.expiry).(seenCIDEntry)
+		if cur, ok := c.entries[it.key]; ok && cur.deadline.Equal(it.deadline) {
+			delete(c.entries, it.key)
+		}
+	}
+	c.entries[key] = resetTokenEntry{token: token, deadline: deadline}
+	heap.Push(&c.expiry, seenCIDEntry{key: key, deadline: deadline})
+}
+
+func (c *resetTokenCache) Get(key [PSKConnIDLen]byte, now time.Time) (protocol.StatelessResetToken, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.purgeExpiredLocked(now)
+	ent, ok := c.entries[key]
+	if !ok || !now.Before(ent.deadline) {
+		return protocol.StatelessResetToken{}, false
+	}
+	return ent.token, true
 }

@@ -86,7 +86,41 @@ type client struct {
 	statsDone    <-chan struct{}
 }
 
-func (c *client) activeLocked() bool { return c.conn != nil && c.conn.Context().Err() == nil }
+func (c *client) staleAfter() time.Duration {
+	idleSec, keepSec := uint32(DefaultIdleTimeoutSec), uint32(DefaultKeepAliveSec)
+	disableKA := false
+	if c.config != nil {
+		idleSec = defPos(c.config.IdleTimeoutSec, idleSec)
+		keepSec = defPos(c.config.KeepAliveSec, keepSec)
+		disableKA = c.config.DisableKeepAlive
+	}
+	idle := time.Duration(idleSec) * time.Second
+	margin := min(5*time.Second, idle/4)
+	stale := idle - margin
+	if !disableKA && keepSec > 0 {
+		effKeep := min(time.Duration(keepSec)*time.Second, idle/2)
+		// If >2 full keepalive intervals + grace passed with zero server packets by wall clock,
+		// the OS either suspended (Android Doze / laptop sleep) or the NAT path died —
+		// reconnect proactively in 0-RTT instead of stalling on a zombie connection.
+		if kaStale := 2*effKeep + 4*time.Second; kaStale < stale {
+			stale = kaStale
+		}
+	}
+	return stale
+}
+
+func (c *client) activeLocked() bool {
+	if c.conn == nil || c.conn.Context().Err() != nil {
+		return false
+	}
+	if stale := c.staleAfter(); stale > 0 {
+		wallElapsed := time.Duration(time.Now().UnixNano() - c.conn.LastPacketReceivedWallTime().UnixNano())
+		if wallElapsed >= stale {
+			return false
+		}
+	}
+	return true
+}
 
 func (c *client) closeLocked() {
 	stopStatsCh(&c.stopStats, &c.statsDone)

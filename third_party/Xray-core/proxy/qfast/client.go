@@ -19,12 +19,17 @@ import (
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core/runtime"
+	"github.com/xtls/xray-core/internal/quicpsk"
 	"github.com/xtls/xray-core/transport/internet"
 	qfasttr "github.com/xtls/xray-core/transport/internet/qfast"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-const firstPayloadWait = 25 * time.Millisecond
+const (
+	firstPayloadWait     = 25 * time.Millisecond
+	maxRetryFirstPayload = 16 * 1024
+	preRespPollInterval  = 25 * time.Millisecond
+)
 
 func extractQFastPSK(ss *internet.MemoryStreamConfig, cfgPSK, role string) (string, error) {
 	if ss == nil {
@@ -86,14 +91,6 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	isUDP := target.Network == net.Network_UDP
 
 	dialCtx := qfasttr.ContextWithPSK(qfasttr.ContextWithDatagram(ctx, isUDP), c.psk)
-	conn, err := c.parent.Transport.Dial(dialCtx, c.server.Destination)
-	if err != nil {
-		return errors.New("qfast: failed to dial server").Base(err)
-	}
-	conn = c.parent.WrapStatConn(conn)
-	defer func() { _ = conn.Close() }()
-	errors.LogInfo(ctx, "tunneling request to ", target, " via qfast:", c.server.Destination.NetAddr())
-
 	sp := c.policyManager.ForLevel(0)
 	baseCtx, cancel := context.WithCancel(ctx)
 	runCtx := baseCtx
@@ -109,67 +106,191 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	timer := signal.CancelAfterInactivity(baseCtx, cancel, sp.Timeouts.ConnectionIdle)
 	defer timer.SetTimeout(0)
 
-	var req, resp func() error
 	switch target.Network {
 	case net.Network_UDP:
+		conn, err := c.parent.Transport.Dial(dialCtx, c.server.Destination)
+		if err != nil {
+			return errors.New("qfast: failed to dial server").Base(err)
+		}
+		conn = c.parent.WrapStatConn(conn)
+		defer func() { _ = conn.Close() }()
+		errors.LogInfo(ctx, "tunneling request to ", target, " via qfast:", c.server.Destination.NetAddr())
 		if _, ok := stat.TryUnwrapStatsConn(conn).(*qfasttr.DatagramConn); !ok {
 			return errors.New("qfast: udp requires qfast datagram transport")
 		}
-		req = func() error {
+		req := func() error {
 			defer timer.SetTimeout(sp.Timeouts.DownlinkOnly)
 			w := &udpWriter{writer: conn, dest: target, nextPktID: &c.nextPktID}
 			return buf.Copy(link.Reader, w, buf.UpdateActivity(timer))
 		}
-		resp = func() error {
+		resp := func() error {
 			defer timer.SetTimeout(sp.Timeouts.UplinkOnly)
 			return buf.Copy(&udpReader{reader: conn}, link.Writer, buf.UpdateActivity(timer))
 		}
-	case net.Network_TCP:
-		req = func() error { return c.copyTCPRequest(conn, target, link.Reader, timer, sp) }
-		resp = func() error {
-			defer timer.SetTimeout(sp.Timeouts.UplinkOnly)
-			return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
+		if err := task.Run(runCtx, req, task.OnSuccess(resp, task.Close(link.Writer))); err != nil {
+			return errors.New("qfast: connection ends").Base(err)
 		}
+		return nil
+	case net.Network_TCP:
+		return c.processTCP(ctx, runCtx, dialCtx, target, link, timer, sp)
 	default:
 		return nil
 	}
-
-	if err := task.Run(runCtx, req, task.OnSuccess(resp, task.Close(link.Writer))); err != nil {
-		return errors.New("qfast: connection ends").Base(err)
-	}
-	return nil
 }
 
-func (c *Client) copyTCPRequest(
-	conn stat.Connection, target net.Destination,
-	reader buf.Reader, timer *signal.ActivityTimer, sp policy.Session,
-) (retErr error) {
-	defer timer.SetTimeout(sp.Timeouts.DownlinkOnly)
-	defer func() {
-		if retErr != nil {
-			abortStreamWrite(conn)
-		}
-	}()
+func isRetryableDeadConnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var resetErr *quic.StatelessResetError
+	if goerrors.As(err, &resetErr) {
+		return true
+	}
+	var idleErr *quic.IdleTimeoutError
+	return goerrors.As(err, &idleErr)
+}
 
+type countingWriter struct {
+	writer buf.Writer
+	bytes  *atomic.Int64
+}
+
+func (w *countingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	n := int64(mb.Len())
+	err := w.writer.WriteMultiBuffer(mb)
+	if n > 0 {
+		w.bytes.Add(n)
+	}
+	return err
+}
+
+func (c *Client) processTCP(
+	ctx, runCtx, dialCtx context.Context, target net.Destination,
+	link *buf.Link, timer *signal.ActivityTimer, sp policy.Session,
+) error {
 	var hdrStack [300]byte
 	addrBytes, err := AppendAddress(hdrStack[:0], target)
 	if err != nil {
 		return err
 	}
-	// Coalesce the destination header with the first payload chunk to save a round-trip frame.
+
+	// Read and optionally buffer the first payload chunk before dialing so that if
+	// the reused QUIC connection turns out to be dead (StatelessReset / IdleTimeout
+	// before any server response arrives), we can transparently redial 0-RTT once.
 	var firstMB buf.MultiBuffer
 	var readErr error
-	if tr, ok := reader.(buf.TimeoutReader); ok {
+	tr, isTimeoutReader := link.Reader.(buf.TimeoutReader)
+	if isTimeoutReader {
 		if firstMB, readErr = tr.ReadMultiBufferTimeout(firstPayloadWait); readErr == buf.ErrReadTimeout {
 			readErr = nil
 		}
 	}
+	firstEOF := readErr == io.EOF
+	var firstPayload []byte
+	canRetry := false
+	if isTimeoutReader && (readErr == nil || firstEOF) {
+		if firstMB.IsEmpty() {
+			canRetry = true
+		} else if n := int(firstMB.Len()); n <= maxRetryFirstPayload {
+			firstPayload = make([]byte, n)
+			firstMB.Copy(firstPayload)
+			buf.ReleaseMulti(firstMB)
+			firstMB = nil
+			canRetry = true
+		}
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			timer.SetTimeout(sp.Timeouts.ConnectionIdle)
+			timer.Update()
+		}
+		conn, derr := c.parent.Transport.Dial(dialCtx, c.server.Destination)
+		if derr != nil {
+			buf.ReleaseMulti(firstMB)
+			return errors.New("qfast: failed to dial server").Base(derr)
+		}
+		conn = c.parent.WrapStatConn(conn)
+		errors.LogInfo(ctx, "tunneling request to ", target, " via qfast:", c.server.Destination.NetAddr())
+
+		var respBytes atomic.Int64
+		var consumedMore atomic.Bool
+		var sawEOF atomic.Bool
+		stopPolling := make(chan struct{})
+		reqDone := make(chan struct{})
+		attemptCanRetry := attempt == 0 && canRetry
+		attemptFirstMB := firstMB
+		firstMB = nil
+
+		req := func() error {
+			defer close(reqDone)
+			return c.copyTCPRequestAttempt(
+				conn, addrBytes, firstPayload, attemptFirstMB, readErr, firstEOF,
+				link.Reader, tr, timer, sp, attemptCanRetry, &respBytes, &consumedMore, &sawEOF, stopPolling,
+			)
+		}
+		resp := func() error {
+			cw := &countingWriter{writer: link.Writer, bytes: &respBytes}
+			rerr := buf.Copy(buf.NewReader(conn), cw, buf.UpdateActivity(timer))
+			if rerr == nil || !attemptCanRetry || respBytes.Load() > 0 || !isRetryableDeadConnErr(rerr) {
+				timer.SetTimeout(sp.Timeouts.UplinkOnly)
+			}
+			return rerr
+		}
+
+		runErr := task.Run(runCtx, req, task.OnSuccess(resp, task.Close(link.Writer)))
+		if runErr == nil {
+			_ = conn.Close()
+			return nil
+		}
+
+		close(stopPolling)
+		_ = conn.Close()
+		if attemptCanRetry && respBytes.Load() == 0 && isRetryableDeadConnErr(runErr) &&
+			ctx.Err() == nil && runCtx.Err() == nil {
+			<-reqDone
+			if !consumedMore.Load() {
+				if sawEOF.Load() {
+					firstEOF = true
+				}
+				continue
+			}
+		}
+		return errors.New("qfast: connection ends").Base(runErr)
+	}
+	return errors.New("qfast: connection ends")
+}
+
+func (c *Client) copyTCPRequestAttempt(
+	conn stat.Connection, addrBytes, firstPayload []byte, firstMB buf.MultiBuffer,
+	readErr error, firstEOF bool, reader buf.Reader, tr buf.TimeoutReader,
+	timer *signal.ActivityTimer, sp policy.Session,
+	pollUntilFirstResp bool, respBytes *atomic.Int64, consumedMore, sawEOF *atomic.Bool, stopPolling <-chan struct{},
+) (retErr error) {
+	abortedForRetry := false
+	defer func() {
+		if !abortedForRetry {
+			timer.SetTimeout(sp.Timeouts.DownlinkOnly)
+		}
+		if retErr != nil {
+			abortStreamWrite(conn)
+		}
+	}()
+
 	rawWriter := buf.NewWriter(conn)
-	if firstMB.IsEmpty() {
-		if err := buf.WriteAllBytes(conn, addrBytes, nil); err != nil {
+	if len(firstPayload) > 0 {
+		bw := buf.NewBufferedWriter(rawWriter)
+		if _, err := bw.Write(addrBytes); err != nil {
 			return err
 		}
-	} else {
+		if _, err := bw.Write(firstPayload); err != nil {
+			return err
+		}
+		timer.Update()
+		if err := bw.SetBuffered(false); err != nil {
+			return err
+		}
+	} else if !firstMB.IsEmpty() {
 		bw := buf.NewBufferedWriter(rawWriter)
 		if _, err := bw.Write(addrBytes); err != nil {
 			buf.ReleaseMulti(firstMB)
@@ -182,13 +303,63 @@ func (c *Client) copyTCPRequest(
 		if err := bw.SetBuffered(false); err != nil {
 			return err
 		}
-	}
-	if readErr == nil {
-		if err := buf.Copy(reader, rawWriter, buf.UpdateActivity(timer)); err != nil {
+	} else {
+		if err := buf.WriteAllBytes(conn, addrBytes, nil); err != nil {
 			return err
 		}
-	} else if readErr != io.EOF {
+	}
+
+	if firstEOF {
+		closeStreamWrite(conn)
+		return nil
+	}
+	if readErr != nil {
 		return readErr
+	}
+
+	// Until the server sends its first response byte (or the client writes more data),
+	// poll link.Reader with a short timeout so a pre-response StatelessReset can cancel
+	// attempt 0 cleanly without leaving a competing reader goroutine on link.Reader.
+	if pollUntilFirstResp && tr != nil {
+		for respBytes.Load() == 0 {
+			select {
+			case <-stopPolling:
+				abortedForRetry = true
+				return nil
+			default:
+			}
+			mb, rerr := tr.ReadMultiBufferTimeout(preRespPollInterval)
+			if rerr == buf.ErrReadTimeout {
+				continue
+			}
+			if !mb.IsEmpty() {
+				consumedMore.Store(true)
+				timer.Update()
+				if werr := rawWriter.WriteMultiBuffer(mb); werr != nil {
+					return werr
+				}
+				break
+			}
+			if rerr == io.EOF {
+				sawEOF.Store(true)
+				closeStreamWrite(conn)
+				return nil
+			}
+			if rerr != nil {
+				consumedMore.Store(true)
+				return rerr
+			}
+		}
+		select {
+		case <-stopPolling:
+			abortedForRetry = true
+			return nil
+		default:
+		}
+	}
+
+	if err := buf.Copy(reader, rawWriter, buf.UpdateActivity(timer)); err != nil {
+		return err
 	}
 	closeStreamWrite(conn)
 	return nil

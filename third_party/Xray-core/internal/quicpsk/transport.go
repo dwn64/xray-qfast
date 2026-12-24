@@ -727,17 +727,34 @@ func (t *Transport) sendStatelessResetWithKey(p receivedPacket, key StatelessRes
 	t.sendStatelessResetWithResetter(p, newStatelessResetter(&key))
 }
 
-func (t *Transport) sendStatelessResetWithResetter(p receivedPacket, resetter *statelessResetter) {
-	defer p.buffer.Release()
+func (t *Transport) sendStatelessResetWithToken(p receivedPacket, token protocol.StatelessResetToken) {
+	if len(p.data) <= protocol.MinStatelessResetSize || !t.allowStatelessReset() {
+		p.buffer.Release()
+		return
+	}
+	t.writeStatelessResetPacket(p, token)
+}
 
+func (t *Transport) sendStatelessResetWithResetter(p receivedPacket, resetter *statelessResetter) {
 	connID, err := wire.ParseConnectionID(p.data, t.connIDLen)
 	if err != nil {
+		p.buffer.Release()
 		t.logger.Errorf("error parsing connection ID on packet from %s: %s", p.remoteAddr, err)
 		return
 	}
 	token := resetter.GetStatelessResetToken(connID)
-	t.logger.Debugf("Sending stateless reset to %s (connection ID: %s). Token: %#x", p.remoteAddr, connID, token)
-	resetLen := max(protocol.MinStatelessResetSize, 1+t.connIDLen+16)
+	t.writeStatelessResetPacket(p, token)
+}
+
+func (t *Transport) writeStatelessResetPacket(p receivedPacket, token protocol.StatelessResetToken) {
+	defer p.buffer.Release()
+
+	t.logger.Debugf("Sending stateless reset to %s. Token: %#x", p.remoteAddr, token)
+	// RFC 9000 §10.3.3: reset packet MUST be strictly smaller than the triggering packet.
+	resetLen := min(len(p.data)-1, max(protocol.MinStatelessResetSize, 1+t.connIDLen+16))
+	if resetLen < protocol.MinReceivedStatelessResetSize {
+		return
+	}
 	data := make([]byte, resetLen-16, resetLen)
 	rand.Read(data)
 	data[0] = (data[0] & 0x7f) | 0x40

@@ -208,6 +208,9 @@ type Conn struct {
 	creationTime monotime.Time
 	// The idle timeout is set based on the max of the time we received the last packet...
 	lastPacketReceivedTime monotime.Time
+	// Wall-clock (CLOCK_REALTIME) timestamp of the most recently received authenticated packet
+	// (or creation time). Advances across OS sleep / Android Doze when CLOCK_MONOTONIC freezes.
+	lastRecvWallUnixNano atomic.Int64
 	// ... and the time we sent a new ack-eliciting packet after receiving a packet.
 	firstAckElicitingPacketAfterIdleSentTime monotime.Time
 	// pacingDeadline is the time when the next packet should be sent
@@ -570,6 +573,7 @@ func (c *Conn) preSetup() {
 
 	now := monotime.Now()
 	c.lastPacketReceivedTime = now
+	c.lastRecvWallUnixNano.Store(time.Now().UnixNano())
 	c.creationTime = now
 
 	c.receivedPacketHandler = *ackhandler.NewReceivedPacketHandler(c.logger)
@@ -699,6 +703,16 @@ runLoop:
 		// Check for loss detection timeout.
 		// This could cause packets to be declared lost, and retransmissions to be enqueued.
 		now := monotime.Now()
+		// Across OS suspend / Android Doze, CLOCK_MONOTONIC freezes while the peer's
+		// wall-clock idle timeout continues advancing. Tear down stale PSK client
+		// connections immediately on wake instead of resetting idleTimeoutStartTime
+		// for another full idle window.
+		if c.pskMode && c.handshakeComplete && c.perspective == protocol.PerspectiveClient && c.idleTimeout > 0 {
+			if wallElapsed := time.Duration(time.Now().UnixNano() - c.lastRecvWallUnixNano.Load()); wallElapsed >= c.idleTimeout {
+				c.destroyImpl(qerr.ErrIdleTimeout)
+				break runLoop
+			}
+		}
 		if timeout := c.sentPacketHandler.GetLossDetectionTimeout(); !timeout.IsZero() && !timeout.After(now) {
 			if err := c.sentPacketHandler.OnLossDetectionTimeout(now); err != nil {
 				c.setCloseError(&closeError{err: err})
@@ -787,6 +801,13 @@ func (c *Conn) earlyConnReady() <-chan struct{} {
 // The cancellation cause is set to the error that caused the connection to close.
 func (c *Conn) Context() context.Context {
 	return c.ctx
+}
+
+// LastPacketReceivedWallTime returns the wall-clock (CLOCK_REALTIME) timestamp
+// of the most recently received authenticated packet (or creation time if none yet).
+// Unlike monotonic time, wall time continues advancing across OS sleep / Android Doze.
+func (c *Conn) LastPacketReceivedWallTime() time.Time {
+	return time.Unix(0, c.lastRecvWallUnixNano.Load())
 }
 
 func (c *Conn) supportsDatagrams() bool {
@@ -1769,6 +1790,7 @@ func (c *Conn) handleUnpackedLongHeaderPacket(
 	}
 
 	c.lastPacketReceivedTime = rcvTime
+	c.lastRecvWallUnixNano.Store(time.Now().UnixNano())
 	c.firstAckElicitingPacketAfterIdleSentTime = 0
 	c.keepAlivePingSent = false
 
@@ -1819,6 +1841,7 @@ func (c *Conn) handleUnpackedShortHeaderPacket(
 	log func([]qlog.Frame),
 ) (isNonProbing bool, pathChallenge *wire.PathChallengeFrame, _ error) {
 	c.lastPacketReceivedTime = rcvTime
+	c.lastRecvWallUnixNano.Store(time.Now().UnixNano())
 	c.firstAckElicitingPacketAfterIdleSentTime = 0
 	c.keepAlivePingSent = false
 
