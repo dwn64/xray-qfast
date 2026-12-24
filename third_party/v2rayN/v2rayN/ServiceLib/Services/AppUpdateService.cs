@@ -66,7 +66,6 @@ public enum AppUpdateCheckStatus
 {
     UpToDate,
     UpdateAvailable,
-    AuthRequired,
     UnsupportedPlatform,
     Error,
 }
@@ -96,31 +95,31 @@ public readonly record struct AppUpdateDownloadProgress(
     string Phase);
 
 /// <summary>
-/// Self-contained updater client for xray-qfast public GitHub Releases
-/// (<c>https://api.github.com/repos/dwn64/xray-qfast</c>).
-/// Works anonymously without any token (optional GitHub PAT supported for rate limits),
-/// handles automatic proxy/direct fallback, SHA-256 verification (GitHub asset digest
-/// and/or SHA256SUMS), path-traversal-safe ZIP staging, and pre-flight Xray smoke verification.
+/// Public GitHub Releases updater for <c>dwn64/xray-qfast</c>.
+/// Works anonymously without any token, prefers rate-limit-free <c>releases/latest</c>
+/// redirect discovery for stable releases with GitHub API fallback, supports automatic
+/// proxy/direct fallback, mandatory SHA-256 verification (GitHub asset digest or SHA256SUMS),
+/// path-traversal-safe ZIP staging, and pre-flight Xray smoke verification.
 /// </summary>
 public sealed class AppUpdateService
 {
     private static readonly string _tag = "AppUpdateService";
     private static readonly string[] ProtectedTopDirs = ["guiconfigs", "guilogs", "guitemps"];
 
-    private readonly Config _config;
+    private readonly Func<IWebProxy?, HttpClient>? _customHttpClientFactory;
     private readonly Func<IWebProxy?, HttpClient> _httpClientFactory;
     private readonly Func<bool, Task<IWebProxy?>> _proxyResolver;
     private readonly Func<string> _currentVersionProvider;
     private readonly Func<string> _stagingRootProvider;
 
     public AppUpdateService(
-        Config config,
+        Config _config,
         Func<IWebProxy?, HttpClient>? httpClientFactory = null,
         Func<bool, Task<IWebProxy?>>? proxyResolver = null,
         Func<string>? currentVersionProvider = null,
         Func<string>? stagingRootProvider = null)
     {
-        _config = config;
+        _customHttpClientFactory = httpClientFactory;
         _httpClientFactory = httpClientFactory ?? CreateDefaultHttpClient;
         _proxyResolver = proxyResolver ?? ResolveProxyAsync;
         _currentVersionProvider = currentVersionProvider ?? Utils.GetVersionInfo;
@@ -136,28 +135,11 @@ public sealed class AppUpdateService
         return null;
     }
 
-    public (string BaseUrl, string Token) ResolveEndpoint()
-    {
-        var configuredUrl = _config.CheckUpdateItem?.UpdateSourceUrl?.Trim();
-        var configuredToken = _config.CheckUpdateItem?.UpdateSourceToken?.Trim();
+    public static string DefaultReleasesWebUrl =>
+        $"{Global.GithubUrl}/{Global.CoreUrls[ECoreType.v2rayN]}/releases";
 
-        var (sidecarUrl, sidecarToken) = ReadSidecarEnv();
-
-        var rawUrl = !string.IsNullOrWhiteSpace(configuredUrl)
-            ? configuredUrl
-            : !string.IsNullOrWhiteSpace(sidecarUrl)
-                ? sidecarUrl
-                : AppUpdateDefaults.BuiltInBaseUrl;
-
-        var token = !string.IsNullOrWhiteSpace(configuredToken)
-            ? configuredToken
-            : !string.IsNullOrWhiteSpace(sidecarToken)
-                ? sidecarToken
-                : string.Empty;
-
-        rawUrl = rawUrl.Trim().TrimEnd('/');
-        return (rawUrl, token);
-    }
+    public static string DefaultReleasesApiBaseUrl =>
+        AppUpdateDefaults.BuiltInBaseUrl.Trim().TrimEnd('/');
 
     public async Task<AppUpdateCheckResult> CheckForUpdateAsync(
         bool includePreRelease = false,
@@ -173,45 +155,62 @@ public sealed class AppUpdateService
             {
                 Status = AppUpdateCheckStatus.UnsupportedPlatform,
                 CurrentVersion = currentVerStr,
-                Message = "当前平台暂不支持自动更新",
+                Message = ResUI.MsgNotSupport,
             };
         }
 
-        var (baseUrl, token) = ResolveEndpoint();
-        if (string.IsNullOrWhiteSpace(baseUrl) || !Uri.TryCreate(baseUrl, UriKind.Absolute, out _))
-        {
-            return new AppUpdateCheckResult
-            {
-                Status = AppUpdateCheckStatus.Error,
-                CurrentVersion = currentVerStr,
-                Message = "更新源地址无效，请检查设置",
-            };
-        }
+        var currentVer = SemanticVersion.ParseOrZero(currentVerStr);
+        var baseUrl = DefaultReleasesApiBaseUrl;
 
         try
         {
-            // Query /releases?per_page=10 so that if the newest tag only published a Linux server
-            // binary, Windows clients cleanly pick the newest release containing xray-qfast-win-x64.zip.
-            var listUrl = $"{baseUrl}/releases?per_page=10";
-            var (statusCode, body) = await GetStringWithFallbackAsync(listUrl, token, preferProxy, cancellationToken);
-
-            if (statusCode == HttpStatusCode.Unauthorized)
+            // For stable releases, prefer GitHub's lightweight /releases/latest redirect (zero API rate limit).
+            if (!includePreRelease)
             {
-                return new AppUpdateCheckResult
+                var redirectTag = await TryGetLatestTagViaRedirectAsync(preferProxy, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(redirectTag)
+                    && SemanticVersion.TryParse(redirectTag, out var redirectVer)
+                    && redirectVer is not null)
                 {
-                    Status = AppUpdateCheckStatus.AuthRequired,
-                    CurrentVersion = currentVerStr,
-                    Message = "GitHub 访问令牌无效或已过期，请检查或清空高级设置中的可选 GitHub Token",
-                };
+                    if (redirectVer <= currentVer)
+                    {
+                        return new AppUpdateCheckResult
+                        {
+                            Status = AppUpdateCheckStatus.UpToDate,
+                            CurrentVersion = currentVerStr,
+                            Message = string.Format(ResUI.IsLatestN, ECoreType.v2rayN, currentVer.ToStandardVersionString("v")),
+                        };
+                    }
+
+                    var tag = redirectTag.Trim();
+                    var stagedRedirect = TryLoadVerifiedStagedUpdate(tag);
+                    return new AppUpdateCheckResult
+                    {
+                        Status = AppUpdateCheckStatus.UpdateAvailable,
+                        CurrentVersion = currentVerStr,
+                        TargetVersion = redirectVer.ToStandardVersionString("v"),
+                        TagName = tag,
+                        ReleaseName = $"xray-qfast {tag}",
+                        AssetName = assetName,
+                        DownloadUrl = ResolveAssetUrl(baseUrl, tag, assetName, null),
+                        ChecksumsUrl = ResolveAssetUrl(baseUrl, tag, "SHA256SUMS", null),
+                        Staged = stagedRedirect,
+                        Message = string.Format(ResUI.MsgCheckUpdateHasNewVersion, ECoreType.v2rayN, redirectVer.ToStandardVersionString("v")),
+                    };
+                }
             }
+
+            // Pre-release lookup or fallback when /releases/latest redirect is unavailable.
+            var listUrl = $"{baseUrl}/releases?per_page=10";
+            var (statusCode, body) = await GetStringWithFallbackAsync(listUrl, preferProxy, cancellationToken);
 
             if (statusCode == HttpStatusCode.Forbidden)
             {
                 return new AppUpdateCheckResult
                 {
-                    Status = AppUpdateCheckStatus.AuthRequired,
+                    Status = AppUpdateCheckStatus.Error,
                     CurrentVersion = currentVerStr,
-                    Message = "GitHub API 请求受限 (HTTP 403，可能触发匿名速率限制)。可在高级设置中配置可选 GitHub Token 或稍后重试",
+                    Message = "GitHub API 请求受限 (HTTP 403)，请稍后重试",
                 };
             }
 
@@ -220,27 +219,17 @@ public sealed class AppUpdateService
             {
                 releases = JsonUtils.Deserialize<List<AppUpdateGitHubRelease>>(body);
             }
-            else
+            else if (!includePreRelease)
             {
-                // Fallback to /releases/latest for minimal endpoints
                 var latestUrl = $"{baseUrl}/releases/latest";
-                var (latestStatus, latestBody) = await GetStringWithFallbackAsync(latestUrl, token, preferProxy, cancellationToken);
-                if (latestStatus == HttpStatusCode.Unauthorized)
-                {
-                    return new AppUpdateCheckResult
-                    {
-                        Status = AppUpdateCheckStatus.AuthRequired,
-                        CurrentVersion = currentVerStr,
-                        Message = "GitHub 访问令牌无效或已过期，请检查或清空高级设置中的可选 GitHub Token",
-                    };
-                }
+                var (latestStatus, latestBody) = await GetStringWithFallbackAsync(latestUrl, preferProxy, cancellationToken);
                 if (latestStatus == HttpStatusCode.Forbidden)
                 {
                     return new AppUpdateCheckResult
                     {
-                        Status = AppUpdateCheckStatus.AuthRequired,
+                        Status = AppUpdateCheckStatus.Error,
                         CurrentVersion = currentVerStr,
-                        Message = "GitHub API 请求受限 (HTTP 403，可能触发匿名速率限制)。可在高级设置中配置可选 GitHub Token 或稍后重试",
+                        Message = "GitHub API 请求受限 (HTTP 403)，请稍后重试",
                     };
                 }
                 if (latestStatus == HttpStatusCode.NotFound)
@@ -249,7 +238,7 @@ public sealed class AppUpdateService
                     {
                         Status = AppUpdateCheckStatus.UpToDate,
                         CurrentVersion = currentVerStr,
-                        Message = $"当前已是最新版本 (v{currentVerStr})",
+                        Message = string.Format(ResUI.IsLatestN, ECoreType.v2rayN, currentVer.ToStandardVersionString("v")),
                     };
                 }
                 if (latestStatus != HttpStatusCode.OK || string.IsNullOrWhiteSpace(latestBody))
@@ -264,8 +253,16 @@ public sealed class AppUpdateService
                 var single = JsonUtils.Deserialize<AppUpdateGitHubRelease>(latestBody);
                 releases = single != null ? [single] : [];
             }
+            else
+            {
+                return new AppUpdateCheckResult
+                {
+                    Status = AppUpdateCheckStatus.Error,
+                    CurrentVersion = currentVerStr,
+                    Message = $"检查更新失败 (HTTP {(int)statusCode})",
+                };
+            }
 
-            var currentVer = new SemanticVersion(currentVerStr);
             AppUpdateGitHubRelease? bestRelease = null;
             AppUpdateGitHubReleaseAsset? bestAsset = null;
             SemanticVersion? bestVersion = null;
@@ -304,7 +301,7 @@ public sealed class AppUpdateService
                 {
                     Status = AppUpdateCheckStatus.UpToDate,
                     CurrentVersion = currentVerStr,
-                    Message = $"当前已是最新版本 (v{currentVerStr})",
+                    Message = string.Format(ResUI.IsLatestN, ECoreType.v2rayN, currentVer.ToStandardVersionString("v")),
                 };
             }
 
@@ -335,9 +332,7 @@ public sealed class AppUpdateService
                 ExpectedSha256 = expectedSha,
                 ChecksumsUrl = checksumsUrl,
                 Staged = staged,
-                Message = staged != null
-                    ? $"新版本 {tagName} 已下载就绪，可一键重启更新"
-                    : $"发现新版本 {tagName}",
+                Message = string.Format(ResUI.MsgCheckUpdateHasNewVersion, ECoreType.v2rayN, bestVersion.ToStandardVersionString("v")),
             };
         }
         catch (OperationCanceledException)
@@ -371,13 +366,12 @@ public sealed class AppUpdateService
             throw new InvalidOperationException("没有可下载的有效更新版本");
         }
 
-        var (_, token) = ResolveEndpoint();
         var tagName = checkResult.TagName;
         var expectedSha = checkResult.ExpectedSha256;
 
         if (string.IsNullOrWhiteSpace(expectedSha) && !string.IsNullOrWhiteSpace(checkResult.ChecksumsUrl))
         {
-            var (sumStatus, sumBody) = await GetStringWithFallbackAsync(checkResult.ChecksumsUrl, token, preferProxy, cancellationToken);
+            var (sumStatus, sumBody) = await GetStringWithFallbackAsync(checkResult.ChecksumsUrl, preferProxy, cancellationToken);
             if (sumStatus == HttpStatusCode.OK && !string.IsNullOrWhiteSpace(sumBody))
             {
                 expectedSha = ParseSha256FromSums(sumBody, checkResult.AssetName);
@@ -422,7 +416,6 @@ public sealed class AppUpdateService
 
             await DownloadFileWithFallbackAsync(
                 checkResult.DownloadUrl,
-                token,
                 preferProxy,
                 partPath,
                 checkResult.AssetSize,
@@ -440,7 +433,7 @@ public sealed class AppUpdateService
             File.Move(partPath, zipPath, true);
         }
 
-        progress?.Report(new AppUpdateDownloadProgress(checkResult.AssetSize, checkResult.AssetSize, 0, "解压并验证安装包..."));
+        progress?.Report(new AppUpdateDownloadProgress(checkResult.AssetSize, checkResult.AssetSize, 0, ResUI.MsgUnpacking));
         ExtractAndValidateZip(zipPath, extractedDir);
 
         if (runSmokeTest && OperatingSystem.IsWindows())
@@ -467,7 +460,7 @@ public sealed class AppUpdateService
         await File.WriteAllTextAsync(readyTmp, JsonUtils.Serialize(staged, true), cancellationToken);
         File.Move(readyTmp, readyPath, true);
 
-        progress?.Report(new AppUpdateDownloadProgress(checkResult.AssetSize, checkResult.AssetSize, 0, "更新包已就绪"));
+        progress?.Report(new AppUpdateDownloadProgress(checkResult.AssetSize, checkResult.AssetSize, 0, ResUI.OperationSuccess));
         return staged;
     }
 
@@ -653,6 +646,64 @@ public sealed class AppUpdateService
         return true;
     }
 
+    private async Task<string?> TryGetLatestTagViaRedirectAsync(bool preferProxy, CancellationToken cancellationToken)
+    {
+        var latestUrl = $"{DefaultReleasesWebUrl}/latest";
+        var attempts = await BuildProxyAttemptOrderAsync(preferProxy);
+
+        foreach (var proxy in attempts)
+        {
+            try
+            {
+                using var client = _customHttpClientFactory != null
+                    ? _customHttpClientFactory(proxy)
+                    : CreateNoRedirectHttpClient(proxy);
+                using var req = new HttpRequestMessage(HttpMethod.Head, latestUrl);
+                req.Headers.UserAgent.ParseAdd($"xray-qfast/{Utils.GetVersionInfo()}");
+                using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+
+                var targetUrl = resp.Headers.Location?.ToString()
+                    ?? resp.RequestMessage?.RequestUri?.ToString();
+                var tag = ExtractTagFromReleaseUrl(targetUrl);
+                if (!string.IsNullOrWhiteSpace(tag))
+                {
+                    return tag;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Logging.SaveLog($"{_tag} HEAD {latestUrl} failed: {ex.Message}");
+            }
+        }
+        return null;
+    }
+
+    public static string? ExtractTagFromReleaseUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return null;
+        }
+        var marker = "/releases/tag/";
+        var idx = url.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return null;
+        }
+        var raw = url[(idx + marker.Length)..];
+        var cut = raw.IndexOfAny(['?', '#', '/']);
+        if (cut >= 0)
+        {
+            raw = raw[..cut];
+        }
+        raw = Uri.UnescapeDataString(raw).Trim();
+        return string.IsNullOrWhiteSpace(raw) ? null : raw;
+    }
+
     private static string DetectSingleTopLevelWrapperPrefix(List<ZipArchiveEntry> entries)
     {
         string? topDir = null;
@@ -662,7 +713,6 @@ public sealed class AppUpdateService
             var slash = normalized.IndexOf('/');
             if (slash <= 0)
             {
-                // At least one file sits directly at archive root -> flat archive.
                 return string.Empty;
             }
             var candidate = normalized[..(slash + 1)];
@@ -675,7 +725,6 @@ public sealed class AppUpdateService
                 return string.Empty;
             }
         }
-        // Only strip the wrapper if the wrapper itself isn't "bin/".
         if (topDir != null && !string.Equals(topDir.TrimEnd('/'), "bin", StringComparison.OrdinalIgnoreCase))
         {
             return topDir;
@@ -717,7 +766,6 @@ public sealed class AppUpdateService
 
     private async Task<(HttpStatusCode StatusCode, string Body)> GetStringWithFallbackAsync(
         string url,
-        string token,
         bool preferProxy,
         CancellationToken cancellationToken)
     {
@@ -728,7 +776,7 @@ public sealed class AppUpdateService
             try
             {
                 using var client = _httpClientFactory(attempts[i]);
-                using var req = CreateRequest(HttpMethod.Get, url, token, isDownload: false);
+                using var req = CreateRequest(HttpMethod.Get, url, isDownload: false);
                 using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseContentRead, cancellationToken);
                 var body = await resp.Content.ReadAsStringAsync(cancellationToken);
                 return (resp.StatusCode, body);
@@ -748,7 +796,6 @@ public sealed class AppUpdateService
 
     private async Task DownloadFileWithFallbackAsync(
         string url,
-        string token,
         bool preferProxy,
         string destPath,
         long expectedSize,
@@ -765,7 +812,7 @@ public sealed class AppUpdateService
                 TryDeleteFile(destPath);
                 using var client = _httpClientFactory(attempts[i]);
                 client.Timeout = TimeSpan.FromMinutes(10);
-                using var req = CreateRequest(HttpMethod.Get, url, token, isDownload: true);
+                using var req = CreateRequest(HttpMethod.Get, url, isDownload: true);
                 using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 if (!resp.IsSuccessStatusCode)
                 {
@@ -792,7 +839,7 @@ public sealed class AppUpdateService
                     {
                         lastReportMs = nowMs;
                         var secs = Math.Max(sw.Elapsed.TotalSeconds, 0.05);
-                        progress?.Report(new AppUpdateDownloadProgress(downloaded, totalBytes, downloaded / secs, "正在下载更新..."));
+                        progress?.Report(new AppUpdateDownloadProgress(downloaded, totalBytes, downloaded / secs, ResUI.Downloading));
                     }
                 }
                 await fileStream.FlushAsync(cancellationToken);
@@ -808,7 +855,6 @@ public sealed class AppUpdateService
                 TryDeleteFile(destPath);
                 lastEx = ex;
                 Logging.SaveLog($"{_tag} Download {url} attempt {i + 1}/{attempts.Count} failed: {ex.Message}");
-                // Do not retry alternate path on explicit 401/403/404 responses.
                 if (ex is HttpRequestException hre && (hre.Message.Contains("401") || hre.Message.Contains("403") || hre.Message.Contains("404")))
                 {
                     throw;
@@ -841,7 +887,7 @@ public sealed class AppUpdateService
         return list;
     }
 
-    private static HttpRequestMessage CreateRequest(HttpMethod method, string url, string token, bool isDownload)
+    private static HttpRequestMessage CreateRequest(HttpMethod method, string url, bool isDownload)
     {
         var req = new HttpRequestMessage(method, url);
         req.Headers.UserAgent.ParseAdd($"xray-qfast/{Utils.GetVersionInfo()}");
@@ -855,10 +901,6 @@ public sealed class AppUpdateService
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*"));
             req.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
-        }
-        if (!string.IsNullOrWhiteSpace(token))
-        {
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         }
         return req;
     }
@@ -876,6 +918,21 @@ public sealed class AppUpdateService
         return new HttpClient(handler, disposeHandler: true)
         {
             Timeout = TimeSpan.FromSeconds(25),
+        };
+    }
+
+    private static HttpClient CreateNoRedirectHttpClient(IWebProxy? webProxy)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            AllowAutoRedirect = false,
+            UseProxy = webProxy != null,
+            Proxy = webProxy,
+        };
+        return new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(15),
         };
     }
 
@@ -934,61 +991,6 @@ public sealed class AppUpdateService
         await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
         var hash = await SHA256.HashDataAsync(stream, cancellationToken);
         return Convert.ToHexString(hash).ToLowerInvariant();
-    }
-
-    private static (string? Url, string? Token) ReadSidecarEnv()
-    {
-        var candidates = new[]
-        {
-            Utils.GetConfigPath("updater.env"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "xray-qfast", "updater.env"),
-        };
-
-        foreach (var path in candidates)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-                {
-                    continue;
-                }
-                string? url = null;
-                string? token = null;
-                foreach (var rawLine in File.ReadAllLines(path))
-                {
-                    var line = rawLine.Trim();
-                    if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
-                    {
-                        continue;
-                    }
-                    var eq = line.IndexOf('=');
-                    if (eq <= 0)
-                    {
-                        continue;
-                    }
-                    var key = line[..eq].Trim();
-                    var val = line[(eq + 1)..].Trim().Trim('"', '\'');
-                    if (string.Equals(key, "UPDATE_BASE_URL", StringComparison.OrdinalIgnoreCase))
-                    {
-                        url = val;
-                    }
-                    else if (string.Equals(key, "UPDATE_TOKEN", StringComparison.OrdinalIgnoreCase)
-                             || string.Equals(key, "GITHUB_TOKEN", StringComparison.OrdinalIgnoreCase))
-                    {
-                        token = val;
-                    }
-                }
-                if (!string.IsNullOrWhiteSpace(url) || !string.IsNullOrWhiteSpace(token))
-                {
-                    return (url, token);
-                }
-            }
-            catch
-            {
-                // Ignore unreadable sidecar env files
-            }
-        }
-        return (null, null);
     }
 
     private static string SanitizePathSegment(string raw)

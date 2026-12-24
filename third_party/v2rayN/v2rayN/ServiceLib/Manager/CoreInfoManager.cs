@@ -60,12 +60,19 @@ public sealed class CoreInfoManager
     {
         var lst = new List<ECoreType>();
 
-        // xray-qfast client + custom QFast Xray are updated atomically via AppUpdateManager (GitHub Releases),
-        // never via upstream GitHub 2dust/v2rayN or XTLS/Xray-core.
         if (RuntimeInformation.ProcessArchitecture != Architecture.X86)
         {
+            if (IsCheckUpdateSupported(ECoreType.v2rayN))
+            {
+                lst.Add(ECoreType.v2rayN);
+            }
+
             if (!(Utils.IsWindows() && Environment.OSVersion.Version.Major < 10))
             {
+                if (IsCheckUpdateSupported(ECoreType.Xray))
+                {
+                    lst.Add(ECoreType.Xray);
+                }
                 lst.Add(ECoreType.mihomo);
                 lst.Add(ECoreType.sing_box);
             }
@@ -78,10 +85,45 @@ public sealed class CoreInfoManager
     {
         return type switch
         {
+            ECoreType.v2rayN => !Utils.IsPackagedInstall()
+                && !string.IsNullOrEmpty(GetPlatformDownloadUrl(ECoreType.v2rayN)),
+            ECoreType.Xray => !string.IsNullOrEmpty(GetPlatformDownloadUrl(ECoreType.Xray)),
             ECoreType.mihomo => true,
             ECoreType.sing_box => true,
             _ => false,
         };
+    }
+
+    private string? GetPlatformDownloadUrl(ECoreType type)
+    {
+        var coreInfo = GetCoreInfo(type);
+        if (coreInfo == null)
+        {
+            return null;
+        }
+        if (Utils.IsWindows())
+        {
+            return RuntimeInformation.ProcessArchitecture switch
+            {
+                Architecture.Arm64 => coreInfo.DownloadUrlWinArm64,
+                Architecture.X64 => coreInfo.DownloadUrlWin64,
+                _ => null,
+            };
+        }
+        if (Utils.IsLinux())
+        {
+            return coreInfo.GetLinuxDownloadUrl(RuntimeInformation.ProcessArchitecture);
+        }
+        if (Utils.IsMacOS())
+        {
+            return RuntimeInformation.ProcessArchitecture switch
+            {
+                Architecture.Arm64 => coreInfo.DownloadUrlOSXArm64,
+                Architecture.X64 => coreInfo.DownloadUrlOSX64,
+                _ => null,
+            };
+        }
+        return null;
     }
 
     public bool GetCheckPreRelease(ECoreType type, bool preRelease)
@@ -109,12 +151,7 @@ public sealed class CoreInfoManager
                     Url = GetCoreUrl(ECoreType.v2rayN),
                     ReleaseApiUrl = urlN.Replace(Global.GithubUrl, Global.GithubApiUrl),
                     GitInfoRefsUrl = GetGitInfoRefsUrl(ECoreType.v2rayN),
-                    DownloadUrlWin64 = urlN + "/download/{0}/v2rayN-windows-64.zip",
-                    DownloadUrlWinArm64 = urlN + "/download/{0}/v2rayN-windows-arm64.zip",
-                    DownloadUrlLinux64 = urlN + "/download/{0}/v2rayN-linux-64.zip",
-                    DownloadUrlLinuxArm64 = urlN + "/download/{0}/v2rayN-linux-arm64.zip",
-                    DownloadUrlOSX64 = urlN + "/download/{0}/v2rayN-macos-64.zip",
-                    DownloadUrlOSXArm64 = urlN + "/download/{0}/v2rayN-macos-arm64.zip",
+                    DownloadUrlWin64 = urlN + "/download/{0}/xray-qfast-win-x64.zip",
                 },
 
                 new CoreInfo
@@ -153,14 +190,10 @@ public sealed class CoreInfoManager
                     Url = GetCoreUrl(ECoreType.Xray),
                     ReleaseApiUrl = urlXray.Replace(Global.GithubUrl, Global.GithubApiUrl),
                     GitInfoRefsUrl = GetGitInfoRefsUrl(ECoreType.Xray),
-                    DownloadUrlWin64 = urlXray + "/download/{0}/Xray-windows-64.zip",
-                    DownloadUrlWinArm64 = urlXray + "/download/{0}/Xray-windows-arm64-v8a.zip",
-                    DownloadUrlLinux64 = urlXray + "/download/{0}/Xray-linux-64.zip",
-                    DownloadUrlLinuxArm64 = urlXray + "/download/{0}/Xray-linux-arm64-v8a.zip",
-                    DownloadUrlLinuxRiscV64 = urlXray + "/download/{0}/Xray-linux-riscv64.zip",
-                    DownloadUrlLinuxLoong64 = urlXray + "/download/{0}/Xray-linux-loong64.zip",
-                    DownloadUrlOSX64 = urlXray + "/download/{0}/Xray-macos-64.zip",
-                    DownloadUrlOSXArm64 = urlXray + "/download/{0}/Xray-macos-arm64-v8a.zip",
+                    DownloadUrlWin64 = urlXray + "/download/{0}/xray-qfast-windows-amd64.exe",
+                    DownloadUrlWinArm64 = urlXray + "/download/{0}/xray-qfast-windows-arm64.exe",
+                    DownloadUrlLinux64 = urlXray + "/download/{0}/xray-qfast-linux-amd64",
+                    DownloadUrlLinuxArm64 = urlXray + "/download/{0}/xray-qfast-linux-arm64",
                     Match = "Xray",
                     VersionArg = "-version",
                     Environment = new Dictionary<string, string?>()

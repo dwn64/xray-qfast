@@ -229,6 +229,27 @@ public partial class UpdateService(DownloadService downloadService, Config confi
     [GeneratedRegex(@"v?(?<version>\d+\.\d+\.\d+(?:-[0-9a-zA-Z.-]+)?(?:\+[0-9a-zA-Z.-]+)?)", RegexOptions.IgnoreCase)]
     private static partial Regex SemVerRegex();
 
+    [GeneratedRegex(@"xray-qfast-v?(?<version>\d+\.\d+\.\d+(?:-[0-9a-zA-Z.-]+)?)", RegexOptions.IgnoreCase)]
+    private static partial Regex XrayQfastBuildStampRegex();
+
+    [GeneratedRegex(@"-(?:[0-9a-f]{7,40}|unknown)(?:-dirty)?$", RegexOptions.IgnoreCase)]
+    private static partial Regex BuildShaSuffixRegex();
+
+    public static SemanticVersion ParseXrayQfastVersion(string? versionOutput)
+    {
+        if (string.IsNullOrWhiteSpace(versionOutput))
+        {
+            return SemanticVersion.Zero;
+        }
+        var match = XrayQfastBuildStampRegex().Match(versionOutput);
+        if (!match.Success)
+        {
+            return SemanticVersion.Zero;
+        }
+        var cleaned = BuildShaSuffixRegex().Replace(match.Groups["version"].Value, string.Empty);
+        return SemanticVersion.ParseOrZero(cleaned);
+    }
+
     private async Task<SemanticVersion> GetCoreVersion(ECoreType type, CancellationToken cancellationToken = default)
     {
         try
@@ -254,6 +275,10 @@ public partial class UpdateService(DownloadService downloadService, Config confi
 
             var result = await Utils.GetCliWrapOutput(filePath, coreInfo.VersionArg, cancellationToken);
             var echo = result ?? "";
+            if (type == ECoreType.Xray)
+            {
+                return ParseXrayQfastVersion(echo);
+            }
             var version = SemVerRegex().Match(echo).Groups["version"].Value;
             return SemanticVersion.ParseOrZero(version);
         }
@@ -334,8 +359,10 @@ public partial class UpdateService(DownloadService downloadService, Config confi
                 _ => null,
             };
 
-            //Check for avalonia desktop windows version
+            //Check for avalonia desktop windows version (only applies to upstream v2rayN zip names)
+            var isXrayQfastZip = url?.Contains("xray-qfast-", StringComparison.OrdinalIgnoreCase) == true;
             if (coreInfo?.CoreType == ECoreType.v2rayN
+                && !isXrayQfastZip
                 && File.Exists(Path.Combine(Utils.GetBaseDirectory(), "libHarfBuzzSharp.dll")))
             {
                 url = url?.Replace(".zip", "-desktop.zip");
@@ -365,7 +392,10 @@ public partial class UpdateService(DownloadService downloadService, Config confi
         }
 
 #if V2RAYN_IS_AOT
-        url = url?.Replace(".zip", "-aot.zip");
+        if (url?.Contains("xray-qfast-", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            url = url?.Replace(".zip", "-aot.zip");
+        }
 #endif
 
         return url;

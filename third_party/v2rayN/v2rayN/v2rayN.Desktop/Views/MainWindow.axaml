@@ -111,9 +111,7 @@
                     x:Name="btnNewUpdate"
                     Margin="{StaticResource MarginLr8}"
                     HorizontalAlignment="Left"
-                    Classes="Primary"
-                    Theme="{DynamicResource SolidButton}"
-                    Content="{Binding NewUpdateButtonText}"
+                    Content="{x:Static resx:ResUI.menuNewUpdate}"
                     IsVisible="False" />
             </DockPanel>
 

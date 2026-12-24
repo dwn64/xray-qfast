@@ -13,21 +13,6 @@ public class TaskManager
         _updateFunc = updateFunc;
 
         Task.Run(ScheduledTasks);
-        Task.Run(StartupSilentAppUpdateCheckAsync);
-    }
-
-    private async Task StartupSilentAppUpdateCheckAsync()
-    {
-        try
-        {
-            // Give the core and network stack a brief moment to settle after startup before checking GitHub Releases updates.
-            await Task.Delay(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-            await UpdateTaskRunCheckUpdate().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            Logging.SaveLog("ScheduledTasks - StartupSilentAppUpdateCheckAsync", ex);
-        }
     }
 
     private async Task ScheduledTasks()
@@ -83,8 +68,8 @@ public class TaskManager
                 }
             }
 
-            //Execute once 6 hours: silent xray-qfast auto-update check + pre-download
-            if (numOfExecuted % 360 == 0)
+            //Execute once 24 hour (disabled by default unless EnableAutoCheckUpdate is explicitly enabled)
+            if (numOfExecuted % 1440 == 1 && _config.CheckUpdateItem?.EnableAutoCheckUpdate == true)
             {
                 try
                 {
@@ -147,7 +132,26 @@ public class TaskManager
 
     private async Task UpdateTaskRunCheckUpdate()
     {
-        Logging.SaveLog("Execute silent xray-qfast auto-update check");
-        await AppUpdateManager.Instance.CheckInBackgroundAsync(_config).ConfigureAwait(false);
+        if (_config.CheckUpdateItem?.EnableAutoCheckUpdate != true)
+        {
+            return;
+        }
+
+        Logging.SaveLog("Execute check update");
+
+        using var downloadService = await DownloadService.CreateDownloadServiceWithCheck(_config.CheckUpdateItem.UpdateViaProxy);
+        var updateService = new UpdateService(downloadService, _config, async (success, msg) => await Task.CompletedTask);
+
+        var msgs = await updateService.CheckHasUpdateOnlyAll();
+        foreach (var msg in msgs)
+        {
+            await _updateFunc?.Invoke(false, msg);
+        }
+
+        if (msgs.Count > 0)
+        {
+            NoticeManager.Instance.Enqueue(string.Join("\n", msgs));
+            AppEvents.HasUpdateNotified.Publish(true);
+        }
     }
 }

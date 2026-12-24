@@ -237,11 +237,7 @@ public class WebDavItem
 public class CheckUpdateItem
 {
     public bool UpdateViaProxy { get; set; } = true;
-    public bool AutoCheckUpdate { get; set; } = true;
-    public bool AutoDownloadUpdate { get; set; } = true;
-    public string? UpdateSourceUrl { get; set; }
-    public string? UpdateSourceToken { get; set; }
-    public string? IgnoredAppVersion { get; set; }
+    public bool EnableAutoCheckUpdate { get; set; } = false;
     public List<string>? SelectedCoreTypes { get; set; }
     public List<string>? CheckPreReleaseCoreTypes { get; set; }
 }

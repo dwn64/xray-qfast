@@ -87,7 +87,6 @@ public partial class MainWindow : WindowBase<MainWindowViewModel>
             this.BindCommand(ViewModel, vm => vm.ReloadCmd, v => v.menuReload).DisposeWith(disposables);
             this.OneWayBind(ViewModel, vm => vm.BlReloadEnabled, v => v.menuReload.IsEnabled).DisposeWith(disposables);
             this.OneWayBind(ViewModel, vm => vm.BlNewUpdate, v => v.btnNewUpdate.IsVisible).DisposeWith(disposables);
-            this.OneWayBind(ViewModel, vm => vm.NewUpdateButtonText, v => v.btnNewUpdate.Content).DisposeWith(disposables);
 
             this.OneWayBind(ViewModel, vm => vm.StatusBarViewModel, v => v.contentStatusBarView.Content).DisposeWith(disposables);
 
@@ -297,13 +296,9 @@ public partial class MainWindow : WindowBase<MainWindowViewModel>
     {
         _checkUpdateView ??= new CheckUpdateView();
         _checkUpdateView.ViewModel = ViewModel?.CheckUpdateViewModel;
-        ViewModel?.CheckUpdateViewModel?.OnDialogOpened();
         DialogHost.Show(_checkUpdateView);
 
-        if (!AppUpdateManager.Instance.CurrentState.HasActionableUpdate)
-        {
-            AppEvents.HasUpdateNotified.Publish(false);
-        }
+        AppEvents.HasUpdateNotified.Publish(false);
     }
 
     private void MenuBackupAndRestore_Click(object? sender, RoutedEventArgs e)

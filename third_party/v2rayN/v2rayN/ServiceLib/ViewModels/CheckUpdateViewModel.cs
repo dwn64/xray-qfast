@@ -5,6 +5,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
     private const string _geo = "GeoFiles";
     private readonly ECoreType _v2rayN = ECoreType.v2rayN;
     private List<CheckUpdateModel> _lstUpdated = [];
+    private StagedAppUpdate? _stagedAppUpdate;
     private static readonly string _tag = "CheckUpdateViewModel";
 
     public EventChannel<RxVoid> ReloadRequested { get; } = new();
@@ -13,66 +14,12 @@ public partial class CheckUpdateViewModel : MyReactiveObject
     public ReactiveCommand<RxVoid, RxVoid> CheckUpdateCmd { get; }
     public ReactiveCommand<RxVoid, RxVoid> CheckOnlyCmd { get; }
 
-    public ReactiveCommand<RxVoid, RxVoid> CheckAppUpdateCmd { get; }
-    public ReactiveCommand<RxVoid, RxVoid> ApplyOrDownloadAppUpdateCmd { get; }
-    public ReactiveCommand<RxVoid, RxVoid> IgnoreAppUpdateCmd { get; }
-    public ReactiveCommand<RxVoid, RxVoid> SaveUpdateSourceCmd { get; }
-
     [Reactive] public partial bool EnableUpdateViaProxy { get; set; }
-    [Reactive] public partial bool EnableAutoCheckUpdate { get; set; }
-    [Reactive] public partial bool EnableAutoDownloadUpdate { get; set; }
-    [Reactive] public partial string UpdateSourceUrl { get; set; }
-    [Reactive] public partial string UpdateSourceToken { get; set; }
-    [Reactive] public partial bool IsUpdateSourceExpanded { get; set; }
-
-    [Reactive] public partial string AppCurrentVersionText { get; set; }
-    [Reactive] public partial string AppUpdateStatusText { get; set; }
-    [Reactive] public partial string AppUpdateDetailText { get; set; }
-    [Reactive] public partial string AppReleaseNotes { get; set; }
-    [Reactive] public partial bool ShowReleaseNotes { get; set; }
-    [Reactive] public partial bool ShowDownloadProgress { get; set; }
-    [Reactive] public partial bool IsProgressIndeterminate { get; set; }
-    [Reactive] public partial double DownloadPercent { get; set; }
-    [Reactive] public partial bool CanCheckAppUpdate { get; set; }
-    [Reactive] public partial bool CanApplyOrDownload { get; set; }
-    [Reactive] public partial string PrimaryActionText { get; set; }
-    [Reactive] public partial bool CanIgnoreUpdate { get; set; }
 
     public CheckUpdateViewModel()
     {
         _config = ConfigTextHandler.Config;
         _config.CheckUpdateItem ??= new();
-
-        AppCurrentVersionText = $"当前版本：v{Utils.GetVersionInfo()}";
-        AppUpdateStatusText = "自动更新已就绪（点击“检查更新”查看最新版本）";
-        AppUpdateDetailText = string.Empty;
-        AppReleaseNotes = string.Empty;
-        PrimaryActionText = "下载并更新";
-        CanCheckAppUpdate = true;
-
-        CheckAppUpdateCmd = ReactiveCommand.CreateFromTask(CheckAppUpdateAsync);
-        CheckAppUpdateCmd.ThrownExceptions.Subscribe(ex =>
-        {
-            Logging.SaveLog(_tag, ex);
-            AppUpdateStatusText = $"检查更新失败：{ex.Message}";
-        });
-
-        ApplyOrDownloadAppUpdateCmd = ReactiveCommand.CreateFromTask(ApplyOrDownloadAppUpdateAsync);
-        ApplyOrDownloadAppUpdateCmd.ThrownExceptions.Subscribe(ex =>
-        {
-            Logging.SaveLog(_tag, ex);
-            AppUpdateStatusText = $"更新失败：{ex.Message}";
-        });
-
-        IgnoreAppUpdateCmd = ReactiveCommand.CreateFromTask(IgnoreAppUpdateAsync);
-        IgnoreAppUpdateCmd.ThrownExceptions.Subscribe(ex => Logging.SaveLog(_tag, ex));
-
-        SaveUpdateSourceCmd = ReactiveCommand.CreateFromTask(SaveUpdateSourceAndCheckAsync);
-        SaveUpdateSourceCmd.ThrownExceptions.Subscribe(ex =>
-        {
-            Logging.SaveLog(_tag, ex);
-            AppUpdateStatusText = $"保存更新源失败：{ex.Message}";
-        });
 
         CheckUpdateCmd = ReactiveCommand.CreateFromTask(CheckUpdate);
         CheckUpdateCmd.ThrownExceptions.Subscribe(ex =>
@@ -89,138 +36,16 @@ public partial class CheckUpdateViewModel : MyReactiveObject
         });
 
         EnableUpdateViaProxy = _config.CheckUpdateItem.UpdateViaProxy;
-        EnableAutoCheckUpdate = _config.CheckUpdateItem.AutoCheckUpdate;
-        EnableAutoDownloadUpdate = _config.CheckUpdateItem.AutoDownloadUpdate;
-        UpdateSourceUrl = _config.CheckUpdateItem.UpdateSourceUrl ?? string.Empty;
-        UpdateSourceToken = _config.CheckUpdateItem.UpdateSourceToken ?? string.Empty;
 
         this.WhenAnyValue(x => x.EnableUpdateViaProxy)
-            .Subscribe(c => _ = OnUpdatePrefsChangedAsync());
-
-        this.WhenAnyValue(x => x.EnableAutoCheckUpdate)
-            .Subscribe(c => _ = OnUpdatePrefsChangedAsync());
-
-        this.WhenAnyValue(x => x.EnableAutoDownloadUpdate)
-            .Subscribe(c => _ = OnUpdatePrefsChangedAsync());
+            .Subscribe(c => _ = OnUpdateViaProxyChanged());
 
         AppEvents.HasUpdateNotified
          .AsObservable()
          .ObserveOn(RxSchedulers.MainThreadScheduler)
          .Subscribe(bl => RefreshCheckUpdateItems(bl));
 
-        AppUpdateManager.Instance.StateChanged += state =>
-        {
-            RxSchedulers.MainThreadScheduler.Schedule(() => ApplyAppUpdateState(state));
-        };
-        ApplyAppUpdateState(AppUpdateManager.Instance.CurrentState);
-
         RefreshCheckUpdateItems(true);
-    }
-
-    public void OnDialogOpened()
-    {
-        var current = AppUpdateManager.Instance.CurrentState;
-        ApplyAppUpdateState(current);
-        if (current.Kind is AppUpdateStateKind.Idle or AppUpdateStateKind.Error)
-        {
-            _ = CheckAppUpdateAsync();
-        }
-    }
-
-    private void ApplyAppUpdateState(AppUpdateState state)
-    {
-        AppCurrentVersionText = $"当前版本：v{state.CurrentVersion}";
-        AppUpdateStatusText = string.IsNullOrWhiteSpace(state.StatusMessage)
-            ? "自动更新已就绪（后台会自动检查并校验新版本）"
-            : state.StatusMessage;
-        AppUpdateDetailText = state.DownloadDetail;
-
-        var notes = state.Staged?.ReleaseNotes ?? state.CheckResult?.ReleaseNotes ?? string.Empty;
-        AppReleaseNotes = notes.Trim();
-        ShowReleaseNotes = !string.IsNullOrWhiteSpace(AppReleaseNotes)
-            && state.Kind is AppUpdateStateKind.UpdateAvailable or AppUpdateStateKind.Downloading or AppUpdateStateKind.ReadyToInstall or AppUpdateStateKind.Applying;
-
-        ShowDownloadProgress = state.Kind is AppUpdateStateKind.Checking or AppUpdateStateKind.Downloading or AppUpdateStateKind.Applying;
-        IsProgressIndeterminate = state.Kind is AppUpdateStateKind.Checking or AppUpdateStateKind.Applying
-            || (state.Kind == AppUpdateStateKind.Downloading && state.DownloadPercent <= 0);
-        DownloadPercent = state.DownloadPercent;
-
-        var busy = state.Kind is AppUpdateStateKind.Checking or AppUpdateStateKind.Downloading or AppUpdateStateKind.Applying;
-        CanCheckAppUpdate = !busy;
-        CanApplyOrDownload = state.Kind is AppUpdateStateKind.ReadyToInstall or AppUpdateStateKind.UpdateAvailable;
-        CanIgnoreUpdate = state.Kind is AppUpdateStateKind.ReadyToInstall or AppUpdateStateKind.UpdateAvailable;
-
-        PrimaryActionText = state.Kind switch
-        {
-            AppUpdateStateKind.ReadyToInstall when state.Staged != null => $"立即重启更新 ({state.Staged.TagName})",
-            AppUpdateStateKind.ReadyToInstall => "立即重启更新",
-            AppUpdateStateKind.UpdateAvailable when state.CheckResult?.TagName != null => $"下载并更新 ({state.CheckResult.TagName})",
-            _ => "下载并更新",
-        };
-
-        if (state.Kind == AppUpdateStateKind.AuthRequired)
-        {
-            IsUpdateSourceExpanded = true;
-        }
-    }
-
-    private async Task PersistUpdateSourceAsync()
-    {
-        _config.CheckUpdateItem ??= new();
-        var changed = false;
-
-        var trimmedUrl = (UpdateSourceUrl ?? string.Empty).Trim();
-        var trimmedToken = (UpdateSourceToken ?? string.Empty).Trim();
-
-        if (!string.Equals(_config.CheckUpdateItem.UpdateSourceUrl ?? string.Empty, trimmedUrl, StringComparison.Ordinal))
-        {
-            _config.CheckUpdateItem.UpdateSourceUrl = trimmedUrl;
-            changed = true;
-        }
-        if (!string.Equals(_config.CheckUpdateItem.UpdateSourceToken ?? string.Empty, trimmedToken, StringComparison.Ordinal))
-        {
-            _config.CheckUpdateItem.UpdateSourceToken = trimmedToken;
-            changed = true;
-        }
-
-        if (changed)
-        {
-            await ConfigTextHandler.SaveConfig();
-        }
-    }
-
-    private async Task CheckAppUpdateAsync()
-    {
-        await PersistUpdateSourceAsync();
-        await AppUpdateManager.Instance.CheckManualAsync(_config, autoStageIfAvailable: EnableAutoDownloadUpdate);
-    }
-
-    private async Task ApplyOrDownloadAppUpdateAsync()
-    {
-        await PersistUpdateSourceAsync();
-        var state = AppUpdateManager.Instance.CurrentState;
-        if (state.Kind == AppUpdateStateKind.ReadyToInstall && state.Staged != null)
-        {
-            await AppUpdateManager.Instance.ApplyReadyUpdateAndRestartAsync(_config);
-            return;
-        }
-
-        var downloaded = await AppUpdateManager.Instance.DownloadAndStageAsync(_config);
-        if (downloaded.Kind == AppUpdateStateKind.ReadyToInstall && downloaded.Staged != null)
-        {
-            await AppUpdateManager.Instance.ApplyReadyUpdateAndRestartAsync(_config);
-        }
-    }
-
-    private async Task IgnoreAppUpdateAsync()
-    {
-        await AppUpdateManager.Instance.IgnoreAvailableUpdateAsync(_config);
-    }
-
-    private async Task SaveUpdateSourceAndCheckAsync()
-    {
-        await PersistUpdateSourceAsync();
-        await AppUpdateManager.Instance.CheckManualAsync(_config, autoStageIfAvailable: EnableAutoDownloadUpdate);
     }
 
     private void RefreshCheckUpdateItems(bool hasUpdate)
@@ -255,7 +80,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
         }
 
         AppManager.Instance.LastCheckUpdateResults.TryGetValue(coreType, out var lastResult);
-        var defaultSelected = CoreInfoManager.Instance.CoreExecExists(coreType);
+        var defaultSelected = coreType == _v2rayN || CoreInfoManager.Instance.CoreExecExists(coreType);
         return new()
         {
             IsSelected = _config.CheckUpdateItem.SelectedCoreTypes?.Contains(coreType.ToString()) ?? defaultSelected,
@@ -280,18 +105,13 @@ public partial class CheckUpdateViewModel : MyReactiveObject
         };
     }
 
-    private async Task OnUpdatePrefsChangedAsync()
+    private async Task OnUpdateViaProxyChanged()
     {
-        _config.CheckUpdateItem ??= new();
-        if (_config.CheckUpdateItem.UpdateViaProxy == EnableUpdateViaProxy
-            && _config.CheckUpdateItem.AutoCheckUpdate == EnableAutoCheckUpdate
-            && _config.CheckUpdateItem.AutoDownloadUpdate == EnableAutoDownloadUpdate)
+        if (_config.CheckUpdateItem.UpdateViaProxy == EnableUpdateViaProxy)
         {
             return;
         }
         _config.CheckUpdateItem.UpdateViaProxy = EnableUpdateViaProxy;
-        _config.CheckUpdateItem.AutoCheckUpdate = EnableAutoCheckUpdate;
-        _config.CheckUpdateItem.AutoDownloadUpdate = EnableAutoDownloadUpdate;
         await SaveSelectedCoreTypes();
     }
 
@@ -334,9 +154,15 @@ public partial class CheckUpdateViewModel : MyReactiveObject
 
             await UpdateView(item.CoreType, "...");
 
-            if (item.IsGeoFile || item.CoreType == null)
+            if (item.IsGeoFile)
             {
                 await UpdateView(item.CoreType, ResUI.menuCheckOnly + $" ({ResUI.MsgNotSupport})");
+                continue;
+            }
+
+            if (item.CoreType == null)
+            {
+                await UpdateView(item.CoreType, ResUI.MsgNotSupport);
                 continue;
             }
 
@@ -356,6 +182,7 @@ public partial class CheckUpdateViewModel : MyReactiveObject
 
     private async Task CheckUpdateTask()
     {
+        _stagedAppUpdate = null;
         _lstUpdated.Clear();
         _lstUpdated = CheckUpdateModels
             .Where(x => x.IsSelected == true)
@@ -383,7 +210,13 @@ public partial class CheckUpdateViewModel : MyReactiveObject
             }
             else if (item.CoreType == _v2rayN)
             {
-                await UpdateView(_v2rayN, "请使用上方 xray-qfast 客户端自动更新");
+                if (Utils.IsPackagedInstall())
+                {
+                    await UpdateView(_v2rayN, ResUI.MsgNotSupport);
+                    UpdatedPlusPlus(_v2rayN, "");
+                    continue;
+                }
+                await CheckUpdateN(item.IsCheckPreRelease);
             }
             else if (item.CoreType.HasValue)
             {
@@ -415,12 +248,49 @@ public partial class CheckUpdateViewModel : MyReactiveObject
             await UpdateView(null, msg);
             if (success)
             {
-                UpdatedPlusPlus(null, "");
+                UpdatedPlusPlus(null, "geo");
             }
         }
         using var downloadService = await DownloadService.CreateDownloadServiceWithCheck(EnableUpdateViaProxy);
         await new UpdateService(downloadService, _config, _updateUI).UpdateGeoFileAll()
             .ContinueWith(t => UpdatedPlusPlus(null, ""));
+    }
+
+    private async Task CheckUpdateN(bool preRelease)
+    {
+        try
+        {
+            await UpdateView(_v2rayN, string.Format(ResUI.MsgStartUpdating, _v2rayN));
+            var svc = new AppUpdateService(_config);
+            var check = await svc.CheckForUpdateAsync(includePreRelease: preRelease, preferProxy: EnableUpdateViaProxy);
+            if (check.Status != AppUpdateCheckStatus.UpdateAvailable)
+            {
+                await UpdateView(_v2rayN, check.Message);
+                UpdatedPlusPlus(_v2rayN, "");
+                return;
+            }
+
+            await UpdateView(_v2rayN, check.Message);
+
+            var progress = new Progress<AppUpdateDownloadProgress>(p =>
+            {
+                var status = p.TotalBytes > 0 && p.BytesPerSecond > 0
+                    ? $"{Utils.HumanFy((long)p.BytesPerSecond / 1024)}/s | {Utils.HumanFy(p.BytesDownloaded / 1024)}/{Utils.HumanFy(p.TotalBytes / 1024)}"
+                    : p.Phase;
+                _ = UpdateView(_v2rayN, status);
+            });
+
+            var staged = check.Staged ?? await svc.DownloadAndStageUpdateAsync(check, EnableUpdateViaProxy, progress, runSmokeTest: true);
+            _stagedAppUpdate = staged;
+            await UpdateView(_v2rayN, ResUI.OperationSuccess);
+            UpdatedPlusPlus(_v2rayN, staged.ExtractedDir);
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+            await UpdateView(_v2rayN, ex.Message);
+            UpdatedPlusPlus(_v2rayN, "");
+        }
     }
 
     private async Task CheckUpdateCore(CheckUpdateModel model, bool preRelease)
@@ -447,9 +317,31 @@ public partial class CheckUpdateViewModel : MyReactiveObject
     {
         if (_lstUpdated.Count > 0 && _lstUpdated.Count(x => x.IsFinished == true) == _lstUpdated.Count)
         {
+            var hasStagedAppUpdate = _stagedAppUpdate != null;
+            var hasCoreUpdate = _lstUpdated.Any(x => !x.IsGeoFile && x.CoreType != _v2rayN && !x.FileName.IsNullOrEmpty());
+            var hasGeoUpdate = _lstUpdated.Any(x => x.IsGeoFile && !x.FileName.IsNullOrEmpty());
+
+            if (!hasStagedAppUpdate && !hasCoreUpdate && !hasGeoUpdate)
+            {
+                return;
+            }
+
             await UpdateFinishedSub(false);
             await Task.Delay(1200);
-            await UpgradeCore();
+            if (hasCoreUpdate)
+            {
+                await UpgradeCore();
+            }
+
+            if (hasStagedAppUpdate)
+            {
+                await Task.Delay(500);
+                if (await UpgradeN())
+                {
+                    return;
+                }
+            }
+
             await Task.Delay(500);
             await UpdateFinishedSub(true);
         }
@@ -476,11 +368,30 @@ public partial class CheckUpdateViewModel : MyReactiveObject
         }
     }
 
+    private async Task<bool> UpgradeN()
+    {
+        try
+        {
+            var staged = _stagedAppUpdate;
+            if (staged == null)
+            {
+                return false;
+            }
+            return await AppUpdateManager.Instance.ApplyStagedUpdateAndRestartAsync(staged);
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog(_tag, ex);
+            await UpdateView(_v2rayN, ex.Message);
+            return false;
+        }
+    }
+
     private async Task UpgradeCore()
     {
         foreach (var item in _lstUpdated)
         {
-            if (item.FileName.IsNullOrEmpty() || item.IsGeoFile)
+            if (item.FileName.IsNullOrEmpty() || item.IsGeoFile || item.CoreType == _v2rayN)
             {
                 continue;
             }
@@ -511,9 +422,27 @@ public partial class CheckUpdateViewModel : MyReactiveObject
             {
                 FileUtils.DecompressFile(fileName, toPath, coreTypeStr);
             }
-            else
+            else if (fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             {
                 FileUtils.ZipExtractToFile(fileName, toPath, "geo");
+            }
+            else
+            {
+                // Raw single-file executable (e.g. xray-qfast-windows-amd64.exe / xray-qfast-linux-amd64)
+                if (!IsValidStandaloneExecutable(fileName))
+                {
+                    await UpdateView(item.CoreType, "下载的核心文件无效，已取消替换");
+                    if (File.Exists(fileName))
+                    {
+                        File.Delete(fileName);
+                    }
+                    continue;
+                }
+                Directory.CreateDirectory(toPath);
+                var exeBase = CoreInfoManager.Instance.GetCoreInfo(item.CoreType ?? ECoreType.Xray)?.CoreExes?.FirstOrDefault()
+                    ?? coreTypeStr.ToLowerInvariant();
+                var destPath = Path.Combine(toPath, Utils.GetExeName(exeBase));
+                File.Copy(fileName, destPath, true);
             }
 
             if (Utils.IsNonWindows())
@@ -532,6 +461,30 @@ public partial class CheckUpdateViewModel : MyReactiveObject
                 File.Delete(fileName);
             }
         }
+    }
+
+    private static bool IsValidStandaloneExecutable(string filePath)
+    {
+        var info = new FileInfo(filePath);
+        if (!info.Exists || info.Length < 256)
+        {
+            return false;
+        }
+        Span<byte> header = stackalloc byte[4];
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (fs.Read(header) < 4)
+        {
+            return false;
+        }
+        if (Utils.IsWindows())
+        {
+            return header[0] == (byte)'M' && header[1] == (byte)'Z';
+        }
+        if (Utils.IsLinux())
+        {
+            return header[0] == 0x7F && header[1] == (byte)'E' && header[2] == (byte)'L' && header[3] == (byte)'F';
+        }
+        return true;
     }
 
     private async Task UpdateView(ECoreType? coreType, string msg)

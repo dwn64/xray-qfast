@@ -84,8 +84,6 @@ public partial class MainWindowViewModel : MyReactiveObject
 
     [Reactive] public partial bool BlNewUpdate { get; set; }
 
-    [Reactive] public partial string NewUpdateButtonText { get; set; }
-
     [Reactive] public partial EGirdOrientation MainGirdOrientation { get; set; }
 
     #endregion Menu
@@ -280,18 +278,7 @@ public partial class MainWindowViewModel : MyReactiveObject
         AppEvents.HasUpdateNotified
             .AsObservable()
             .ObserveOn(RxSchedulers.MainThreadScheduler)
-            .Subscribe(bl => BlNewUpdate = bl || AppUpdateManager.Instance.CurrentState.HasActionableUpdate);
-
-        NewUpdateButtonText = AppUpdateManager.Instance.CurrentState.TopBarBadgeText;
-        BlNewUpdate = AppUpdateManager.Instance.CurrentState.HasActionableUpdate;
-        AppUpdateManager.Instance.StateChanged += state =>
-        {
-            RxSchedulers.MainThreadScheduler.Schedule(() =>
-            {
-                BlNewUpdate = state.HasActionableUpdate;
-                NewUpdateButtonText = state.TopBarBadgeText;
-            });
-        };
+            .Subscribe(bl => BlNewUpdate = bl);
 
         #endregion AppEvents
 

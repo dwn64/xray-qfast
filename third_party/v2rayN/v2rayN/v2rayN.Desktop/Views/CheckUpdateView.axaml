@@ -7,271 +7,108 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:resx="clr-namespace:ServiceLib.Resx;assembly=ServiceLib"
     xmlns:vms="clr-namespace:ServiceLib.ViewModels;assembly=ServiceLib"
-    Width="700"
-    MaxHeight="640"
     d:DesignHeight="600"
-    d:DesignWidth="700"
+    d:DesignWidth="800"
     x:DataType="vms:CheckUpdateViewModel"
     Design.DataContext="{x:Static dd:DesignData.CheckUpdate}"
     mc:Ignorable="d">
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="{StaticResource Margin8}" Spacing="8">
-            <!-- Primary Card: Seamless xray-qfast Self-Updater -->
-            <Border Padding="14" Theme="{DynamicResource CardBorder}">
-                <StackPanel Spacing="10">
-                    <Grid ColumnDefinitions="*,Auto">
-                        <StackPanel Grid.Column="0" Spacing="2">
-                            <TextBlock
-                                FontSize="16"
-                                FontWeight="SemiBold"
-                                Text="xray-qfast 客户端自动更新" />
-                            <TextBlock
-                                FontSize="12"
-                                Opacity="0.75"
-                                Text="通过 GitHub Releases 自动更新自定义 QFast Xray 核心与客户端，SHA-256 校验、静默下载、原子替换、自动保留全部节点与配置" />
-                        </StackPanel>
-                        <TextBlock
-                            Grid.Column="1"
-                            VerticalAlignment="Center"
-                            FontWeight="SemiBold"
-                            Text="{Binding AppCurrentVersionText}" />
-                    </Grid>
+    <DockPanel Margin="{StaticResource Margin8}">
+        <Border
+            Margin="{StaticResource Margin4}"
+            VerticalAlignment="Center"
+            DockPanel.Dock="Bottom"
+            Theme="{DynamicResource CardBorder}">
 
-                    <Separator />
+            <StackPanel
+                Margin="{StaticResource Margin4}"
+                HorizontalAlignment="Center"
+                Orientation="Horizontal">
 
-                    <StackPanel Spacing="4">
-                        <TextBlock
-                            x:Name="txtAppUpdateStatus"
-                            FontSize="14"
-                            Text="{Binding AppUpdateStatusText}"
-                            TextWrapping="Wrap" />
-                        <TextBlock
-                            x:Name="txtAppUpdateDetail"
-                            FontSize="12"
-                            IsVisible="{Binding AppUpdateDetailText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
-                            Opacity="0.75"
-                            Text="{Binding AppUpdateDetailText}"
-                            TextWrapping="Wrap" />
-                        <ProgressBar
-                            x:Name="prgAppUpdate"
-                            Height="6"
-                            Margin="0,4,0,0"
-                            IsIndeterminate="{Binding IsProgressIndeterminate}"
-                            IsVisible="{Binding ShowDownloadProgress}"
-                            Maximum="100"
-                            Minimum="0"
-                            Value="{Binding DownloadPercent}" />
-                    </StackPanel>
+                <TextBlock
+                    Margin="{StaticResource Margin4}"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Center"
+                    Text="{x:Static resx:ResUI.TbSettingsEnableUpdateViaProxy}" />
+                <ToggleSwitch
+                    x:Name="togEnableUpdateViaProxy"
+                    Margin="{StaticResource Margin4}"
+                    HorizontalAlignment="Left" />
 
-                    <TextBox
-                        x:Name="txtReleaseNotes"
-                        MaxHeight="120"
-                        AcceptsReturn="True"
-                        IsReadOnly="True"
-                        IsVisible="{Binding ShowReleaseNotes}"
-                        Text="{Binding AppReleaseNotes}"
-                        TextWrapping="Wrap" />
+                <Button
+                    x:Name="btnCheckOnly"
+                    MinWidth="100"
+                    Margin="{StaticResource Margin4}"
+                    Content="{x:Static resx:ResUI.menuCheckOnly}" />
 
-                    <WrapPanel Orientation="Horizontal">
-                        <Button
-                            x:Name="btnApplyOrDownloadAppUpdate"
-                            MinWidth="150"
-                            Margin="0,0,8,4"
-                            Classes="Primary"
-                            Content="{Binding PrimaryActionText}"
-                            IsVisible="{Binding CanApplyOrDownload}"
-                            Theme="{DynamicResource SolidButton}" />
-                        <Button
-                            x:Name="btnCheckAppUpdate"
-                            MinWidth="110"
-                            Margin="0,0,8,4"
-                            Content="检查更新"
-                            IsEnabled="{Binding CanCheckAppUpdate}" />
-                        <Button
-                            x:Name="btnIgnoreAppUpdate"
-                            MinWidth="100"
-                            Margin="0,0,8,4"
-                            Content="忽略此版本"
-                            IsVisible="{Binding CanIgnoreUpdate}" />
-                        <Button
-                            x:Name="btnCloseDialog"
-                            MinWidth="80"
-                            Margin="0,0,0,4"
-                            Content="关闭" />
-                    </WrapPanel>
+                <Button
+                    x:Name="btnCheckUpdate"
+                    MinWidth="100"
+                    Margin="{StaticResource Margin4}"
+                    Content="{x:Static resx:ResUI.menuCheckAndUpdate}" />
+            </StackPanel>
+        </Border>
 
-                    <Separator />
+        <Border
+            Margin="{StaticResource Margin4}"
+            VerticalAlignment="Center"
+            Theme="{DynamicResource CardBorder}">
 
-                    <WrapPanel Orientation="Horizontal">
-                        <StackPanel
-                            Margin="0,0,18,4"
-                            Orientation="Horizontal"
-                            Spacing="6">
-                            <ToggleSwitch
-                                x:Name="togAutoCheckUpdate"
-                                IsChecked="{Binding EnableAutoCheckUpdate}"
-                                OffContent=""
-                                OnContent=""
-                                Theme="{DynamicResource SimpleToggleSwitch}" />
-                            <TextBlock VerticalAlignment="Center" Text="自动静默检查更新" />
-                        </StackPanel>
+            <ListBox
+                x:Name="lstCheckUpdates"
+                BorderThickness="1"
+                ItemsSource="{Binding CheckUpdateModels}">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <StackPanel Orientation="Vertical" />
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Panel Width="680" VerticalAlignment="Center">
+                            <Grid ColumnDefinitions="1*,3*,1*,3*" RowDefinitions="Auto">
+                                <ToggleSwitch
+                                    x:Name="togAutoRefresh"
+                                    Grid.Column="0"
+                                    Margin="{StaticResource Margin4}"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Center"
+                                    IsChecked="{Binding IsSelected}" />
 
-                        <StackPanel
-                            Margin="0,0,18,4"
-                            Orientation="Horizontal"
-                            Spacing="6">
-                            <ToggleSwitch
-                                x:Name="togAutoDownloadUpdate"
-                                IsChecked="{Binding EnableAutoDownloadUpdate}"
-                                OffContent=""
-                                OnContent=""
-                                Theme="{DynamicResource SimpleToggleSwitch}" />
-                            <TextBlock VerticalAlignment="Center" Text="后台自动下载并校验" />
-                        </StackPanel>
+                                <DockPanel
+                                    Grid.Column="1"
+                                    Margin="{StaticResource MarginLr4}"
+                                    IsVisible="{Binding ShowCheckPreRelease}">
+                                    <ToggleSwitch
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        VerticalAlignment="Center"
+                                        IsChecked="{Binding IsCheckPreRelease}"
+                                        OffContent=""
+                                        OnContent="" />
+                                    <TextBlock
+                                        Margin="{StaticResource Margin4}"
+                                        VerticalAlignment="Center"
+                                        Text="{x:Static resx:ResUI.TbSettingsEnableCheckPreReleaseUpdate}"
+                                        TextWrapping="Wrap" />
+                                </DockPanel>
 
-                        <StackPanel
-                            Margin="0,0,0,4"
-                            Orientation="Horizontal"
-                            Spacing="6">
-                            <ToggleSwitch
-                                x:Name="togEnableUpdateViaProxy"
-                                IsChecked="{Binding EnableUpdateViaProxy}"
-                                OffContent=""
-                                OnContent=""
-                                Theme="{DynamicResource SimpleToggleSwitch}" />
-                            <TextBlock VerticalAlignment="Center" Text="优先通过代理（失败自动直连）" />
-                        </StackPanel>
-                    </WrapPanel>
-
-                    <Expander Header="高级：自定义更新源与可选 GitHub Token" IsExpanded="{Binding IsUpdateSourceExpanded, Mode=TwoWay}">
-                        <Grid
-                            Margin="0,6,0,0"
-                            ColumnDefinitions="95,*"
-                            RowDefinitions="Auto,Auto,Auto">
-                            <TextBlock
-                                Grid.Row="0"
-                                Grid.Column="0"
-                                Margin="0,4,8,4"
-                                VerticalAlignment="Center"
-                                Text="更新源 URL" />
-                            <TextBox
-                                x:Name="txtUpdateSourceUrl"
-                                Grid.Row="0"
-                                Grid.Column="1"
-                                Margin="0,4,0,4"
-                                Text="{Binding UpdateSourceUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                PlaceholderText="https://api.github.com/repos/dwn64/xray-qfast（留空使用默认 GitHub Releases）" />
-
-                            <TextBlock
-                                Grid.Row="1"
-                                Grid.Column="0"
-                                Margin="0,4,8,4"
-                                VerticalAlignment="Center"
-                                Text="GitHub Token" />
-                            <TextBox
-                                x:Name="txtUpdateSourceToken"
-                                Grid.Row="1"
-                                Grid.Column="1"
-                                Margin="0,4,0,4"
-                                PasswordChar="•"
-                                Text="{Binding UpdateSourceToken, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                PlaceholderText="可选：仅在匿名访问触发限速时填写 GitHub PAT（留空即可正常更新）" />
-
-                            <StackPanel
-                                Grid.Row="2"
-                                Grid.Column="1"
-                                Margin="0,6,0,0"
-                                HorizontalAlignment="Right"
-                                Orientation="Horizontal">
-                                <Button
-                                    x:Name="btnSaveUpdateSource"
-                                    MinWidth="110"
-                                    Content="保存并检查"
-                                    IsEnabled="{Binding CanCheckAppUpdate}" />
-                            </StackPanel>
-                        </Grid>
-                    </Expander>
-                </StackPanel>
-            </Border>
-
-            <!-- Secondary Expander: Optional GeoFiles & Extra Cores -->
-            <Expander Header="规则库 (GeoFiles) 与扩展核心（sing-box / mihomo，可选）" IsExpanded="True">
-                <Border
-                    Margin="0,6,0,0"
-                    Padding="8"
-                    Theme="{DynamicResource CardBorder}">
-                    <StackPanel Spacing="8">
-                        <ListBox
-                            x:Name="lstCheckUpdates"
-                            BorderThickness="1"
-                            ItemsSource="{Binding CheckUpdateModels}">
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate>
-                                    <StackPanel Orientation="Vertical" />
-                                </ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                            <ItemsControl.ItemTemplate>
-                                <DataTemplate>
-                                    <Panel VerticalAlignment="Center">
-                                        <Grid ColumnDefinitions="Auto,Auto,110,*" RowDefinitions="Auto">
-                                            <ToggleSwitch
-                                                x:Name="togAutoRefresh"
-                                                Grid.Column="0"
-                                                Margin="{StaticResource Margin4}"
-                                                HorizontalAlignment="Left"
-                                                VerticalAlignment="Center"
-                                                IsChecked="{Binding IsSelected}" />
-
-                                            <DockPanel
-                                                Grid.Column="1"
-                                                Margin="{StaticResource MarginLr4}"
-                                                IsVisible="{Binding ShowCheckPreRelease}">
-                                                <ToggleSwitch
-                                                    Margin="{StaticResource Margin4}"
-                                                    HorizontalAlignment="Left"
-                                                    VerticalAlignment="Center"
-                                                    IsChecked="{Binding IsCheckPreRelease}"
-                                                    OffContent=""
-                                                    OnContent="" />
-                                                <TextBlock
-                                                    Margin="{StaticResource Margin4}"
-                                                    VerticalAlignment="Center"
-                                                    Text="{x:Static resx:ResUI.TbSettingsEnableCheckPreReleaseUpdate}"
-                                                    TextWrapping="Wrap" />
-                                            </DockPanel>
-
-                                            <TextBlock
-                                                Grid.Column="2"
-                                                Margin="6,0,6,0"
-                                                HorizontalAlignment="Left"
-                                                VerticalAlignment="Center"
-                                                Text="{Binding CoreTypeForStorage}" />
-                                            <TextBlock
-                                                Grid.Column="3"
-                                                HorizontalAlignment="Left"
-                                                VerticalAlignment="Center"
-                                                Text="{Binding Remarks}"
-                                                TextWrapping="WrapWithOverflow" />
-                                        </Grid>
-                                    </Panel>
-                                </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ListBox>
-
-                        <StackPanel HorizontalAlignment="Right" Orientation="Horizontal" Spacing="8">
-                            <Button
-                                x:Name="btnCheckOnly"
-                                MinWidth="100"
-                                Content="{x:Static resx:ResUI.menuCheckOnly}" />
-                            <Button
-                                x:Name="btnCheckUpdate"
-                                MinWidth="100"
-                                Content="{x:Static resx:ResUI.menuCheckAndUpdate}" />
-                        </StackPanel>
-                    </StackPanel>
-                </Border>
-            </Expander>
-        </StackPanel>
-    </ScrollViewer>
+                                <TextBlock
+                                    Grid.Column="2"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Center"
+                                    Text="{Binding CoreTypeForStorage}" />
+                                <TextBlock
+                                    Grid.Column="3"
+                                    HorizontalAlignment="Left"
+                                    VerticalAlignment="Center"
+                                    Text="{Binding Remarks}"
+                                    TextWrapping="WrapWithOverflow" />
+                            </Grid>
+                        </Panel>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ListBox>
+        </Border>
+    </DockPanel>
 </UserControl>

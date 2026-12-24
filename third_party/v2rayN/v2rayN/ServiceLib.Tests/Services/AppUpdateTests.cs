@@ -56,7 +56,71 @@ public class AppUpdateTests
     }
 
     [Test]
-    public async Task CheckAndDownload_PublicGitHubRelease_NoToken_VerifiesDigest_StagesAndReusesCache()
+    public async Task CheckAndDownload_PublicLatestRedirect_NoToken_NoApiCall_VerifiesSha256Sums()
+    {
+        var stagingRoot = CreateTempDir("redirect-stage");
+        try
+        {
+            var zipBytes = BuildValidUpdateZip("v1.5.0", wrapInTopFolder: false);
+            var zipSha = ComputeSha256Hex(zipBytes);
+            var shaSumsBody = $"{zipSha}  dist/xray-qfast-win-x64.zip\n";
+            var receivedRequests = new List<(HttpMethod Method, string Url, string? Auth)>();
+
+            var svc = new AppUpdateService(
+                new Config { CheckUpdateItem = new CheckUpdateItem() },
+                httpClientFactory: _ => new HttpClient(new MockHttpMessageHandler(req =>
+                {
+                    receivedRequests.Add((req.Method, req.RequestUri!.ToString(), req.Headers.Authorization?.ToString()));
+                    if (req.Method == HttpMethod.Head
+                        && req.RequestUri.ToString() == "https://github.com/dwn64/xray-qfast/releases/latest")
+                    {
+                        var resp = new HttpResponseMessage(HttpStatusCode.Found);
+                        resp.Headers.Location = new Uri("https://github.com/dwn64/xray-qfast/releases/tag/v1.5.0");
+                        return resp;
+                    }
+                    if (req.RequestUri.ToString() == "https://github.com/dwn64/xray-qfast/releases/download/v1.5.0/SHA256SUMS")
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(shaSumsBody, Encoding.UTF8, "text/plain")
+                        };
+                    }
+                    if (req.RequestUri.ToString() == "https://github.com/dwn64/xray-qfast/releases/download/v1.5.0/xray-qfast-win-x64.zip")
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new ByteArrayContent(zipBytes)
+                        };
+                    }
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                })),
+                proxyResolver: _ => Task.FromResult<IWebProxy?>(null),
+                currentVersionProvider: () => "1.2.2",
+                stagingRootProvider: () => stagingRoot);
+
+            var check = await svc.CheckForUpdateAsync(includePreRelease: false, preferProxy: false, assetNameOverride: "xray-qfast-win-x64.zip");
+            await check.Status.Should().BeEqualTo(AppUpdateCheckStatus.UpdateAvailable);
+            await check.TagName.Should().BeEqualTo("v1.5.0");
+            await check.ChecksumsUrl.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases/download/v1.5.0/SHA256SUMS");
+            await receivedRequests.Any(r => r.Url.Contains("api.github.com")).Should().BeFalse();
+            await receivedRequests.All(r => r.Auth == null).Should().BeTrue();
+
+            var staged = await svc.DownloadAndStageUpdateAsync(check, preferProxy: false, progress: null, runSmokeTest: false);
+            await staged.TagName.Should().BeEqualTo("v1.5.0");
+            await staged.ExpectedSha256.Should().BeEqualTo(zipSha);
+            await AppUpdateService.HasRequiredStagedFiles(staged.ExtractedDir).Should().BeTrue();
+        }
+        finally
+        {
+            if (Directory.Exists(stagingRoot))
+            {
+                Directory.Delete(stagingRoot, true);
+            }
+        }
+    }
+
+    [Test]
+    public async Task CheckAndDownload_PublicGitHubApiFallback_NoToken_VerifiesDigest_StagesAndReusesCache()
     {
         var stagingRoot = CreateTempDir("update-stage");
         try
@@ -119,13 +183,10 @@ public class AppUpdateTests
                 ]
                 """;
 
-            // No custom URL and no token: must default to public GitHub Releases anonymously.
             var config = new Config
             {
                 CheckUpdateItem = new CheckUpdateItem
                 {
-                    UpdateSourceUrl = string.Empty,
-                    UpdateSourceToken = string.Empty,
                     UpdateViaProxy = true,
                 }
             };
@@ -204,141 +265,27 @@ public class AppUpdateTests
     }
 
     [Test]
-    public async Task CheckAndDownload_WithOptionalGitHubToken_AndSha256SumsFallback_ShouldSucceed()
+    public async Task CheckForUpdate_WhenApiRateLimited_ShouldReturnErrorWithoutTokenPrompt()
     {
-        var stagingRoot = CreateTempDir("sums-fallback");
+        var stageDir = CreateTempDir("rate-limit-stage");
         try
         {
-            var zipBytes = BuildValidUpdateZip("v1.6.0", wrapInTopFolder: false);
-            var zipSha = ComputeSha256Hex(zipBytes);
-            var authHeaders = new List<string?>();
-
-            // Release omits asset.digest, providing a SHA256SUMS asset instead.
-            var latestJson = $$"""
-                {
-                  "tag_name": "v1.6.0",
-                  "name": "v1.6.0 Sums Verified",
-                  "draft": false,
-                  "prerelease": false,
-                  "published_at": "2026-12-18T00:00:00Z",
-                  "body": "Verified via SHA256SUMS",
-                  "assets": [
-                    {
-                      "name": "xray-qfast-win-x64.zip",
-                      "size": {{zipBytes.Length}},
-                      "browser_download_url": "https://github.com/dwn64/xray-qfast/releases/download/v1.6.0/xray-qfast-win-x64.zip"
-                    },
-                    {
-                      "name": "SHA256SUMS",
-                      "size": 128,
-                      "browser_download_url": "https://github.com/dwn64/xray-qfast/releases/download/v1.6.0/SHA256SUMS"
-                    }
-                  ]
-                }
-                """;
-
-            var shaSumsBody = $"{zipSha}  dist/xray-qfast-win-x64.zip\n";
-
-            var config = new Config
-            {
-                CheckUpdateItem = new CheckUpdateItem
-                {
-                    UpdateSourceUrl = "https://api.github.com/repos/dwn64/xray-qfast",
-                    UpdateSourceToken = "test_optional_pat_token",
-                }
-            };
-
             var svc = new AppUpdateService(
-                config,
-                httpClientFactory: _ => new HttpClient(new MockHttpMessageHandler(req =>
-                {
-                    authHeaders.Add(req.Headers.Authorization?.ToString());
-                    if (req.RequestUri!.ToString() == "https://api.github.com/repos/dwn64/xray-qfast/releases?per_page=10")
-                    {
-                        // Simulate fallback to /releases/latest
-                        return new HttpResponseMessage(HttpStatusCode.NotFound);
-                    }
-                    if (req.RequestUri.ToString() == "https://api.github.com/repos/dwn64/xray-qfast/releases/latest")
-                    {
-                        return new HttpResponseMessage(HttpStatusCode.OK)
-                        {
-                            Content = new StringContent(latestJson, Encoding.UTF8, "application/json")
-                        };
-                    }
-                    if (req.RequestUri.ToString() == "https://github.com/dwn64/xray-qfast/releases/download/v1.6.0/SHA256SUMS")
-                    {
-                        return new HttpResponseMessage(HttpStatusCode.OK)
-                        {
-                            Content = new StringContent(shaSumsBody, Encoding.UTF8, "text/plain")
-                        };
-                    }
-                    if (req.RequestUri.ToString() == "https://github.com/dwn64/xray-qfast/releases/download/v1.6.0/xray-qfast-win-x64.zip")
-                    {
-                        return new HttpResponseMessage(HttpStatusCode.OK)
-                        {
-                            Content = new ByteArrayContent(zipBytes)
-                        };
-                    }
-                    return new HttpResponseMessage(HttpStatusCode.NotFound);
-                })),
+                new Config { CheckUpdateItem = new CheckUpdateItem() },
+                httpClientFactory: _ => new HttpClient(new MockHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.Forbidden))),
                 proxyResolver: _ => Task.FromResult<IWebProxy?>(null),
                 currentVersionProvider: () => "1.3.3",
-                stagingRootProvider: () => stagingRoot);
+                stagingRootProvider: () => stageDir);
 
-            var check = await svc.CheckForUpdateAsync(includePreRelease: false, preferProxy: false, assetNameOverride: "xray-qfast-win-x64.zip");
-            await check.Status.Should().BeEqualTo(AppUpdateCheckStatus.UpdateAvailable);
-            await check.TagName.Should().BeEqualTo("v1.6.0");
-            await check.ExpectedSha256.Should().BeNull();
-            await check.ChecksumsUrl.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases/download/v1.6.0/SHA256SUMS");
-            await authHeaders.Should().Contain("Bearer test_optional_pat_token");
-
-            var staged = await svc.DownloadAndStageUpdateAsync(check, preferProxy: false, progress: null, runSmokeTest: false);
-            await staged.TagName.Should().BeEqualTo("v1.6.0");
-            await staged.ExpectedSha256.Should().BeEqualTo(zipSha);
-            await AppUpdateService.HasRequiredStagedFiles(staged.ExtractedDir).Should().BeTrue();
+            var res = await svc.CheckForUpdateAsync(assetNameOverride: "xray-qfast-win-x64.zip");
+            await res.Status.Should().BeEqualTo(AppUpdateCheckStatus.Error);
+            await res.Message.Should().NotContain("Token");
         }
         finally
         {
-            if (Directory.Exists(stagingRoot))
+            if (Directory.Exists(stageDir))
             {
-                Directory.Delete(stagingRoot, true);
-            }
-        }
-    }
-
-    [Test]
-    public async Task CheckForUpdate_WhenUnauthorizedOrRateLimited_ShouldReturnAuthRequired()
-    {
-        foreach (var status in new[] { HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden })
-        {
-            var stageDir = CreateTempDir("auth-stage");
-            try
-            {
-                var config = new Config
-                {
-                    CheckUpdateItem = new CheckUpdateItem
-                    {
-                        UpdateSourceUrl = "https://api.github.com/repos/dwn64/xray-qfast",
-                        UpdateSourceToken = status == HttpStatusCode.Unauthorized ? "bad-token" : string.Empty,
-                    }
-                };
-
-                var svc = new AppUpdateService(
-                    config,
-                    httpClientFactory: _ => new HttpClient(new MockHttpMessageHandler(_ => new HttpResponseMessage(status))),
-                    proxyResolver: _ => Task.FromResult<IWebProxy?>(null),
-                    currentVersionProvider: () => "1.3.3",
-                    stagingRootProvider: () => stageDir);
-
-                var res = await svc.CheckForUpdateAsync(assetNameOverride: "xray-qfast-win-x64.zip");
-                await res.Status.Should().BeEqualTo(AppUpdateCheckStatus.AuthRequired);
-            }
-            finally
-            {
-                if (Directory.Exists(stageDir))
-                {
-                    Directory.Delete(stageDir, true);
-                }
+                Directory.Delete(stageDir, true);
             }
         }
     }
@@ -350,16 +297,8 @@ public class AppUpdateTests
         try
         {
             var zipBytes = BuildValidUpdateZip("v1.5.0");
-            var config = new Config
-            {
-                CheckUpdateItem = new CheckUpdateItem
-                {
-                    UpdateSourceUrl = "https://api.github.com/repos/dwn64/xray-qfast",
-                    UpdateSourceToken = string.Empty,
-                }
-            };
             var svc = new AppUpdateService(
-                config,
+                new Config { CheckUpdateItem = new CheckUpdateItem() },
                 httpClientFactory: _ => new HttpClient(new MockHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new ByteArrayContent(zipBytes)
@@ -528,12 +467,64 @@ public class AppUpdateTests
     }
 
     [Test]
-    public async Task CoreInfoManager_ShouldNeverExposeUpstreamV2rayNOrXrayForAutoUpdate()
+    public async Task CheckUpdateItem_AutoCheckUpdate_ShouldDefaultToFalse_EvenWhenLoadingLegacyConfig()
     {
-        var types = CoreInfoManager.Instance.GetCheckUpdateCoreTypes();
-        await types.Should().NotContain(ECoreType.v2rayN);
-        await types.Should().NotContain(ECoreType.Xray);
-        await CoreInfoManager.Instance.IsCheckUpdateSupported(ECoreType.v2rayN).Should().BeFalse();
-        await CoreInfoManager.Instance.IsCheckUpdateSupported(ECoreType.Xray).Should().BeFalse();
+        var fresh = new CheckUpdateItem();
+        await fresh.EnableAutoCheckUpdate.Should().BeFalse();
+        await fresh.UpdateViaProxy.Should().BeTrue();
+
+        // Legacy v1.2.2 guiNConfig.json with AutoCheckUpdate=true & token fields must deserialize cleanly
+        // with auto-update disabled by default.
+        var legacyJson = """
+            {
+              "CheckUpdateItem": {
+                "UpdateViaProxy": true,
+                "AutoCheckUpdate": true,
+                "AutoDownloadUpdate": true,
+                "UpdateSourceUrl": "https://api.github.com/repos/dwn64/xray-qfast",
+                "UpdateSourceToken": "ghp_legacy",
+                "SelectedCoreTypes": ["GeoFiles"]
+              }
+            }
+            """;
+        var loaded = JsonUtils.Deserialize<Config>(legacyJson);
+        await loaded.Should().NotBeNull();
+        await loaded!.CheckUpdateItem.EnableAutoCheckUpdate.Should().BeFalse();
+        await loaded.CheckUpdateItem.UpdateViaProxy.Should().BeTrue();
+    }
+
+    [Test]
+    public async Task CoreInfoManager_V2rayNAndXray_ShouldPointToPublicXrayQfastReleases()
+    {
+        var v2rayNInfo = CoreInfoManager.Instance.GetCoreInfo(ECoreType.v2rayN);
+        var xrayInfo = CoreInfoManager.Instance.GetCoreInfo(ECoreType.Xray);
+
+        await v2rayNInfo.Should().NotBeNull();
+        await xrayInfo.Should().NotBeNull();
+
+        await v2rayNInfo!.Url.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases");
+        await v2rayNInfo.DownloadUrlWin64.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases/download/{0}/xray-qfast-win-x64.zip");
+
+        await xrayInfo!.Url.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases");
+        await xrayInfo.DownloadUrlWin64.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases/download/{0}/xray-qfast-windows-amd64.exe");
+        await xrayInfo.DownloadUrlWinArm64.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases/download/{0}/xray-qfast-windows-arm64.exe");
+        await xrayInfo.DownloadUrlLinux64.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases/download/{0}/xray-qfast-linux-amd64");
+        await xrayInfo.DownloadUrlLinuxArm64.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases/download/{0}/xray-qfast-linux-arm64");
+    }
+
+    [Test]
+    public async Task UpdateService_ParseXrayQfastVersion_ShouldExtractTagFromBuildStamp()
+    {
+        await UpdateService.ParseXrayQfastVersion("Xray 26.12.22 (Xray, Penetrates Everything.) xray-qfast-v1.2.2-b31b6de (go1.25.0 windows/amd64)")
+            .Should().BeEqualTo(new SemanticVersion("1.2.2"));
+
+        await UpdateService.ParseXrayQfastVersion("Xray 26.12.22 (Xray, Penetrates Everything.) xray-qfast-v1.3.0-rc.1-a1b2c3d (go1.25.0 linux/amd64)")
+            .Should().BeEqualTo(new SemanticVersion("1.3.0-rc.1"));
+
+        await UpdateService.ParseXrayQfastVersion("Xray 26.12.22 (Xray, Penetrates Everything.) xray-qfast-v1.0.0-unknown (go1.25.0 windows/amd64)")
+            .Should().BeEqualTo(new SemanticVersion("1.0.0"));
+
+        await UpdateService.ParseXrayQfastVersion("Xray 26.12.22 (Xray, Penetrates Everything.) Custom (go1.25.0 windows/amd64)")
+            .Should().BeEqualTo(SemanticVersion.Zero);
     }
 }

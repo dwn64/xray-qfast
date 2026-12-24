@@ -9,20 +9,29 @@ public class CoreInfoManagerTests
 
         await app.GetLinuxDownloadUrl(Architecture.RiscV64).Should().BeNull();
         await app.GetLinuxDownloadUrl(Architecture.LoongArch64).Should().BeNull();
+        await app.GetLinuxDownloadUrl(Architecture.X64).Should().BeNull();
+        await app.GetLinuxDownloadUrl(Architecture.Arm64).Should().BeNull();
     }
 
     [Test]
-    [Arguments(Architecture.X64, "v2rayN-linux-64.zip")]
-    [Arguments(Architecture.Arm64, "v2rayN-linux-arm64.zip")]
-    public async Task DesktopUpdateMetadataOffersTheExactLinuxArchive(Architecture architecture, string asset)
+    public async Task DesktopUpdateMetadataOffersTheExactWindowsArchive()
     {
         var app = new CoreInfoManager().GetCoreInfo(ECoreType.v2rayN)!;
 
-        await app.GetLinuxDownloadUrl(architecture).Should().BeEqualTo($"https://github.com/dwn64/xray-qfast/releases/download/{{0}}/{asset}");
+        await app.DownloadUrlWin64.Should().BeEqualTo("https://github.com/dwn64/xray-qfast/releases/download/{0}/xray-qfast-win-x64.zip");
     }
 
     [Test]
-    [Arguments(ECoreType.Xray, "Xray-linux-riscv64.zip", "Xray-linux-loong64.zip")]
+    [Arguments(Architecture.X64, "xray-qfast-linux-amd64")]
+    [Arguments(Architecture.Arm64, "xray-qfast-linux-arm64")]
+    public async Task XrayUpdateMetadataOffersTheExactLinuxBinary(Architecture architecture, string asset)
+    {
+        var xray = new CoreInfoManager().GetCoreInfo(ECoreType.Xray)!;
+
+        await xray.GetLinuxDownloadUrl(architecture).Should().BeEqualTo($"https://github.com/dwn64/xray-qfast/releases/download/{{0}}/{asset}");
+    }
+
+    [Test]
     [Arguments(ECoreType.mihomo, "mihomo-linux-riscv64-{0}.gz", "mihomo-linux-loong64-abi2-{0}.gz")]
     [Arguments(ECoreType.sing_box, "sing-box-{1}-linux-riscv64.tar.gz", "sing-box-{1}-linux-loong64.tar.gz")]
     public async Task CoreUpdateMetadataStillOffersLinuxArchitecturePackages(

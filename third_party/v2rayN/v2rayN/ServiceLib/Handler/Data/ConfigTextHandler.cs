@@ -202,16 +202,7 @@ public static class ConfigTextHandler
         config.ClashUIItem.ConnectionsColumnItem ??= [];
         config.SystemProxyItem ??= new();
         config.WebDavItem ??= new();
-        config.CheckUpdateItem ??= new()
-        {
-            UpdateViaProxy = true,
-            AutoCheckUpdate = true,
-            AutoDownloadUpdate = true,
-            SelectedCoreTypes = ["GeoFiles"],
-            CheckPreReleaseCoreTypes = [],
-        };
-        config.CheckUpdateItem.SelectedCoreTypes ??= ["GeoFiles"];
-        config.CheckUpdateItem.CheckPreReleaseCoreTypes ??= [];
+        config.CheckUpdateItem ??= new();
         config.Fragment4RayItem ??= new()
         {
             Packets = "tlshello",
