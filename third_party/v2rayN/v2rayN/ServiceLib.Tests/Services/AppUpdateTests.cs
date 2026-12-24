@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using ServiceLib.ViewModels;
 using TUnit.Assertions;
 using TUnit.Assertions.Extensions;
 using TUnit.Core;
@@ -526,5 +527,83 @@ public class AppUpdateTests
 
         await UpdateService.ParseXrayQfastVersion("Xray 26.12.22 (Xray, Penetrates Everything.) Custom (go1.25.0 windows/amd64)")
             .Should().BeEqualTo(SemanticVersion.Zero);
+    }
+
+    [Test]
+    public async Task CheckUpdateViewModel_MigrateLegacySelectedCoreTypes_ShouldEnableV2rayNAndXrayOnce()
+    {
+        // 1. Fresh install (SelectedCoreTypes == null): marks migrated without mutating null list.
+        var fresh = new CheckUpdateItem();
+        await CheckUpdateViewModel.MigrateLegacySelectedCoreTypes(fresh, v2rayNSupported: true, xrayInstalled: true)
+            .Should().BeFalse();
+        await fresh.SelectedCoreTypesMigrated.Should().BeTrue();
+        await fresh.SelectedCoreTypes.Should().BeNull();
+
+        // 2. Legacy v1.2.2 config with only GeoFiles: enables v2rayN and Xray once.
+        var legacy = new CheckUpdateItem
+        {
+            SelectedCoreTypes = ["GeoFiles"],
+            SelectedCoreTypesMigrated = false,
+        };
+        await CheckUpdateViewModel.MigrateLegacySelectedCoreTypes(legacy, v2rayNSupported: true, xrayInstalled: true)
+            .Should().BeTrue();
+        await legacy.SelectedCoreTypesMigrated.Should().BeTrue();
+        await legacy.SelectedCoreTypes.Contains("v2rayN").Should().BeTrue();
+        await legacy.SelectedCoreTypes.Contains("Xray").Should().BeTrue();
+        await legacy.SelectedCoreTypes.Contains("GeoFiles").Should().BeTrue();
+
+        // 3. Subsequent manual uncheck by user after migration must be respected permanently.
+        legacy.SelectedCoreTypes = ["GeoFiles"];
+        await CheckUpdateViewModel.MigrateLegacySelectedCoreTypes(legacy, v2rayNSupported: true, xrayInstalled: true)
+            .Should().BeFalse();
+        await legacy.SelectedCoreTypes.Contains("v2rayN").Should().BeFalse();
+
+        // 4. Config already containing Xray or v2rayN is left untouched.
+        var alreadyConfigured = new CheckUpdateItem
+        {
+            SelectedCoreTypes = ["Xray"],
+            SelectedCoreTypesMigrated = false,
+        };
+        await CheckUpdateViewModel.MigrateLegacySelectedCoreTypes(alreadyConfigured, v2rayNSupported: true, xrayInstalled: true)
+            .Should().BeFalse();
+        await alreadyConfigured.SelectedCoreTypesMigrated.Should().BeTrue();
+        await alreadyConfigured.SelectedCoreTypes.Contains("v2rayN").Should().BeFalse();
+    }
+
+    [Test]
+    public async Task CheckUpdateViewModel_ShouldSkipStandaloneCoreUpdate_OnlySkipsXrayWhenStagedBundleValid()
+    {
+        await CheckUpdateViewModel.ShouldSkipStandaloneCoreUpdate(ECoreType.Xray, null).Should().BeFalse();
+
+        var root = CreateTempDir("skip-xray");
+        try
+        {
+            var extractedDir = Path.Combine(root, "extracted");
+            Directory.CreateDirectory(Path.Combine(extractedDir, "bin", "xray"));
+            await File.WriteAllBytesAsync(Path.Combine(extractedDir, "xray-qfast.exe"), new byte[512]);
+            await File.WriteAllBytesAsync(Path.Combine(extractedDir, "bin", "xray", "xray.exe"), new byte[512]);
+            await File.WriteAllBytesAsync(Path.Combine(extractedDir, "bin", "xray", "wintun.dll"), new byte[512]);
+
+            var validStaged = new StagedAppUpdate
+            {
+                TagName = "v1.2.4",
+                ExtractedDir = extractedDir,
+            };
+
+            await CheckUpdateViewModel.ShouldSkipStandaloneCoreUpdate(ECoreType.Xray, validStaged).Should().BeTrue();
+            await CheckUpdateViewModel.ShouldSkipStandaloneCoreUpdate(ECoreType.mihomo, validStaged).Should().BeFalse();
+            await CheckUpdateViewModel.ShouldSkipStandaloneCoreUpdate(ECoreType.sing_box, validStaged).Should().BeFalse();
+
+            // Incomplete bundle (missing xray.exe) must NOT skip standalone Xray update.
+            File.Delete(Path.Combine(extractedDir, "bin", "xray", "xray.exe"));
+            await CheckUpdateViewModel.ShouldSkipStandaloneCoreUpdate(ECoreType.Xray, validStaged).Should().BeFalse();
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, true);
+            }
+        }
     }
 }

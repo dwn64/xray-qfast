@@ -20,6 +20,10 @@ public partial class CheckUpdateViewModel : MyReactiveObject
     {
         _config = ConfigTextHandler.Config;
         _config.CheckUpdateItem ??= new();
+        MigrateLegacySelectedCoreTypes(
+            _config.CheckUpdateItem,
+            CoreInfoManager.Instance.IsCheckUpdateSupported(_v2rayN),
+            CoreInfoManager.Instance.CoreExecExists(ECoreType.Xray));
 
         CheckUpdateCmd = ReactiveCommand.CreateFromTask(CheckUpdate);
         CheckUpdateCmd.ThrownExceptions.Subscribe(ex =>
@@ -115,8 +119,53 @@ public partial class CheckUpdateViewModel : MyReactiveObject
         await SaveSelectedCoreTypes();
     }
 
+    public static bool MigrateLegacySelectedCoreTypes(CheckUpdateItem? item, bool v2rayNSupported, bool xrayInstalled)
+    {
+        if (item == null || item.SelectedCoreTypesMigrated)
+        {
+            return false;
+        }
+
+        item.SelectedCoreTypesMigrated = true;
+        if (item.SelectedCoreTypes == null)
+        {
+            return false;
+        }
+
+        var v2rayNKey = ECoreType.v2rayN.ToString();
+        var xrayKey = ECoreType.Xray.ToString();
+        var hasV2rayN = item.SelectedCoreTypes.Contains(v2rayNKey, StringComparer.OrdinalIgnoreCase);
+        var hasXray = item.SelectedCoreTypes.Contains(xrayKey, StringComparer.OrdinalIgnoreCase);
+        if (hasV2rayN || hasXray)
+        {
+            return false;
+        }
+
+        var changed = false;
+        if (v2rayNSupported)
+        {
+            item.SelectedCoreTypes.Add(v2rayNKey);
+            changed = true;
+        }
+        if (xrayInstalled)
+        {
+            item.SelectedCoreTypes.Add(xrayKey);
+            changed = true;
+        }
+        return changed;
+    }
+
+    public static bool ShouldSkipStandaloneCoreUpdate(ECoreType coreType, StagedAppUpdate? stagedAppUpdate)
+    {
+        return coreType == ECoreType.Xray
+            && stagedAppUpdate != null
+            && !string.IsNullOrWhiteSpace(stagedAppUpdate.ExtractedDir)
+            && AppUpdateService.HasRequiredStagedFiles(stagedAppUpdate.ExtractedDir);
+    }
+
     private async Task SaveSelectedCoreTypes()
     {
+        _config.CheckUpdateItem.SelectedCoreTypesMigrated = true;
         _config.CheckUpdateItem.SelectedCoreTypes =
             CheckUpdateModels.Where(t => t.IsSelected == true)
                             .Select(t => t.CoreTypeForStorage)
@@ -194,11 +243,36 @@ public partial class CheckUpdateViewModel : MyReactiveObject
             .ToList();
         await SaveSelectedCoreTypes();
 
+        // Update v2rayN client bundle first so that when a new xray-qfast release bundle
+        // (which already contains matching bin/xray/xray.exe) is staged, we can skip a
+        // redundant standalone Xray binary download.
+        var appItem = CheckUpdateModels.FirstOrDefault(x => x.IsSelected == true && x.CoreType == _v2rayN);
+        if (appItem != null)
+        {
+            await UpdateView(_v2rayN, "...");
+            if (Utils.IsPackagedInstall())
+            {
+                await UpdateView(_v2rayN, ResUI.MsgNotSupport);
+                UpdatedPlusPlus(_v2rayN, "");
+            }
+            else
+            {
+                await CheckUpdateN(appItem.IsCheckPreRelease);
+            }
+        }
+
         for (var k = CheckUpdateModels.Count - 1; k >= 0; k--)
         {
             var item = CheckUpdateModels[k];
-            if (item.IsSelected != true)
+            if (item.IsSelected != true || item.CoreType == _v2rayN)
             {
+                continue;
+            }
+
+            if (item.CoreType.HasValue && ShouldSkipStandaloneCoreUpdate(item.CoreType.Value, _stagedAppUpdate))
+            {
+                await UpdateView(item.CoreType, $"已包含在客户端更新包 ({_stagedAppUpdate!.TagName}) 中，将随客户端一并更新");
+                UpdatedPlusPlus(item.CoreType, "");
                 continue;
             }
 
@@ -207,16 +281,6 @@ public partial class CheckUpdateViewModel : MyReactiveObject
             if (item.IsGeoFile)
             {
                 await CheckUpdateGeo();
-            }
-            else if (item.CoreType == _v2rayN)
-            {
-                if (Utils.IsPackagedInstall())
-                {
-                    await UpdateView(_v2rayN, ResUI.MsgNotSupport);
-                    UpdatedPlusPlus(_v2rayN, "");
-                    continue;
-                }
-                await CheckUpdateN(item.IsCheckPreRelease);
             }
             else if (item.CoreType.HasValue)
             {

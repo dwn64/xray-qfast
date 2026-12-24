@@ -203,6 +203,10 @@ public static class ConfigTextHandler
         config.SystemProxyItem ??= new();
         config.WebDavItem ??= new();
         config.CheckUpdateItem ??= new();
+        ServiceLib.ViewModels.CheckUpdateViewModel.MigrateLegacySelectedCoreTypes(
+            config.CheckUpdateItem,
+            CoreInfoManager.Instance.IsCheckUpdateSupported(ECoreType.v2rayN),
+            CoreInfoManager.Instance.CoreExecExists(ECoreType.Xray));
         config.Fragment4RayItem ??= new()
         {
             Packets = "tlshello",

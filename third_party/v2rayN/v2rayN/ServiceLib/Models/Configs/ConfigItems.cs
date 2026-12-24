@@ -240,6 +240,7 @@ public class CheckUpdateItem
     public bool EnableAutoCheckUpdate { get; set; } = false;
     public List<string>? SelectedCoreTypes { get; set; }
     public List<string>? CheckPreReleaseCoreTypes { get; set; }
+    public bool SelectedCoreTypesMigrated { get; set; }
 }
 
 public class Fragment4RayItem
