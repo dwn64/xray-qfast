@@ -132,11 +132,13 @@ func TestIssue24_DatagramConnDynamicDeadlineAndCloseNoGoroutineLeak(t *testing.T
 	defer c.CloseWithError(0, "")
 
 	dc := newDatagramConn(1, c, nil)
-	payload := make([]byte, 64)
-	// Fill queue using short deadline until first timeout confirms queue is saturated.
-	_ = dc.SetWriteDeadline(time.Now().Add(15 * time.Millisecond))
+	// Use 1100-byte datagrams with a per-write 25ms deadline so 200 writes (>220 KiB) deterministically
+	// saturate both the 32-packet initial CWND (~40 KiB) and the 32-slot datagramQueue instead of
+	// timing out mid-pacing while CWND still has room to drain.
+	payload := make([]byte, 1100)
 	hitTimeout := false
 	for i := 0; i < 200; i++ {
+		_ = dc.SetWriteDeadline(time.Now().Add(25 * time.Millisecond))
 		_, werr := dc.Write(payload)
 		if werr != nil {
 			hitTimeout = true
@@ -144,7 +146,7 @@ func TestIssue24_DatagramConnDynamicDeadlineAndCloseNoGoroutineLeak(t *testing.T
 		}
 	}
 	if !hitTimeout {
-		t.Skip("datagram queue drained continuously on loopback before reaching 32")
+		t.Fatal("expected CWND + datagramQueue to saturate against discard port")
 	}
 
 	baseG := runtime.NumGoroutine()
