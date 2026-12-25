@@ -8,8 +8,11 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding"
 	"encoding/binary"
+	"hash"
 	"io"
+	"sync"
 
 	"github.com/ericlagergren/aegis"
 	"golang.org/x/crypto/chacha20"
@@ -26,7 +29,220 @@ const (
 	pskClientLabel = "qfast-c2s-v1"
 	pskServerLabel = "qfast-s2c-v1"
 	pskResetLabel  = "qfast-reset-key-v1"
+	pskCIDTagLabel = "qfast-cid-tag-v1"
 )
+
+var (
+	pskClientLabelBytes = []byte(pskClientLabel)
+	pskCIDTagLabelBytes = []byte(pskCIDTagLabel)
+)
+
+// DerivePSKCIDTagCipher pre-derives and expands an AES-128 block cipher used to stamp and
+// verify a 4-byte PRF-blinded user hint in ConnID[16:20] = AES(tagKey, ConnID[0:16])[:4].
+// Indistinguishable from uniform random bytes to observers without psk, while letting multi-user
+// servers locate the matching user in ~2ns via hardware AES instructions.
+func DerivePSKCIDTagCipher(psk []byte) cipher.Block {
+	if len(psk) == 0 {
+		return nil
+	}
+	var ikmStack [128]byte
+	var ikm []byte
+	if need := len(pskIKMPrefix) + len(psk); need <= len(ikmStack) {
+		copy(ikmStack[:], pskIKMPrefix)
+		copy(ikmStack[len(pskIKMPrefix):], psk)
+		ikm = ikmStack[:need]
+	} else {
+		ikm = PrecomputePSKIKM(psk)
+	}
+	prk := hkdf.Extract(sha256.New, ikm, pskCIDTagLabelBytes)
+	var tagKey [16]byte
+	hkdfExpandSingleBlock(crypto.SHA256, prk, pskCIDTagLabelBytes, tagKey[:])
+	blk, err := aes.NewCipher(tagKey[:])
+	if err != nil {
+		return nil
+	}
+	return blk
+}
+
+// StampPSKCIDTag writes the 4-byte blinded PRF user tag into raw[16:20] from raw[0:16].
+func StampPSKCIDTag(tagCipher cipher.Block, raw *[protocol.MaxConnIDLen]byte) {
+	if tagCipher == nil {
+		return
+	}
+	var blk [16]byte
+	tagCipher.Encrypt(blk[:], raw[:16])
+	copy(raw[16:20], blk[:4])
+}
+
+// MatchPSKCIDTag checks whether cid[16:20] matches AES(tagCipher, cid[0:16])[:4].
+func MatchPSKCIDTag(tagCipher cipher.Block, cid []byte) bool {
+	var blk [16]byte
+	return MatchPSKCIDTagScratch(tagCipher, cid, blk[:])
+}
+
+// MatchPSKCIDTagScratch checks cid[16:20] using caller-provided 16B scratch memory so
+// scanning hundreds of users across cipher.Block incurs zero heap allocations.
+func MatchPSKCIDTagScratch(tagCipher cipher.Block, cid, scratch []byte) bool {
+	if tagCipher == nil || len(cid) != protocol.MaxConnIDLen || len(scratch) < 16 {
+		return false
+	}
+	tagCipher.Encrypt(scratch[:16], cid[:16])
+	return binary.LittleEndian.Uint32(scratch[:4]) == binary.LittleEndian.Uint32(cid[16:20])
+}
+
+// PSKProbeMidstate caches the per-packet HMAC(key=cid) inner/outer SHA-256/384 compression
+// midstate and reusable hash buffers across all candidate users during legacy fallback probing.
+type PSKProbeMidstate struct {
+	hash          crypto.Hash
+	hashLen       int
+	blockSize     int
+	hasMid        bool
+	inner, outer  hash.Hash
+	inUM, outUM   encoding.BinaryUnmarshaler
+	ipadSt        []byte
+	opadSt        []byte
+	macIn, macOut hash.Hash
+}
+
+var (
+	probeMidPool256 = sync.Pool{New: func() any { return newPSKProbeMidstate(crypto.SHA256) }}
+	probeMidPool384 = sync.Pool{New: func() any { return newPSKProbeMidstate(crypto.SHA384) }}
+)
+
+func newPSKProbeMidstate(h crypto.Hash) *PSKProbeMidstate {
+	inH, outH := h.New(), h.New()
+	inUM, ok1 := inH.(encoding.BinaryUnmarshaler)
+	outUM, ok2 := outH.(encoding.BinaryUnmarshaler)
+	return &PSKProbeMidstate{
+		hash:      h,
+		hashLen:   h.Size(),
+		blockSize: inH.BlockSize(),
+		hasMid:    ok1 && ok2,
+		inner:     inH,
+		outer:     outH,
+		inUM:      inUM,
+		outUM:     outUM,
+		ipadSt:    make([]byte, 0, 128),
+		opadSt:    make([]byte, 0, 128),
+		macIn:     h.New(),
+		macOut:    h.New(),
+	}
+}
+
+// AcquirePSKProbeMidstate precomputes the HMAC-Extract(salt=cid) ipad/opad block states once per packet.
+func AcquirePSKProbeMidstate(cipherSuiteID uint16, cid protocol.ConnectionID) *PSKProbeMidstate {
+	suite := getCipherSuite(cipherSuiteID)
+	var m *PSKProbeMidstate
+	if suite.Hash == crypto.SHA384 {
+		m = probeMidPool384.Get().(*PSKProbeMidstate)
+	} else {
+		m = probeMidPool256.Get().(*PSKProbeMidstate)
+	}
+	if m.hasMid {
+		var pad [128]byte
+		bs := m.blockSize
+		for i := range bs {
+			pad[i] = 0x36
+		}
+		for i, b := range cid.Bytes() {
+			pad[i] ^= b
+		}
+		m.inner.Reset()
+		m.inner.Write(pad[:bs])
+		inM, err1 := m.inner.(encoding.BinaryMarshaler).MarshalBinary()
+
+		for i := range bs {
+			pad[i] = 0x5c
+		}
+		for i, b := range cid.Bytes() {
+			pad[i] ^= b
+		}
+		m.outer.Reset()
+		m.outer.Write(pad[:bs])
+		outM, err2 := m.outer.(encoding.BinaryMarshaler).MarshalBinary()
+		if err1 == nil && err2 == nil {
+			m.ipadSt = append(m.ipadSt[:0], inM...)
+			m.opadSt = append(m.opadSt[:0], outM...)
+		} else {
+			m.ipadSt = m.ipadSt[:0]
+			m.opadSt = m.opadSt[:0]
+		}
+	}
+	return m
+}
+
+// ReleasePSKProbeMidstate returns m to its hash-specific pool.
+func ReleasePSKProbeMidstate(m *PSKProbeMidstate) {
+	if m == nil {
+		return
+	}
+	if m.hash == crypto.SHA384 {
+		probeMidPool384.Put(m)
+	} else {
+		probeMidPool256.Put(m)
+	}
+}
+
+func (m *PSKProbeMidstate) extractPRK(cidBytes, ikm, dst []byte) []byte {
+	if m != nil && m.hasMid && len(m.ipadSt) > 0 && len(m.opadSt) > 0 {
+		if m.inUM.UnmarshalBinary(m.ipadSt) == nil && m.outUM.UnmarshalBinary(m.opadSt) == nil {
+			m.inner.Write(ikm)
+			var innerSum [64]byte
+			inRes := m.inner.Sum(innerSum[:0])
+			m.outer.Write(inRes)
+			return m.outer.Sum(dst[:0])
+		}
+	}
+	ext := hmac.New(m.hash.New, cidBytes)
+	ext.Write(ikm)
+	return ext.Sum(dst[:0])
+}
+
+func (m *PSKProbeMidstate) expandSingleBlock(prk, info, dst []byte) []byte {
+	if m == nil {
+		return hkdfExpandSingleBlock(crypto.SHA256, prk, info, dst)
+	}
+	var pad [128]byte
+	bs := m.blockSize
+	for i := range bs {
+		pad[i] = 0x36
+	}
+	for i, b := range prk {
+		pad[i] ^= b
+	}
+	m.macIn.Reset()
+	m.macIn.Write(pad[:bs])
+	m.macIn.Write(info)
+	var one [1]byte
+	one[0] = 0x01
+	m.macIn.Write(one[:])
+	var innerSum [64]byte
+	inRes := m.macIn.Sum(innerSum[:0])
+
+	for i := range bs {
+		pad[i] = 0x5c
+	}
+	for i, b := range prk {
+		pad[i] ^= b
+	}
+	m.macOut.Reset()
+	m.macOut.Write(pad[:bs])
+	m.macOut.Write(inRes)
+	var fullBuf [64]byte
+	full := m.macOut.Sum(fullBuf[:0])
+	copy(dst, full[:len(dst)])
+	return dst
+}
+
+func (m *PSKProbeMidstate) expandLabelInto(secret []byte, label string, dst []byte) []byte {
+	var info [32]byte
+	binary.BigEndian.PutUint16(info[0:2], uint16(len(dst)))
+	info[2] = uint8(6 + len(label))
+	copy(info[3:9], "tls13 ")
+	copy(info[9:9+len(label)], label)
+	info[9+len(label)] = 0
+	return m.expandSingleBlock(secret, info[:10+len(label)], dst)
+}
 
 // PrecomputePSKIKM builds the immutable HKDF input keying material ("qfast-psk-v1|" || psk)
 // once per user so multi-user probing avoids repeated per-packet allocations.
@@ -134,6 +350,20 @@ func ProbePSKShortHeader(
 	raw, scratch []byte,
 	allowPhase1Reset bool,
 ) (pn protocol.PacketNumber, coldStartOK, decrypted bool) {
+	return ProbePSKShortHeaderWithMidstate(nil, ikm, psk, cid, cipherSuiteID, raw, scratch, allowPhase1Reset)
+}
+
+// ProbePSKShortHeaderWithMidstate authenticates an unknown short-header packet against one PSK candidate,
+// optionally reusing a precomputed per-packet cid HMAC midstate to avoid per-user hash allocations and
+// redundant ipad/opad block compressions.
+func ProbePSKShortHeaderWithMidstate(
+	mid *PSKProbeMidstate,
+	ikm, psk []byte,
+	cid protocol.ConnectionID,
+	cipherSuiteID uint16,
+	raw, scratch []byte,
+	allowPhase1Reset bool,
+) (pn protocol.PacketNumber, coldStartOK, decrypted bool) {
 	cidLen := cid.Len()
 	hdrLen := 1 + cidLen
 	if len(raw) < hdrLen+4+16 {
@@ -156,14 +386,20 @@ func ProbePSKShortHeader(
 
 	// HKDF-Extract(salt=cid, ikm) + HKDF-Expand(prk, "qfast-c2s-v1", hashLen).
 	var prkBuf, secretBuf [64]byte
-	ext := hmac.New(suite.Hash.New, cid.Bytes())
-	ext.Write(ikm)
-	prk := ext.Sum(prkBuf[:0])
-	clientSecret := hkdfExpandSingleBlock(suite.Hash, prk, []byte(pskClientLabel), secretBuf[:hashLen])
-
-	// Stage 1: derive ONLY hpKey and unmask first byte to prune 75% via reserved bits (0x18).
+	var prk, clientSecret []byte
 	var hpKeyBuf [32]byte
-	hpKey := hkdfExpandLabelInto(suite.Hash, clientSecret, "quic hp", hpKeyBuf[:suite.KeyLen])
+	var hpKey []byte
+	if mid != nil && mid.hash == suite.Hash {
+		prk = mid.extractPRK(cid.Bytes(), ikm, prkBuf[:0])
+		clientSecret = mid.expandSingleBlock(prk, pskClientLabelBytes, secretBuf[:hashLen])
+		hpKey = mid.expandLabelInto(clientSecret, "quic hp", hpKeyBuf[:suite.KeyLen])
+	} else {
+		ext := hmac.New(suite.Hash.New, cid.Bytes())
+		ext.Write(ikm)
+		prk = ext.Sum(prkBuf[:0])
+		clientSecret = hkdfExpandSingleBlock(suite.Hash, prk, pskClientLabelBytes, secretBuf[:hashLen])
+		hpKey = hkdfExpandLabelInto(suite.Hash, clientSecret, "quic hp", hpKeyBuf[:suite.KeyLen])
+	}
 	mask, ok := computeHPMask(suite, hpKey, raw[hdrLen+4:hdrLen+20])
 	if !ok {
 		return 0, false, false

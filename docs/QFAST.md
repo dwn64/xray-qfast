@@ -17,13 +17,13 @@
 
 ### 2.1 20 字节固定 `ConnID`
 ```
- 0       4                                      20
-+-------+---------------------------------------+
-| ts_4B |              rand_16B                 |
-+-------+---------------------------------------+
+ 0       4                             16        20
++-------+-----------------------------+---------+
+| ts_4B |           rand_12B          | tag_4B  |
++-------+-----------------------------+---------+
 ```
 - `ts_4B`：客户端建连时刻 Unix 秒（uint32 BE）。
-- `rand_16B`：CSPRNG 随机 128-bit 盐值（生日碰撞界 $2^{64}$，杜绝 AES-GCM nonce 复用）。
+- `rand_12B` + `tag_4B`：96-bit CSPRNG 随机盐值 + 4 字节 PRF 盲化用户提示（`AES-128(cidTagKey, ts_4B || rand_12B)[:4]`，无 `psk` 观察者与 16B 真随机数不可区分；旧服务端直接把完整 20B 作为不透明 HKDF 盐值 100% 向前兼容，新服务端先以单条预展开 AES 指令 `~2ns/user` 定位用户，未命中时无缝回退同包 `cid` HMAC-SHA256 midstate 慢路径以 100% 兼容旧客户端）。
 - 双向复用同一 20B `ConnID` 路由；禁用 `NEW_CONNECTION_ID` 轮换。
 
 ### 2.2 密钥派生（HKDF-SHA256）
@@ -95,7 +95,7 @@ Bytes 8..11: GroupID (uint32 BE; Type=3 时为单调递增 32-bit 序号)
    - `ModeAuto` 下启用三档分桶（小包桶 `<= 256B`、中包桶 `257..680B`、大包桶 `> 680B`），杜绝小 ACK 或中等包与满 MTU 大包混桶引起的 `maxLen` 校验膨胀（`ModeFixed` 保持双桶确定性分组）。
    - 当实测突发长度 `meanBurst >= 1.6` 且高 PPS 满足低延迟约束时，发送端大包桶自动启用 `2` 或 `4` 路并行块交错（Block Interleaving，零线协议变更），将连续突发丢包均摊到多个独立 FEC 分组。
    - 原包收到即刻 `WriteTo`（0ms 等待）；满 `D` 或触发 `flushMs`（默认 `8ms`）时以 `actualD` 结算生成校验包。
-   - **极速编码快路径 & 批量收发**：`D == 1` 直接拷贝（零矩阵运算）；`P == 1` 纯 XOR（接收端就地复用校验缓冲零分配）；`P >= 2` 复用无锁 `atomic.Pointer` 缓存的 `[33][33]reedsolomon.Encoder` + `sync.Pool` 缓冲，RS 编码完全移出 `txMu` 锁外执行，接收端同步采用 per-`rxPeer` 细粒度锁将 RS 解码移出全局 `rxMu`，并用单调环指针 `unsettledOff` 将未结算组扫描降至均摊 $O(1)$。Linux（含 Android）下启用 `recvmmsg`（32 包批量收）；零丢包（`P == 0` / `mode=off`）启用 `UDP_SEGMENT` GSO 单次系统调用发送，开启 FEC 丢包保护（`P > 0`）时切换 **`sendmmsg`（`WriteBatch`）** 独立 `sk_buff` 批量发送，并将周期性 OWD 时间戳探针同批附着在 `sendmmsg` 尾部，避免独立小包在 `fq_codel`/`CAKE` 中插队失真。
+   - **极速编码快路径 & 批量收发**：`D == 1` 直接拷贝（零矩阵运算）；`P == 1` 纯 XOR（接收端就地复用校验缓冲零分配）；`P >= 2` 复用无锁 `atomic.Pointer` 缓存的 `[33][33]rsEntry`（含预提取生成子矩阵）+ `WritePacketGSO` 锁外零池化延迟分片折叠（`P <= 3` 通过单栈缓冲流式 `EncodeIdx` 免分片池拷贝，接收端 `1/2` 包丢包走闭合 $\text{GF}(2^8)$ Cramer 法则零堆分配恢复并配合每对端热分片缓存），接收端采用 per-`rxPeer` 细粒度锁将 RS 解码移出全局 `rxMu`，并用单调环指针 `unsettledOff` 将未结算组扫描降至均摊 $O(1)$。Linux（含 Android）下启用 `recvmmsg`（32 包批量收）；零丢包（`P == 0` / `mode=off`）启用 `UDP_SEGMENT` GSO 单次系统调用发送，开启 FEC 丢包保护（`P > 0`）时切换 **`sendmmsg`（`WriteBatch`）** 独立 `sk_buff` 批量发送，并将周期性 OWD 时间戳探针（`Startup`/`ProbeUp` 探测期自动加密至 `25ms`，巡航期 `100ms`）同批附着在 `sendmmsg` 尾部，避免独立小包在 `fq_codel`/`CAKE` 中插队失真。
    - **`firstPktDup`（默认开启）**：新连接前 3 个包或空闲 `> 2s` 后的首个包直接双发（带 `Dup` 标志，接收端按位图去重，不重复解密），把冷启动首包丢包惩罚压到 0ms。
    - 超时提前结算的尾部小分组（`actualD <= 6`）按小包桶档位适度补强校验，兼顾小文件/RPC 尾延迟与满组大流带宽效率。
 
@@ -105,17 +105,17 @@ Bytes 8..11: GroupID (uint32 BE; Type=3 时为单调递增 32-bit 序号)
      - **`bandwidth`（`bias = 0.85`）**：尽可能拉满可用带宽，仅在边际有效吞吐划算时注入少量冗余。
    - **实时求解模型（`fec/dynamic.go`）**：
      - **同窗物理丢包与拥塞丢包分离**：反馈处理严格先更新 CC 再求解 FEC，使 `QueueExcessFrac()` 与当前窗口完全同步，并直接信任 CC 扣除外部共享队列底噪后的拥塞度（避免硬编码原始 OWD 门限绕过 `extQueueFloorMs`）。
-     - **贝叶斯物理丢包后验 + 精确 Markov MLE + 单次 `(D, P)` 2D 联合零分配 DP**：接收端统计精确丢包段数 `lossRuns`（兼容旧端 `maxBurst` 退回），发送端按 $\hat{\mu}_B = \text{lostTotal} / \text{lossRuns}$ 无偏估计平均突发长度；单次 $O(N^2)$ 栈上 Gilbert-Elliott DP 联合优化 `(D, P)` 最大化 $U(D, P) = \ln(\text{eff}(D, P)) - \lambda \cdot E_{\text{retx}}(D, P) - \text{delayPen}$，消除小 `D` 时的整数 `P/D` 量化悬崖；持续干净大流自然衰减至 **`P = 0`（0% 冗余 + `UDP_SEGMENT` GSO）**；小包桶（`≤256B`）复用同一求解器（`pps = 60, D ≤ 6`）。
+     - **贝叶斯物理丢包后验 + 精确线序 Markov MLE + 单次 `(I, D, P)` 联合零分配 DP**：接收端优先以抗交错打散的物理线序 `dataSeq` 统计精确丢包段数 `lossRuns`（兼容旧端 `maxBurst` 退回），并将 `120ms` 交付速率采样环与 `20ms` 紧急丢包重置解耦；发送端按 $\hat{\mu}_B = \text{lostTotal} / \text{lossRuns}$ 无偏估计平均突发长度，单次栈上 Gilbert-Elliott DP 跨可行交错步长 $I \in \{1, 2, 4\}$ 代入子抽样特征值衰减 $\rho^I$ 联合优化 $(I, D, P)$ 最大化 $U(I, D, P) = \ln(\text{eff}) - \lambda \cdot E_{\text{retx}} - \text{delayPen}$，消除交错与校验双重冗余及小 `D` 量化悬崖；持续干净大流自然衰减至 **`P = 0`（0% 冗余 + `UDP_SEGMENT` GSO）**；小包桶（`≤256B`）复用同一求解器（`pps = 60, D ≤ 6`）。
      - **RTT 比例动态结算间隔**：`flushMs = 0` 时连续计算 `clamp(srtt · lerp(0.045, 0.065, bias), 3ms, 12ms)`。
    - **旧版静态 profile（仅高级配置兼容保留）**：`balanced`（别名 `eco`，默认上限 `50%`）、`extreme`（全档位强保护）、`fixed`（`D:P`）与 `off`。
-   - **接收端隔离与安全**：服务端按 peer 彻底隔离 RTT 采样、乱序阈值、`RawLossBps`、`txPeer` / `rxPeer` 细粒度锁与 $O(1)$ 抽样 LRU 淘汰（支持 NAT 端口重绑定原地迁移）；未认证 RX 状态受独立配额限制（默认 `2 MiB`，通过 PSK AEAD 后晋升至 `64 MiB`）；多用户 0-RTT PSK 探测通过 Header Protection 保留位前置剪枝 75% 无效候选者 + 预计算 IKM/ResetKey + MRU 活跃优先；Stateless Reset 绕过 FEC 包装并令牌桶限速。
+   - **接收端隔离与安全**：服务端按 peer 彻底隔离 RTT 采样、乱序阈值、`RawLossBps`、`txPeer` / `rxPeer` 细粒度锁与 $O(1)$ 抽样 LRU 淘汰（支持 NAT 端口重绑定原地迁移）；未认证 RX 状态受独立配额限制（默认 `2 MiB`，通过 PSK AEAD 后晋升至 `64 MiB`）；多用户 0-RTT PSK 探测通过 `ConnID` 盲化 4B AES 标签前置 `~2ns/user` 定位（回退路径共享同包 `cid` HMAC midstate + Header Protection 保留位 75% 剪枝）+ 按源网段 `/24`（IPv6 `/48`）独立令牌桶抗扫描隔离 + $O(1)$ 哈希索引 MRU；`quicpsk` 在 `pskMode` 下启用连续包号（关闭随机跳号）与自适应 `ACK` 聚合频率（`2..16` 包动态合并，`6ms` 上界）；Stateless Reset 绕过 FEC 包装并令牌桶限速。
 
 3. **交错单次 `sendmmsg` 与动态 QUIC 包/时间双维度乱序容忍**
    - `P > 0` 时 `WritePacketGSO`（批缓冲 `48 KiB`）通过 scatter-gather `sendmmsg` 在每个满组后立刻交错插入校验片（零中间拷贝，`P == 1` 走零 `shardPool` 单缓冲 XOR）；实时结合块交错深度与 `ReorderPkts`/`ReorderAgeMs` 设置 QUIC 包乱序阈值与时间乱序偏移（BBR `pktRing` 保留窗口同步动态放宽，且即便 `P == 0`，QUIC `sentPacketHandler` 也会根据已验证虚假丢包自适应放宽 `adaptiveReorderPkt` 与 `adaptiveReorderTime`）。
 
 4. **彻底无状态化：闭环连续动态 Brutal、硬性外层 IP MTU 与动态 BDP 窗口**
    - **彻底无状态设计**：不分配/不使用 `deviceId`，不落盘或内存缓存任何客户端配置或历史链路状态；每次建连仅依赖 0-RTT 首包携带的 20 字节控制帧与实时反馈闭环。
-   - **连续动态 Brutal（默认 `auto` / `auto-bandwidth`）**：单一控制器由连续权重 `bias`（`0.25` / `0.85`）与实测信道量驱动（无静态参数表）：跳过对已滤波 OWD 的二次中值以削减相位滞后，所有 EWMA 与拥塞 streak 改为连续时间/RTT 归一化（抵御 20ms 紧急反馈引发的 5× 漂移），并维护 RTT 对齐的 `sentBps` 历史环以消除 1-RTT 发送/交付相移；Startup 遇到 `effQueueMs >= qHigh` 立即回撤至交付速率避免二次过冲，超过 20s 未见低队列时触发一次轻量诊断 Drain 防 OWD 基线漂移；Pacer 采用速率自适应低速突发下限（`2..10` 包）、`500µs` 细粒度 pacing 与 `48 KiB` 突发上限抑制浅队列 Policer 微突发；同时保留 `extQueueFloorMs` 外部共享队列识别、带时间窗交付增量自校验的物理丢包补偿及乱序 `cwndMultiplier` 放大。
+   - **连续动态 Brutal（默认 `auto` / `auto-bandwidth`）**：单一控制器由连续权重 `bias`（`0.25` / `0.85`）与实测信道量驱动（无静态参数表）：接收端 OWD 追踪内置有界线性时钟频偏（`<= 500 ppm` OLS）补偿且发送端跳过对已滤波 OWD 的二次中值以削减相位滞后，所有 EWMA、短窗紧急反馈交付速率合成与拥塞 streak 均按连续时间/RTT 归一化（抵御 20ms 紧急反馈引发的漂移与 Policer 盲区），并维护 RTT 对齐的 `sentBps` 历史环以消除 1-RTT 发送/交付相移；Startup 遇到 `effQueueMs >= qHigh` 立即回撤至交付速率避免二次过冲，超过 20s 未见低队列时触发一次轻量诊断 Drain 防 OWD 基线漂移；Pacer 采用速率自适应低速突发下限（`2..10` 包）、`500µs` 细粒度 pacing 与按速率/Policer 状态动态收缩的 `maxBurstCap`（`2*MDS..48 KiB`）抑制浅队列 Policer 微突发；同时保留 `extQueueFloorMs` 外部共享队列识别、带时间窗交付增量自校验的物理丢包补偿及乱序 `cwndMultiplier` 放大。
    - **硬性外层 IP MTU（`mtu = 0` 默认 `1280`）**：完全移除主动 MTU 探测（PMTUD）、带宽 chirp 探测与黑洞回退。外层 IP 包 MTU 默认 `1280`（RFC 8200 IPv6 最小保证路径 MTU，扣除最坏 60B 外层开销 `40B IPv6 + 8B UDP + 12B FEC` 后内层 QUIC 载荷固定 `1220B`），支持显式配置 `860..1500`（对应 QUIC 载荷 `800..1440B`）。两端解析后的 MTU 必须**严格一致**，否则服务端在首包校验时直接以 `0x4d54` (`mtu mismatch`) 断开连接。
    - **动态 BDP 接收窗口（`streamReceiveWindow = 0` / `connReceiveWindow = 0`，默认）**：启用 `quicpsk` 内置 RTT/吞吐自动扩容：初始保持 `8 / 20 MiB`（零空闲内存浪费，与 0-RTT 静态参数对齐），高 BDP 大流自动翻倍至客户端 **`64 / 160 MiB`**（服务端 **`48 / 128 MiB`**）；高级配置显式填写时固定为 `Initial == Max`。
    - **静态 Brutal / BBR（高级配置兼容保留）**：静态 Brutal（`upMbps`/`downMbps > 0`）按 `max(计划比, 实测发出字节比)` 折算线速；BBR 保留 `aggressive`/`standard`/`conservative`；可选环境变量 `QFAST_STATS_FILE=/path/to/stats.json` 输出聚合调试统计。

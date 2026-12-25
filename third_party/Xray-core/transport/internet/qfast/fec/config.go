@@ -26,7 +26,10 @@ const (
 	HeaderSize, FeedbackSize                 = 12, 40
 	owdFrameSize, owdBucketCount             = 16, 8
 	owdMaxJumpUs                             = 10_000_000
-	owdSendSpacing, owdBucketDuration        = 100 * time.Millisecond, 2500 * time.Millisecond
+	owdSendSpacing, owdFastSendSpacing       = 100 * time.Millisecond, 25 * time.Millisecond
+	owdBucketDuration                        = 2500 * time.Millisecond
+	owdMaxSkewPpm, owdMaxSkewFitPpm          = 500.0, 550.0
+	owdMaxSkewResidualUs                     = 1500.0
 	MaxDataShards, MaxParityShards           = 32, 32
 	MaxTotalShards                           = 48
 	MaxPayloadSize, MaxShardBufSize          = 1452, 1454
@@ -204,13 +207,14 @@ type owdBucket struct {
 	minOffUs int32
 }
 
-// owdTracker estimates relative one-way queuing delay with a windowed min-offset baseline
-// and a 3-sample median filter to reject single-packet scheduling spikes.
+// owdTracker estimates relative one-way queuing delay with a windowed min-offset baseline,
+// bounded linear clock-skew compensation, and a 3-sample median filter.
 type owdTracker struct {
-	init, valid            bool
+	init, valid, hasSkew   bool
 	lastAt                 time.Time
 	buckets                [owdBucketCount]owdBucket
 	curIdx, recCnt, recPos int
+	skewPpm                float64
 	recent                 [3]uint16
 }
 
@@ -225,6 +229,7 @@ func (o *owdTracker) record(sendMonoUs uint32, now time.Time) uint16 {
 	}
 	o.lastAt = now
 	if b := &o.buckets[o.curIdx]; !b.set || now.Sub(b.started) >= owdBucketDuration {
+		o.updateSkew(now)
 		o.curIdx = (o.curIdx + 1) % owdBucketCount
 		o.buckets[o.curIdx] = owdBucket{set: true, started: now, minOffUs: offUs}
 	} else if int32(offUs-b.minOffUs) < 0 {
@@ -239,14 +244,89 @@ func (o *owdTracker) record(sendMonoUs uint32, now time.Time) uint16 {
 	return o.median()
 }
 
+// updateSkew fits an ordinary-least-squares line over completed bucket minima to track
+// hardware crystal / NTP slew drift (<= 500 ppm) without mistaking steep congestion ramps for skew.
+func (o *owdTracker) updateSkew(now time.Time) {
+	maxAge := owdBucketCount * owdBucketDuration
+	var xs, ys [owdBucketCount]float64
+	var t0 time.Time
+	var y0 int32
+	n := 0
+	var sumX, sumY, minX, maxX float64
+	for i := range o.buckets {
+		b := &o.buckets[i]
+		if !b.set || now.Sub(b.started) > maxAge {
+			continue
+		}
+		if n == 0 {
+			t0, y0 = b.started, b.minOffUs
+		}
+		x := b.started.Sub(t0).Seconds()
+		y := float64(int32(b.minOffUs - y0))
+		xs[n], ys[n] = x, y
+		sumX += x
+		sumY += y
+		if n == 0 || x < minX {
+			minX = x
+		}
+		if n == 0 || x > maxX {
+			maxX = x
+		}
+		n++
+	}
+	if n < 4 || maxX-minX < 7.0 {
+		return
+	}
+	meanX, meanY := sumX/float64(n), sumY/float64(n)
+	var sxx, sxy float64
+	for i := range n {
+		dx := xs[i] - meanX
+		sxx += dx * dx
+		sxy += dx * (ys[i] - meanY)
+	}
+	if sxx <= 1.0 {
+		return
+	}
+	slope := sxy / sxx
+	if slope < -owdMaxSkewFitPpm || slope > owdMaxSkewFitPpm {
+		return
+	}
+	var maxRes float64
+	for i := range n {
+		res := (ys[i] - meanY) - slope*(xs[i]-meanX)
+		if res < 0 {
+			res = -res
+		}
+		if res > maxRes {
+			maxRes = res
+		}
+	}
+	if maxRes > owdMaxSkewResidualUs {
+		return
+	}
+	clamped := clampVal(slope, -owdMaxSkewPpm, owdMaxSkewPpm)
+	if !o.hasSkew {
+		o.skewPpm, o.hasSkew = clamped, true
+	} else {
+		o.skewPpm = 0.35*clamped + 0.65*o.skewPpm
+	}
+}
+
 func (o *owdTracker) minOffset(now time.Time) (best int32, found bool) {
 	maxAge := owdBucketCount * owdBucketDuration
 	for i := range o.buckets {
 		b := &o.buckets[i]
-		if !b.set || now.Sub(b.started) > maxAge {
+		age := now.Sub(b.started)
+		if !b.set || age > maxAge {
 			b.set = false
-		} else if !found || int32(b.minOffUs-best) < 0 {
-			best, found = b.minOffUs, true
+			continue
+		}
+		proj := b.minOffUs
+		if o.hasSkew && age > 0 {
+			proj += int32(o.skewPpm * age.Seconds())
+		}
+		if !found || int32(proj-best) < 0 {
+			best, found = proj, true
 		}
 	}
 	return
@@ -277,8 +357,12 @@ func (tp *txPeer) claimOwdSlot(now time.Time) bool {
 	if tp == nil {
 		return false
 	}
+	spacing := owdSendSpacing
+	if tp.isFastOwdProbe() {
+		spacing = owdFastSendSpacing
+	}
 	nowNs, prevNs := now.UnixNano(), tp.lastOwdNs.Load()
-	return (prevNs <= 0 || nowNs-prevNs >= int64(owdSendSpacing)) && tp.lastOwdNs.CompareAndSwap(prevNs, nowNs)
+	return (prevNs <= 0 || nowNs-prevNs >= int64(spacing)) && tp.lastOwdNs.CompareAndSwap(prevNs, nowNs)
 }
 
 func (tp *txPeer) tryClaimOwdFrame(now time.Time) (pkt [owdFrameSize]byte, ok bool) {

@@ -321,12 +321,21 @@ func (pc *PacketConn) UnbindPeerHooks(addr net.Addr) {
 	if tp := pc.txPeerFor(addr, false); addr != nil && pc.cfg.IsServer && tp != nil {
 		tp.controller().setPeerHooks(nil, nil)
 		tp.feedbackFn.Store(nil)
+		tp.fastOwdFn.Store(nil)
 	}
 }
 
 func (pc *PacketConn) BindPeerFeedback(addr net.Addr, fn func(LinkFeedback)) {
 	if tp := pc.txPeerFor(addr, addr != nil && pc.cfg.IsServer); tp != nil {
 		storeFn(&tp.feedbackFn, fn)
+	}
+}
+
+func (pc *PacketConn) SetPeerFastOWDFn(addr net.Addr, fn func() bool) {
+	if pc != nil {
+		if tp := pc.lookupOrCreateTXPeer(addr); tp != nil {
+			storeFn(&tp.fastOwdFn, fn)
+		}
 	}
 }
 
@@ -661,19 +670,23 @@ func (tp *txPeer) checkLargeResumeLocked(ctrl *adaptiveController, now time.Time
 }
 
 func (tp *txPeer) appendBucketShardLocked(
-	bkt *txBucket, seg []byte, d, parity int, now time.Time, baseFlags uint8,
+	bkt *txBucket, seg []byte, d, parity int, now time.Time, baseFlags uint8, deferCopy bool,
 ) (gid uint32, idx int, dseq uint16, flags uint8) {
 	if bkt.count == 0 {
 		if baseFlags&flagSmallBucket == 0 {
 			bkt.groupID = tp.allocLargeGroupIDLocked()
 		}
 		bkt.plannedD, bkt.plannedP, bkt.startedAt = d, parity, now
-		bkt.maxLen, bkt.xorMode = 0, parity == 1 && d >= 2
+		bkt.maxLen, bkt.xorLen, bkt.xorMode, bkt.hasDeferred = 0, 0, parity == 1 && d >= 2, false
 	}
 	gid, idx, dseq, flags = bkt.groupID, bkt.count, tp.dataSeq, baseFlags
 	tp.dataSeq++
 	if bkt.xorMode {
 		flags |= flagXOROnly
+	}
+	if deferCopy {
+		bkt.addDeferred(seg, bkt.xorMode)
+	} else if bkt.xorMode {
 		bkt.addXOR(seg)
 	} else {
 		bkt.addRS(seg)
@@ -828,7 +841,7 @@ func (pc *PacketConn) writeGSOFECLocked(
 			bkt = &tp.large[tp.interleaveCur%uint32(interleave)]
 			tp.interleaveCur++
 		}
-		gid, idx, dseq, flags := tp.appendBucketShardLocked(bkt, seg, d, parity, now, flagDataSeq)
+		gid, idx, dseq, flags := tp.appendBucketShardLocked(bkt, seg, d, parity, now, flagDataSeq, true)
 		var item txPacketIov
 		encodeHeader(item.hdr[:], frameData, flags, uint8(dseq>>8), uint8(dseq), uint8(idx), sessID, gid)
 		item.payload = seg
@@ -843,6 +856,9 @@ func (pc *PacketConn) writeGSOFECLocked(
 			}
 		}
 	}
+	// Materialize only the partial (< plannedD) leftover open buckets before unlocking;
+	// all completed groups detached above encode directly from b outside tp.mu with zero pool copies!
+	tp.materializeOpenBucketsLocked()
 	needSignalFlush := tp.hasOpenBucketsLocked() && pc.setPeerActiveLocked(tp, true)
 	tp.recordWireBytesKindLocked(uint64(len(b)), uint64(len(b)+segCount*HeaderSize)+prechargedParity, true, now)
 	tp.mu.Unlock()
@@ -928,26 +944,59 @@ func padShards(dst [][]byte, src []*[]byte, lens []int, n, shardSize int) {
 }
 
 func fillParityIovs(dg *detachedParityGroup, dst []txPacketIov) (*[]byte, uint64, uint64, bool) {
-	if dg.xorMode && dg.actualP == 1 && dg.xorBuf != nil {
-		encodeHeader(dst[0].hdr[:], frameParity, dg.flags, uint8(dg.actualD), 1, uint8(dg.actualD), dg.sessionID, dg.groupID)
-		dst[0].payload = (*dg.xorBuf)[:dg.shardSize]
-		return nil, 1, uint64(HeaderSize + dg.shardSize), true
+	if dg.xorMode && dg.actualP == 1 {
+		if dg.hasDeferred {
+			if dg.xorBuf == nil {
+				dg.xorBuf = shardPool.get(MaxShardBufSize)
+				dg.xorLen = 0
+			}
+			for i := range dg.actualD {
+				if seg := dg.rawSegs[i]; seg != nil {
+					xorFold(&dg.xorBuf, &dg.xorLen, seg, true)
+					dg.rawSegs[i] = nil
+				}
+			}
+			dg.hasDeferred = false
+			dg.shardSize = max(dg.shardSize, dg.xorLen)
+		}
+		if dg.xorBuf != nil {
+			encodeHeader(dst[0].hdr[:], frameParity, dg.flags, uint8(dg.actualD), 1, uint8(dg.actualD), dg.sessionID, dg.groupID)
+			dst[0].payload = (*dg.xorBuf)[:dg.shardSize]
+			return nil, 1, uint64(HeaderSize + dg.shardSize), true
+		}
 	}
-	work := rsWorkPool.Get().(*[MaxTotalShards][]byte)
-	defer func() {
-		clear(work[:dg.actualD+dg.actualP])
-		rsWorkPool.Put(work)
-	}()
-	padShards(work[:], dg.shards[:], dg.lens[:], dg.actualD, dg.shardSize)
 	need := dg.actualP * dg.shardSize
 	parBuf := getParityBuf(need)
 	pSlice := (*parBuf)[:need]
-	for i := range dg.actualP {
-		work[dg.actualD+i] = pSlice[i*dg.shardSize : (i+1)*dg.shardSize]
-	}
-	if err := encodeParity(work[:dg.actualD+dg.actualP], dg.actualD, dg.actualP, dg.shardSize); err != nil {
-		putParityBuf(parBuf)
-		return nil, 0, 0, false
+	if dg.hasDeferred && dg.actualP <= 3 {
+		if err := encodeParityIncremental(dg, pSlice); err != nil {
+			putParityBuf(parBuf)
+			return nil, 0, 0, false
+		}
+	} else {
+		if dg.hasDeferred {
+			for i := range dg.actualD {
+				if seg := dg.rawSegs[i]; seg != nil {
+					sb := shardPool.get(MaxShardBufSize)
+					slen := encodeDataShard(*sb, seg)
+					dg.shards[i], dg.lens[i] = sb, slen
+					dg.rawSegs[i] = nil
+				}
+			}
+			dg.hasDeferred = false
+		}
+		work := rsWorkPool.Get().(*[MaxTotalShards][]byte)
+		padShards(work[:], dg.shards[:], dg.lens[:], dg.actualD, dg.shardSize)
+		for i := range dg.actualP {
+			work[dg.actualD+i] = pSlice[i*dg.shardSize : (i+1)*dg.shardSize]
+		}
+		err := encodeParity(work[:dg.actualD+dg.actualP], dg.actualD, dg.actualP, dg.shardSize)
+		clear(work[:dg.actualD+dg.actualP])
+		rsWorkPool.Put(work)
+		if err != nil {
+			putParityBuf(parBuf)
+			return nil, 0, 0, false
+		}
 	}
 	for i := range dg.actualP {
 		encodeHeader(
@@ -1081,7 +1130,7 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		bkt = &tp.large[tp.interleaveCur%uint32(interleave)]
 		tp.interleaveCur++
 	}
-	gid, idx, dseq, flags := tp.appendBucketShardLocked(bkt, p, d, parity, now, baseFlags)
+	gid, idx, dseq, flags := tp.appendBucketShardLocked(bkt, p, d, parity, now, baseFlags, false)
 	var detached detachedParityGroup
 	var hasDetached, needSignalFlush bool
 	var prechargedParity uint64
@@ -1604,7 +1653,7 @@ func (pc *PacketConn) acceptShardPeerLocked(
 	rp.loss.recordWireArrival(HeaderSize+len(payload), now)
 	refundLateLoss(rp, g, now, isData, false)
 	directN := 0
-	if g.ingestShard(idx, payload, isData, isXOR, &pc.rxBudget, rp.isAuthenticated()) {
+	if g.ingestShardPeer(idx, payload, isData, isXOR, &pc.rxBudget, rp.isAuthenticated(), rp) {
 		directN = pc.tryRecoverLocked(rp, g, addr, directDst)
 	}
 	fb, wake, syncDirty := pc.finishRXFeedbackPeerLocked(rp, now)
@@ -1673,6 +1722,7 @@ func (pc *PacketConn) handleRXParity(
 		}
 		if g.actualD == actualD && g.actualP == actualP && g.parityLen == len(payload) &&
 			(!g.xorMode || actualP == 1) && g.receivedMask&bit == 0 {
+			rp.loss.wireParityRx++
 			directN, fb, wake, syncDirty = pc.acceptShardPeerLocked(rp, g, idx, bit, payload, false, isXOR, addr, now, directDst)
 		}
 	}
@@ -1875,7 +1925,7 @@ func refundLateLoss(rp *rxPeer, g *rxGroup, now time.Time, isData, alwaysReorder
 
 func (pc *PacketConn) tryRecoverLocked(rp *rxPeer, g *rxGroup, addr net.Addr, directDst []byte) int {
 	d, p := g.actualD, g.actualP
-	if d <= 0 || g.done || g.tryFinish(&pc.rxBudget) || g.receivedCount < d ||
+	if d <= 0 || g.done || g.tryFinishPeer(&pc.rxBudget, rp) || g.receivedCount < d ||
 		g.parityLen < 3 || g.maxDataLen > g.parityLen {
 		return 0
 	}
@@ -1902,7 +1952,7 @@ func (pc *PacketConn) tryRecoverLocked(rp *rxPeer, g *rxGroup, addr net.Addr, di
 		}
 		missingMask := fullDataMask &^ g.deliveredMask
 		if missingMask == 0 || missingMask&(missingMask-1) != 0 {
-			g.tryFinish(&pc.rxBudget)
+			g.tryFinishPeer(&pc.rxBudget, rp)
 			return 0
 		}
 		deliver((*g.xorBuf)[:shardSize], missingMask)
@@ -1917,7 +1967,7 @@ func (pc *PacketConn) tryRecoverLocked(rp *rxPeer, g *rxGroup, addr net.Addr, di
 			}
 		}
 		for k := range nPooled {
-			shardPool.put(pooled[k])
+			rp.freeShard(pooled[k])
 		}
 		clear(work[:d+p])
 		rsWorkPool.Put(work)
@@ -1933,6 +1983,6 @@ func (pc *PacketConn) tryRecoverLocked(rp *rxPeer, g *rxGroup, addr net.Addr, di
 			rp.loss.checkSpike(recovered)
 		}
 	}
-	g.tryFinish(&pc.rxBudget)
+	g.tryFinishPeer(&pc.rxBudget, rp)
 	return directN
 }

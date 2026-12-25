@@ -20,9 +20,10 @@ type dynamicFECInput struct {
 	bias, ewmaPPS, ewmaPhysLoss   float64
 	longPhysRx, longPhysLost      float64
 	meanBurst, owdExcessFrac      float64
+	tailFlushRatio                float64
 	txBytesSinceIdle, linkRateBps uint64
 	srtt                          time.Duration
-	explicitMaxOH                 bool
+	explicitMaxOH, allowInterleave bool
 	maxOHPct, fixedD              int
 }
 
@@ -45,6 +46,14 @@ func lerpFloat(a, b, t float64) float64 { return a + (b-a)*t }
 // log(efficiency) - lambda*E[unrecovered] - delayPenalty over a single-pass
 // two-state Gilbert-Elliott Markov burst-loss DP (zero heap allocations).
 func solveDynamicDP(in dynamicFECInput) (d, p int, expRetx float64) {
+	d, p, _, expRetx = solveDynamicDPJoint(in)
+	return d, p, expRetx
+}
+
+// solveDynamicDPJoint jointly selects optimal (d, p, interleave) across feasible block-interleaving
+// strides I in {1, 2, 4}, modeling the I-step sub-sampled Markov eigenvalue decay rho^I so burst
+// channels do not double-pay for both block interleaving and un-interleaved burst parity.
+func solveDynamicDPJoint(in dynamicFECInput) (d, p, interleave int, expRetx float64) {
 	bias, srtt := clampVal(in.bias, 0, 1), in.srtt
 	if srtt <= 0 {
 		srtt = 120 * time.Millisecond
@@ -109,6 +118,7 @@ func solveDynamicDP(in dynamicFECInput) (d, p int, expRetx float64) {
 	if in.fixedD == 0 {
 		gsoCost = 0.010 * (1.0 - math.Exp(-pps/600.0))
 	}
+	tailInflate := clampVal(in.tailFlushRatio-1.0, 0, 0.25)
 
 	maxPForD := func(cd int) int {
 		mp := min(MaxParityShards, MaxTotalShards-cd, cd)
@@ -125,64 +135,111 @@ func solveDynamicDP(in dynamicFECInput) (d, p int, expRetx float64) {
 	}
 	nMax = min(nMax, MaxTotalShards)
 	if nMax <= 0 || pHat <= 0 {
-		return dTarget, 0, pHat
+		return dTarget, 0, 1, pHat
 	}
 
-	p01, p10 := pHat, 1.0-pHat
+	baseP01, baseP10 := pHat, 1.0-pHat
 	if burst > 1.0/(1.0-pHat)+1e-6 {
-		p10 = clampVal(1.0/burst, 0.05, 1.0-pHat)
-		p01 = clampVal(p10*pHat/(1.0-pHat), 0, 0.95)
+		baseP10 = clampVal(1.0/burst, 0.05, 1.0-pHat)
+		baseP01 = clampVal(baseP10*pHat/(1.0-pHat), 0, 0.95)
 	}
-	stay0, stay1 := 1.0-p01, 1.0-p10
+	rho := clampVal(1.0-baseP01-baseP10, 0, 0.98)
+
+	var strides [3]int
+	strideCnt := 1
+	strides[0] = 1
+	maxILDelay := clampVal(srttSec*0.12, 0.006, 0.015)
+	if in.allowInterleave && in.fixedD == 0 && dHi >= 8 && burst >= 1.6 && rho > 0.05 {
+		minFeasibleD := max(dLo, 8)
+		if pps >= float64(2*minFeasibleD)/maxILDelay {
+			strides[strideCnt] = 2
+			strideCnt++
+		}
+		if burst >= 2.8 && pps >= float64(4*minFeasibleD)/maxILDelay {
+			strides[strideCnt] = 4
+			strideCnt++
+		}
+	}
+
 	var dp0, dp1 [MaxTotalShards + 1]float64
 	var suffixExp [MaxTotalShards + 2]float64
-	dp0[0], dp1[1] = 1.0-pHat, pHat
 
 	// Baseline P=0 utility at dTarget.
-	bestD, bestP, bestU, bestER := dTarget, 0, -lambda*pHat, pHat
+	bestD, bestP, bestIL, bestU, bestER := dTarget, 0, 1, -lambda*pHat, pHat
 	delayWeight := lerpFloat(0.28, 0.12, bias)
 	effPPS := max(pps, 150.0)
 
-	for n := 1; n <= nMax; n++ {
-		if n > 1 {
-			for k := n - 1; k >= 0; k-- {
-				v0, v1 := dp0[k], dp1[k]
-				dp0[k] = v0*stay0 + v1*p10
-				dp1[k+1] = v0*p01 + v1*stay1
+	for si := range strideCnt {
+		il := strides[si]
+		p01, p10 := baseP01, baseP10
+		if il > 1 {
+			rhoI := rho * rho
+			if il == 4 {
+				rhoI = rhoI * rhoI
 			}
-			dp1[0] = 0
+			p10 = clampVal((1.0-pHat)*(1.0-rhoI), 0.05, 1.0-pHat)
+			p01 = clampVal(pHat*(1.0-rhoI), 0, 0.95)
 		}
-		if n < dLo {
-			continue
+		stay0, stay1 := 1.0-p01, 1.0-p10
+		clear(dp0[:nMax+1])
+		clear(dp1[:nMax+1])
+		dp0[0], dp1[1] = 1.0-pHat, pHat
+
+		ilDLo := dLo
+		if il > 1 {
+			ilDLo = max(dLo, 8)
 		}
-		acc := 0.0
-		suffixExp[n+1] = 0
-		for k := n; k >= 1; k-- {
-			acc += float64(k) * (dp0[k] + dp1[k])
-			suffixExp[k] = acc
-		}
-		cdHi := min(dHi, n)
-		for cd := dLo; cd <= cdHi; cd++ {
-			candP := n - cd
-			if candP == 0 || candP > maxPForD(cd) {
+		for n := 1; n <= nMax; n++ {
+			if n > 1 {
+				for k := n - 1; k >= 0; k-- {
+					v0, v1 := dp0[k], dp1[k]
+					dp0[k] = v0*stay0 + v1*p10
+					dp1[k+1] = v0*p01 + v1*stay1
+				}
+				dp1[0] = 0
+			}
+			if n < ilDLo {
 				continue
 			}
-			er := suffixExp[candP+1] / float64(n)
-			eff := (float64(cd) / float64(n)) * (1.0 - gsoCost)
-			var delayPen float64
-			if in.fixedD == 0 && cd != dTarget {
-				if cd > dTarget {
-					extraSec := float64(cd-dTarget) / effPPS
-					delayPen = delayWeight * (extraSec / srttSec)
-				}
-				delayPen += 0.0005 * math.Abs(float64(cd-dTarget)) / float64(max(dTarget, 4))
+			acc := 0.0
+			suffixExp[n+1] = 0
+			for k := n; k >= 1; k-- {
+				acc += float64(k) * (dp0[k] + dp1[k])
+				suffixExp[k] = acc
 			}
-			if u := math.Log(eff) - lambda*er - delayPen; u > bestU {
-				bestD, bestP, bestU, bestER = cd, candP, u, er
+			cdHi := min(dHi, n)
+			for cd := ilDLo; cd <= cdHi; cd++ {
+				if il > 1 && pps < float64(il*cd)/maxILDelay {
+					break
+				}
+				candP := n - cd
+				if candP == 0 || candP > maxPForD(cd) {
+					continue
+				}
+				er := suffixExp[candP+1] / float64(n)
+				tailScale := 1.0
+				if tailInflate > 0 && cd > 6 {
+					tailScale = 1.0 - tailInflate*clampVal(float64(cd-6)/26.0, 0, 1.0)*0.35
+				}
+				eff := (float64(cd) / float64(n)) * (1.0 - gsoCost) * tailScale
+				var delayPen float64
+				if in.fixedD == 0 {
+					// Account for expected FEC block/interleave recovery HoL wait on repaired packets.
+					recWaitSec := float64(il*cd) * 0.5 / effPPS
+					delayPen = delayWeight * pHat * (recWaitSec / srttSec)
+					if cd > dTarget {
+						extraSec := float64(cd-dTarget) / effPPS
+						delayPen += delayWeight * (extraSec / srttSec)
+					}
+					delayPen += 0.0005 * math.Abs(float64(cd-dTarget)) / float64(max(dTarget, 4))
+				}
+				if u := math.Log(eff) - lambda*er - delayPen; u > bestU {
+					bestD, bestP, bestIL, bestU, bestER = cd, candP, il, u, er
+				}
 			}
 		}
 	}
-	return bestD, bestP, bestER
+	return bestD, bestP, bestIL, bestER
 }
 
 // computeInterleaveDepth picks sender block-interleaving depth (1, 2, or 4)

@@ -884,6 +884,14 @@ func (h *sentPacketHandler) SetReorderThreshold(pktThreshold int64, lossDelayOff
 	h.reorderAdaptEnabled.Store(true)
 }
 
+// DisablePacketNumberSkipping switches application-data packet numbers to contiguous sequential
+// numbering for mutually PSK-authenticated connections (eliminating artificial ACK range gaps).
+func (h *sentPacketHandler) DisablePacketNumberSkipping() {
+	if h.appDataPackets != nil {
+		h.appDataPackets.pns = newSequentialPacketNumberGenerator(h.appDataPackets.pns.Peek())
+	}
+}
+
 func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protocol.EncryptionLevel) {
 	h.lostPacketsInfo = h.lostPacketsInfo[:0]
 	pnSpace := h.getPacketNumberSpace(encLevel)

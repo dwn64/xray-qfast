@@ -3,6 +3,7 @@ package common
 import (
 	"math"
 	"math/bits"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/internal/quicpsk/congestion"
@@ -20,7 +21,8 @@ const (
 // Pacer implements a token-bucket packet pacer driven by a dynamic bandwidth callback.
 type Pacer struct {
 	budgetAtLastSent, maxDatagramSize congestion.ByteCount
-	maxBurstCap                       congestion.ByteCount
+	maxBurstCap                       atomic.Int64
+	tightBurstCap                     atomic.Bool
 	minPacingDelay                    time.Duration
 	lastSentTime                      monotime.Time
 	getBandwidth                      func() congestion.ByteCount
@@ -46,7 +48,17 @@ func (p *Pacer) SetMinPacingDelay(d time.Duration) {
 // SetMaxBurstBytes caps the token-bucket burst size (0 disables the cap) to limit shallow-policer microbursts.
 func (p *Pacer) SetMaxBurstBytes(capBytes congestion.ByteCount) {
 	if capBytes >= 0 {
-		p.maxBurstCap = capBytes
+		p.maxBurstCap.Store(int64(capBytes))
+		p.tightBurstCap.Store(false)
+	}
+}
+
+// SetDynamicBurstCap atomically updates maxBurstCap and optionally lowers the packet-floor to 2*MDS
+// when smoothing microbursts across shallow token-bucket policers.
+func (p *Pacer) SetDynamicBurstCap(capBytes congestion.ByteCount, tightFloor bool) {
+	if capBytes >= 0 {
+		p.maxBurstCap.Store(int64(capBytes))
+		p.tightBurstCap.Store(tightFloor)
 	}
 }
 
@@ -88,8 +100,12 @@ func (p *Pacer) maxBurstSize(bw congestion.ByteCount) congestion.ByteCount {
 		}
 	}
 	burst := max(scaleTimeBandwidth(bw, burstNs), pktBurst)
-	if p.maxBurstCap > 0 {
-		burst = min(burst, max(p.maxBurstCap, pktBurst))
+	if maxCap := congestion.ByteCount(p.maxBurstCap.Load()); maxCap > 0 {
+		floor := pktBurst
+		if p.tightBurstCap.Load() && p.maxDatagramSize > 0 {
+			floor = min(pktBurst, minBurstPackets*p.maxDatagramSize)
+		}
+		burst = min(burst, max(maxCap, floor))
 	}
 	return burst
 }

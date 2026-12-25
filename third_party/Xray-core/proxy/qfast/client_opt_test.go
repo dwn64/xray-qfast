@@ -54,3 +54,44 @@ func TestUDPBalancedFragmentationAvoidsSmallTail(t *testing.T) {
 		t.Fatalf("reassembled payload mismatch: got %v", assembled)
 	}
 }
+
+func TestServerFirstPortDetectionAndDefraggerZeroAllocBuffer(t *testing.T) {
+	if !isServerFirstTCPPort(22) || !isServerFirstTCPPort(3306) || isServerFirstTCPPort(443) || isServerFirstTCPPort(80) {
+		t.Fatal("unexpected server-first TCP port classification")
+	}
+
+	var df Defragger
+	dest := net.UDPDestination(net.IPAddress([]byte{8, 8, 8, 8}), 443)
+	p0, p1 := bytes.Repeat([]byte("A"), 600), bytes.Repeat([]byte("B"), 600)
+	want := append(append([]byte(nil), p0...), p1...)
+
+	// Warm slot 0 once, then verify out-of-order FeedIntoBuffer allocates 0 heap objects per datagram.
+	for pktID := uint16(1); pktID <= 2; pktID++ {
+		if b := df.FeedIntoBuffer(&UDPMessage{PacketID: pktID, FragID: 1, FragCount: 2, Dest: dest, Data: p1}); b != nil {
+			t.Fatal("expected nil on first out-of-order fragment")
+		}
+		b := df.FeedIntoBuffer(&UDPMessage{PacketID: pktID, FragID: 0, FragCount: 2, Dest: dest, Data: p0})
+		if b == nil || !bytes.Equal(b.Bytes(), want) {
+			t.Fatalf("pkt %d FeedIntoBuffer mismatch", pktID)
+		}
+		b.Release()
+	}
+
+	var seq uint16 = 10
+	m1 := UDPMessage{FragID: 1, FragCount: 2, Dest: dest, Data: p1}
+	m0 := UDPMessage{FragID: 0, FragCount: 2, Dest: dest, Data: p0}
+	allocs := testing.AllocsPerRun(50, func() {
+		seq++
+		m1.PacketID, m0.PacketID = seq, seq
+		_ = df.FeedIntoBuffer(&m1)
+		b := df.FeedIntoBuffer(&m0)
+		if b == nil {
+			t.Fatal("expected assembled buffer")
+		}
+		b.Release()
+	})
+	// Under -race, buf.Pool (sync.Pool) randomly drops 25% of Put calls; without -race, <=1.
+	if allocs > 2.0 {
+		t.Fatalf("expected <=1 alloc (<=2 under -race sync.Pool drop) in steady-state FeedIntoBuffer, got %.2f", allocs)
+	}
+}

@@ -3317,6 +3317,7 @@ func (c *Conn) SetCongestionControl(cc congestion.CongestionControl) {
 // triggering spurious retransmissions.
 func (c *Conn) SetReorderThreshold(pktThreshold int, lossDelayOffset time.Duration) {
 	c.sentPacketHandler.SetReorderThreshold(int64(pktThreshold), lossDelayOffset)
+	c.receivedPacketHandler.SetReorderThreshold(pktThreshold)
 }
 
 // RTTStats returns smoothed, minimum, and latest measured RTT samples.

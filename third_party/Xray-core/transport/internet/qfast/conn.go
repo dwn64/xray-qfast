@@ -398,6 +398,7 @@ func bindCCAndFEC(fc *fec.PacketConn, addrFn func() net.Addr, as *adaptive.Sende
 	if as != nil {
 		as.SetOnRateChanged(func(wireBps uint64) { fc.SetPeerLinkRate(addrFn(), wireBps) })
 		fc.SetPeerQueueExcessFn(addrFn(), as.QueueExcessFrac)
+		fc.SetPeerFastOWDFn(addrFn(), as.InFastProbe)
 	} else if capBps > 0 {
 		fc.SetPeerLinkRate(addrFn(), capBps)
 	}

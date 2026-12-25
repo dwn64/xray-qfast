@@ -31,7 +31,7 @@ type adaptiveController struct {
 	packed                                        atomic.Uint64
 	ppsCounter, lastTXCheckNs                     atomic.Int64
 	txBytesSinceIdle, lossObsSeq, consumedLossSeq atomic.Uint64
-	linkRateBps                                   atomic.Uint64
+	linkRateBps, actualRatioHint                  atomic.Uint64
 	interleaveAtom                                atomic.Int32
 	congestedFlag                                 atomic.Bool
 	queueExcessFn                                 atomic.Pointer[func() float64]
@@ -65,13 +65,14 @@ func newAdaptiveController(cfg Config) *adaptiveController {
 		ac.d, ac.p = cfg.DataShards, cfg.ParityShards
 		ac.smallP = scaledFlushParity(smallD, max(cfg.DataShards, smallD), cfg.ParityShards)
 	default:
-		d, p := ac.solveDPLocked(0, 0)
-		_, sp := ac.solveDPLocked(0, min(d, 6))
+		d, p, il := ac.solveDPLocked(0, 0)
+		_, sp, _ := ac.solveDPLocked(0, min(d, 6))
 		if cfg.Profile == ProfileExtreme {
-			d, p = 6, min(3, maxParityFor(6, cfg.MaxOverhead))
+			d, p, il = 6, min(3, maxParityFor(6, cfg.MaxOverhead)), 1
 			sp = p
 		}
 		ac.d, ac.p, ac.smallP, ac.tier, ac.coldStartEscort = d, p, sp, shadowTierForD(d), p > 0
+		ac.interleaveAtom.Store(int32(il))
 	}
 	ac.storePackedLocked()
 	return ac
@@ -88,21 +89,29 @@ func (ac *adaptiveController) extremeFloor(d int, congested bool) int {
 	return 0
 }
 
-func (ac *adaptiveController) solveDPLocked(srtt time.Duration, fixedD int) (int, int) {
+func (ac *adaptiveController) solveDPLocked(srtt time.Duration, fixedD int) (int, int, int) {
 	pps := ac.ewmaPPS
 	var txB, lrB uint64
+	allowIL := false
+	var tailFlushRatio float64
 	if fixedD > 0 {
 		pps = 60
 	} else {
 		txB, lrB = ac.txBytesSinceIdle.Load(), ac.linkRateBps.Load()
+		allowIL = ac.cfg.Mode == ModeAuto
+		if act := ac.actualRatioHint.Load(); act > 1000 && ac.d > 0 && ac.p > 0 {
+			if planned := calcRatioMilli(ac.d, ac.p); act > planned+20 {
+				tailFlushRatio = float64(act) / float64(planned)
+			}
+		}
 	}
-	d, p, _ := solveDynamicDP(dynamicFECInput{
+	d, p, il, _ := solveDynamicDPJoint(dynamicFECInput{
 		bias: tendencyBiasForProfile(ac.cfg.Profile), ewmaPPS: pps, txBytesSinceIdle: txB, linkRateBps: lrB,
 		srtt: srtt, ewmaPhysLoss: ac.ewmaPhysLoss, longPhysRx: ac.longPhysRx, longPhysLost: ac.longPhysLost,
-		meanBurst: max(1.0, ac.meanBurst), owdExcessFrac: ac.owdExcessFrac,
-		explicitMaxOH: ac.capOH(), maxOHPct: ac.cfg.MaxOverhead, fixedD: fixedD,
+		meanBurst: max(1.0, ac.meanBurst), owdExcessFrac: ac.owdExcessFrac, tailFlushRatio: tailFlushRatio,
+		explicitMaxOH: ac.capOH(), allowInterleave: allowIL, maxOHPct: ac.cfg.MaxOverhead, fixedD: fixedD,
 	})
-	return d, p
+	return d, p, il
 }
 
 func maxParityFor(d, maxOHPct int) int {
@@ -454,7 +463,7 @@ func (ac *adaptiveController) recomputeContinuousLocked(
 ) (int, int, uint64, bool) {
 	oldD, oldP, oldTier := ac.d, ac.p, ac.tier
 	bias, congested := tendencyBiasForProfile(ac.cfg.Profile), ac.congestedFlag.Load()
-	targetD, targetP := ac.solveDPLocked(srtt, 0)
+	targetD, targetP, targetIL := ac.solveDPLocked(srtt, 0)
 	targetP = max(targetP, ac.extremeFloor(targetD, congested))
 	newD, newP := targetD, ac.p
 
@@ -504,10 +513,16 @@ func (ac *adaptiveController) recomputeContinuousLocked(
 		maxP = min(maxP, maxParityFor(newD, ac.cfg.MaxOverhead))
 	}
 	sd := clampInt(min(newD, 6), 1, 6)
-	_, newSmallP := ac.solveDPLocked(srtt, sd)
+	_, newSmallP, _ := ac.solveDPLocked(srtt, sd)
 	ac.d, ac.p = newD, min(newP, maxP)
 	ac.smallP, ac.tier = max(newSmallP, ac.extremeFloor(sd, congested)), shadowTierForD(newD)
-	ac.interleaveAtom.Store(int32(computeInterleaveDepth(ac.cfg.Mode, ac.d, ac.p, ac.meanBurst, ac.ewmaPPS, srtt)))
+	finalIL := targetIL
+	if ac.cfg.Mode != ModeAuto || ac.p <= 0 || ac.d < 8 {
+		finalIL = 1
+	} else if finalIL <= 1 {
+		finalIL = computeInterleaveDepth(ac.cfg.Mode, ac.d, ac.p, ac.meanBurst, ac.ewmaPPS, srtt)
+	}
+	ac.interleaveAtom.Store(int32(finalIL))
 	ac.storePackedLocked()
 	return ac.d, ac.p, calcRatioMilli(ac.d, ac.p), ac.d != oldD || ac.p != oldP || ac.tier != oldTier
 }

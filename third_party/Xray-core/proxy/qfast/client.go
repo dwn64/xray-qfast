@@ -181,6 +181,15 @@ func (w *countingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return err
 }
 
+func isServerFirstTCPPort(port net.Port) bool {
+	switch uint16(port) {
+	case 21, 22, 25, 110, 143, 587, 3306, 5432:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) processTCP(
 	ctx, runCtx, dialCtx context.Context, target net.Destination,
 	link *buf.Link, timer *signal.ActivityTimer, sp policy.Session,
@@ -194,11 +203,17 @@ func (c *Client) processTCP(
 	// Read and optionally buffer the first payload chunk before dialing so that if
 	// the reused QUIC connection turns out to be dead (StatelessReset / IdleTimeout
 	// before any server response arrives), we can transparently redial 0-RTT once.
+	// Known server-first protocols (SSH/SMTP/IMAP/POP3/FTP/MySQL/PostgreSQL) use a
+	// non-blocking 0ms poll to eliminate the guaranteed 4ms timeout while preserving retry.
 	var firstMB buf.MultiBuffer
 	var readErr error
 	tr, isTimeoutReader := link.Reader.(buf.TimeoutReader)
 	if isTimeoutReader {
-		if firstMB, readErr = tr.ReadMultiBufferTimeout(firstPayloadWait); readErr == buf.ErrReadTimeout {
+		waitDur := firstPayloadWait
+		if isServerFirstTCPPort(target.Port) {
+			waitDur = 0
+		}
+		if firstMB, readErr = tr.ReadMultiBufferTimeout(waitDur); readErr == buf.ErrReadTimeout {
 			readErr = nil
 		}
 	}
@@ -649,7 +664,7 @@ func (r *udpReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		}
 		data := pkt[8+need:]
 		if fragCount > 1 {
-			ready := r.df.Feed(&UDPMessage{
+			b := r.df.FeedIntoBuffer(&UDPMessage{
 				SessionID: binary.BigEndian.Uint32(pkt[0:4]),
 				PacketID:  binary.BigEndian.Uint16(pkt[4:6]),
 				FragID:    fragID,
@@ -657,12 +672,9 @@ func (r *udpReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 				Dest:      dest,
 				Data:      data,
 			})
-			if ready == nil {
+			if b == nil {
 				continue
 			}
-			b := buf.FromBytes(ready.Data)
-			d := ready.Dest
-			b.UDP = &d
 			return buf.MultiBuffer{b}, nil
 		}
 		var b *buf.Buffer

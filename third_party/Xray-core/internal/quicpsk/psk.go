@@ -1,8 +1,8 @@
 package quic
 
 import (
-	"container/heap"
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/xtls/xray-core/internal/quicpsk/internal/ackhandler"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/handshake"
@@ -62,21 +63,33 @@ type PSKIdentity struct {
 	ID          string
 	Key         []byte
 	ikm         []byte
+	tagCipher   cipher.Block
 	resetKey    StatelessResetKey
 	hasResetKey bool
 }
 
-// NewPSKIdentity constructs a PSKIdentity with precomputed HKDF IKM and StatelessResetKey
-// so multi-user 0-RTT probing avoids per-packet allocations and redundant reset-key derivation.
+// NewPSKIdentity constructs a PSKIdentity with precomputed HKDF IKM, AES CID-tag block cipher,
+// and StatelessResetKey so multi-user 0-RTT probing locates users in O(1)-speed hardware AES.
 func NewPSKIdentity(id string, key []byte) PSKIdentity {
 	k := append([]byte(nil), key...)
 	return PSKIdentity{
 		ID:          id,
 		Key:         k,
 		ikm:         handshake.PrecomputePSKIKM(k),
+		tagCipher:   handshake.DerivePSKCIDTagCipher(k),
 		resetKey:    DerivePSKStatelessResetKey(k),
 		hasResetKey: true,
 	}
+}
+
+// MatchCIDTag checks whether cid embeds this user's PRF-blinded 4-byte hint in cid[16:20].
+func (p PSKIdentity) MatchCIDTag(cid []byte) bool {
+	return handshake.MatchPSKCIDTag(p.tagCipher, cid)
+}
+
+// MatchCIDTagScratch checks cid[16:20] using caller-supplied 16-byte scratch space (zero allocs).
+func (p PSKIdentity) MatchCIDTagScratch(cid, scratch []byte) bool {
+	return handshake.MatchPSKCIDTagScratch(p.tagCipher, cid, scratch)
 }
 
 func (p PSKIdentity) statelessResetKey() StatelessResetKey {
@@ -152,6 +165,24 @@ func GeneratePSKConnID(now time.Time) (protocol.ConnectionID, error) {
 	if _, err := rand.Read(raw[4:]); err != nil {
 		return protocol.ConnectionID{}, err
 	}
+	return protocol.ParseConnectionID(raw[:]), nil
+}
+
+// GeneratePSKConnIDForKey generates a 20-byte connection ID embedding a PRF-blinded 4-byte
+// user hint in bytes [16:20] = AES(cidTagKey, ts_4B || rand_12B)[:4].
+// Indistinguishable from 16 random bytes without psk and 100% backward-compatible with older
+// servers (which treat all 20 bytes as an opaque HKDF salt), while enabling O(1)-like server lookup.
+func GeneratePSKConnIDForKey(now time.Time, psk []byte) (protocol.ConnectionID, error) {
+	return generatePSKConnIDWithTagCipher(now, handshake.DerivePSKCIDTagCipher(psk))
+}
+
+func generatePSKConnIDWithTagCipher(now time.Time, tagCipher cipher.Block) (protocol.ConnectionID, error) {
+	var raw [PSKConnIDLen]byte
+	binary.BigEndian.PutUint32(raw[:4], uint32(now.Unix()))
+	if _, err := rand.Read(raw[4:]); err != nil {
+		return protocol.ConnectionID{}, err
+	}
+	handshake.StampPSKCIDTag(tagCipher, &raw)
 	return protocol.ParseConnectionID(raw[:]), nil
 }
 
@@ -309,6 +340,10 @@ func newPSKConnWithLogger(
 		nil,
 		s.logger,
 	)
+	if sp, ok := s.sentPacketHandler.(interface{ DisablePacketNumberSkipping() }); ok {
+		sp.DisablePacketNumberSkipping()
+	}
+	s.receivedPacketHandler.EnableAdaptiveAck()
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
 	peerParams := staticPSKPeerParams(cid, conf, resetToken)
 	cs := handshake.NewPSKCryptoSetup(
@@ -386,9 +421,10 @@ func (t *Transport) DialPSK(ctx context.Context, addr net.Addr, pskConf *PSKConf
 
 	var cid protocol.ConnectionID
 	var conn *wrappedConn
+	tagCipher := handshake.DerivePSKCIDTagCipher(normPSK.Key)
 	connCtx, connCancel := context.WithCancelCause(context.Background())
 	for attempt := 0; attempt < 4; attempt++ {
-		cid, err = GeneratePSKConnID(time.Now())
+		cid, err = generatePSKConnIDWithTagCipher(time.Now(), tagCipher)
 		if err != nil {
 			connCancel(err)
 			return nil, err
@@ -518,6 +554,23 @@ func (t *Transport) ListenPSK(pskConf *PSKConfig, conf *Config) (*PSKListener, e
 	return &PSKListener{s: s}, nil
 }
 
+const (
+	pskMRUMaxIDs         = 64
+	pskPrefixBucketCount = 256
+)
+
+type prefixProbeBucket struct {
+	mu         sync.Mutex
+	budget     float64
+	lastRefill time.Time
+}
+
+type keyRingIndex struct {
+	basePtr *PSKIdentity
+	length  int
+	byID    map[string]int
+}
+
 type pskServer struct {
 	tr          *Transport
 	pskConf     *PSKConfig
@@ -534,12 +587,30 @@ type pskServer struct {
 	probeMu         sync.Mutex
 	probeBudget     float64
 	probeLastRefill time.Time
+	prefixBuckets   [pskPrefixBucketCount]prefixProbeBucket
 
-	mruMu   sync.Mutex
-	mruSnap atomic.Pointer[[]string]
+	mruMu     sync.Mutex
+	mruSnap   atomic.Pointer[[]string]
+	ringIdx   atomic.Pointer[keyRingIndex]
 }
 
-const pskMRUMaxIDs = 16
+func (s *pskServer) indexForCandidates(candidates []PSKIdentity) map[string]int {
+	if len(candidates) == 0 {
+		return nil
+	}
+	base := unsafe.SliceData(candidates)
+	if cur := s.ringIdx.Load(); cur != nil && cur.basePtr == base && cur.length == len(candidates) {
+		return cur.byID
+	}
+	m := make(map[string]int, len(candidates))
+	for i := range candidates {
+		if candidates[i].ID != "" {
+			m[candidates[i].ID] = i
+		}
+	}
+	s.ringIdx.Store(&keyRingIndex{basePtr: base, length: len(candidates), byID: m})
+	return m
+}
 
 func (s *pskServer) recordMRU(id string) {
 	if id == "" {
@@ -568,15 +639,56 @@ func (s *pskServer) recordMRU(id string) {
 	s.mruMu.Unlock()
 }
 
-func (s *pskServer) allowMultiKeyProbe(numKeys int) bool {
+func probePrefixSlot(addr net.Addr) (int, bool) {
+	ua, ok := addr.(*net.UDPAddr)
+	if !ok || ua == nil {
+		return 0, false
+	}
+	ip := ua.AddrPort().Addr().Unmap()
+	if !ip.IsValid() {
+		return 0, false
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		// /24 prefix hash
+		h := (uint32(b[0])*2654435761 ^ uint32(b[1])*2246822519 ^ uint32(b[2])*3266489917)
+		return int(h & (pskPrefixBucketCount - 1)), true
+	}
+	b := ip.As16()
+	// /48 prefix hash
+	h := binary.LittleEndian.Uint32(b[0:4])*2654435761 ^ uint32(binary.LittleEndian.Uint16(b[4:6]))*2246822519
+	return int(h & (pskPrefixBucketCount - 1)), true
+}
+
+func (s *pskServer) allowMultiKeyProbe(remoteAddr net.Addr, numKeys int) bool {
 	if numKeys <= 1 {
 		return true
 	}
-	const (
-		maxBurst   = 4096.0
-		refillRate = 20000.0 // failed key evaluations per second
-	)
 	now := time.Now()
+	// Per-source-prefix (/24 IPv4, /48 IPv6) isolation prevents a single scanning IP from
+	// draining the global probe budget and starving legitimate users on other networks.
+	if slot, ok := probePrefixSlot(remoteAddr); ok {
+		const (
+			prefixBurst  = 24.0
+			prefixRefill = 12.0 // failed packets/sec per /24 or /48
+		)
+		b := &s.prefixBuckets[slot]
+		b.mu.Lock()
+		if b.lastRefill.IsZero() {
+			b.budget, b.lastRefill = prefixBurst, now
+		} else if elapsed := now.Sub(b.lastRefill).Seconds(); elapsed > 0 {
+			b.budget = min(prefixBurst, b.budget+elapsed*prefixRefill)
+			b.lastRefill = now
+		}
+		allowed := b.budget >= 1.0
+		b.mu.Unlock()
+		if !allowed {
+			return false
+		}
+	}
+
+	maxBurst := max(16384.0, float64(numKeys)*8.0)
+	const refillRate = 200000.0
 	s.probeMu.Lock()
 	defer s.probeMu.Unlock()
 	if s.probeLastRefill.IsZero() {
@@ -591,9 +703,19 @@ func (s *pskServer) allowMultiKeyProbe(numKeys int) bool {
 	return s.probeBudget >= 1.0
 }
 
-func (s *pskServer) chargeFailedProbe(numKeys int) {
+func (s *pskServer) chargeFailedProbe(remoteAddr net.Addr, numKeys int) {
 	if numKeys <= 1 {
 		return
+	}
+	if slot, ok := probePrefixSlot(remoteAddr); ok {
+		b := &s.prefixBuckets[slot]
+		b.mu.Lock()
+		if b.lastRefill.IsZero() {
+			b.budget, b.lastRefill = 23.0, time.Now()
+		} else {
+			b.budget = max(0, b.budget-1.0)
+		}
+		b.mu.Unlock()
 	}
 	s.probeMu.Lock()
 	s.probeBudget = max(0, s.probeBudget-float64(numKeys))
@@ -669,17 +791,17 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 			}
 		}
 		candidates := s.pskConf.KeyRing()
-		if len(candidates) == 0 || !s.allowMultiKeyProbe(len(candidates)) {
+		if len(candidates) == 0 || !s.allowMultiKeyProbe(p.remoteAddr, len(candidates)) {
 			return false
 		}
 		probed := 0
-		tryCandidate := func(cand PSKIdentity) (matched, sentReset bool) {
+		tryCandidate := func(cand PSKIdentity, mid *handshake.PSKProbeMidstate) (matched, sentReset bool) {
 			if len(cand.Key) == 0 {
 				return false, false
 			}
 			probed++
-			pn, coldStartOK, decrypted := handshake.ProbePSKShortHeader(
-				cand.ikm, cand.Key, cid, s.pskConf.CipherSuite, p.data, probeBuf[:], true,
+			pn, coldStartOK, decrypted := handshake.ProbePSKShortHeaderWithMidstate(
+				mid, cand.ikm, cand.Key, cid, s.pskConf.CipherSuite, p.data, probeBuf[:], true,
 			)
 			if !decrypted {
 				return false, false
@@ -699,47 +821,28 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 			return false, true
 		}
 
-		// Probe recently active users first (MRU heuristic) to hit active reconnects in O(1).
+		// Resolve O(1) MRU candidate indices once from the cached KeyRing index.
 		var mruIdx [pskMRUMaxIDs]int
 		mruCnt := 0
 		if len(candidates) > 4 {
 			if mruPtr := s.mruSnap.Load(); mruPtr != nil && len(*mruPtr) > 0 {
+				byID := s.indexForCandidates(candidates)
 				for _, id := range *mruPtr {
-					for i, cand := range candidates {
-						if cand.ID == id {
-							if mruCnt < len(mruIdx) {
-								mruIdx[mruCnt] = i
-								mruCnt++
-							}
-							matched, sentReset := tryCandidate(cand)
-							if sentReset {
-								return true
-							}
-							if matched {
-								break
-							}
-							break
-						}
-					}
-					if len(matchedKey) > 0 {
-						break
+					if idx, ok := byID[id]; ok && mruCnt < len(mruIdx) {
+						mruIdx[mruCnt] = idx
+						mruCnt++
 					}
 				}
 			}
 		}
-		if len(matchedKey) == 0 {
-			for i, cand := range candidates {
-				skipped := false
-				for j := range mruCnt {
-					if mruIdx[j] == i {
-						skipped = true
-						break
-					}
-				}
-				if skipped {
-					continue
-				}
-				matched, sentReset := tryCandidate(cand)
+
+		// Tier 1: O(1)-speed blinded ConnID 4-byte AES tag scan (~2ns/user, 99.99999998% pruning).
+		var tagCheckedIdx int = -1
+		for j := range mruCnt {
+			idx := mruIdx[j]
+			if candidates[idx].MatchCIDTagScratch(cidKey[:], probeBuf[:16]) {
+				tagCheckedIdx = idx
+				matched, sentReset := tryCandidate(candidates[idx], nil)
 				if sentReset {
 					return true
 				}
@@ -749,7 +852,68 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 			}
 		}
 		if len(matchedKey) == 0 {
-			s.chargeFailedProbe(probed)
+			for i := range candidates {
+				if i == tagCheckedIdx || !candidates[i].MatchCIDTagScratch(cidKey[:], probeBuf[:16]) {
+					continue
+				}
+				tagCheckedIdx = i
+				matched, sentReset := tryCandidate(candidates[i], nil)
+				if sentReset {
+					return true
+				}
+				if matched {
+					break
+				}
+			}
+		}
+
+		// Tier 2: 100% backward-compatible fallback for legacy clients (pure random rand_16B),
+		// sharing a single per-packet HMAC-Extract(salt=cid) SHA midstate across all candidates.
+		if len(matchedKey) == 0 {
+			mid := handshake.AcquirePSKProbeMidstate(s.pskConf.CipherSuite, cid)
+			for j := range mruCnt {
+				idx := mruIdx[j]
+				if idx == tagCheckedIdx {
+					continue
+				}
+				matched, sentReset := tryCandidate(candidates[idx], mid)
+				if sentReset {
+					handshake.ReleasePSKProbeMidstate(mid)
+					return true
+				}
+				if matched {
+					break
+				}
+			}
+			if len(matchedKey) == 0 {
+				for i := range candidates {
+					if i == tagCheckedIdx {
+						continue
+					}
+					skipped := false
+					for j := range mruCnt {
+						if mruIdx[j] == i {
+							skipped = true
+							break
+						}
+					}
+					if skipped {
+						continue
+					}
+					matched, sentReset := tryCandidate(candidates[i], mid)
+					if sentReset {
+						handshake.ReleasePSKProbeMidstate(mid)
+						return true
+					}
+					if matched {
+						break
+					}
+				}
+			}
+			handshake.ReleasePSKProbeMidstate(mid)
+		}
+		if len(matchedKey) == 0 {
+			s.chargeFailedProbe(p.remoteAddr, max(probed, 1))
 			return false
 		}
 		s.recordMRU(matchedID)
@@ -838,16 +1002,43 @@ type seenCIDEntry struct {
 
 type seenCIDHeap []seenCIDEntry
 
-func (h seenCIDHeap) Len() int           { return len(h) }
-func (h seenCIDHeap) Less(i, j int) bool { return h[i].deadline.Before(h[j].deadline) }
-func (h seenCIDHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *seenCIDHeap) Push(x any)        { *h = append(*h, x.(seenCIDEntry)) }
-func (h *seenCIDHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
+func (h *seenCIDHeap) push(it seenCIDEntry) {
+	*h = append(*h, it)
+	s := *h
+	for i := len(s) - 1; i > 0; {
+		p := (i - 1) >> 1
+		if !s[i].deadline.Before(s[p].deadline) {
+			break
+		}
+		s[i], s[p] = s[p], s[i]
+		i = p
+	}
+}
+
+func (h *seenCIDHeap) pop() seenCIDEntry {
+	s := *h
+	n := len(s) - 1
+	top := s[0]
+	s[0] = s[n]
+	s[n] = seenCIDEntry{}
+	s = s[:n]
+	for i := 0; ; {
+		l := i<<1 + 1
+		if l >= n {
+			break
+		}
+		smallest := l
+		if r := l + 1; r < n && s[r].deadline.Before(s[l].deadline) {
+			smallest = r
+		}
+		if !s[smallest].deadline.Before(s[i].deadline) {
+			break
+		}
+		s[i], s[smallest] = s[smallest], s[i]
+		i = smallest
+	}
+	*h = s
+	return top
 }
 
 // seenCIDCache is a bounded, zero-false-negative replay filter keyed by each CID's exact
@@ -878,7 +1069,7 @@ func newSeenCIDCache(defaultTTL time.Duration, maxTotal int) *seenCIDCache {
 
 func (c *seenCIDCache) purgeExpiredLocked(now time.Time) {
 	for len(c.expiry) > 0 && !now.Before(c.expiry[0].deadline) {
-		it := heap.Pop(&c.expiry).(seenCIDEntry)
+		it := c.expiry.pop()
 		if curDL, ok := c.entries[it.key]; ok && !now.Before(curDL) {
 			delete(c.entries, it.key)
 		}
@@ -912,7 +1103,7 @@ func (c *seenCIDCache) MarkIfAbsentUntil(key [PSKConnIDLen]byte, now, deadline t
 		return false
 	}
 	c.entries[key] = deadline
-	heap.Push(&c.expiry, seenCIDEntry{key: key, deadline: deadline})
+	c.expiry.push(seenCIDEntry{key: key, deadline: deadline})
 	return true
 }
 
@@ -943,7 +1134,7 @@ func newResetTokenCache(maxTotal int) *resetTokenCache {
 
 func (c *resetTokenCache) purgeExpiredLocked(now time.Time) {
 	for len(c.expiry) > 0 && !now.Before(c.expiry[0].deadline) {
-		it := heap.Pop(&c.expiry).(seenCIDEntry)
+		it := c.expiry.pop()
 		if cur, ok := c.entries[it.key]; ok && !now.Before(cur.deadline) {
 			delete(c.entries, it.key)
 		}
@@ -955,13 +1146,13 @@ func (c *resetTokenCache) Put(key [PSKConnIDLen]byte, token protocol.StatelessRe
 	defer c.mu.Unlock()
 	c.purgeExpiredLocked(now)
 	for len(c.entries) >= c.maxTotal && len(c.expiry) > 0 {
-		it := heap.Pop(&c.expiry).(seenCIDEntry)
+		it := c.expiry.pop()
 		if cur, ok := c.entries[it.key]; ok && cur.deadline.Equal(it.deadline) {
 			delete(c.entries, it.key)
 		}
 	}
 	c.entries[key] = resetTokenEntry{token: token, deadline: deadline}
-	heap.Push(&c.expiry, seenCIDEntry{key: key, deadline: deadline})
+	c.expiry.push(seenCIDEntry{key: key, deadline: deadline})
 }
 
 func (c *resetTokenCache) Get(key [PSKConnIDLen]byte, now time.Time) (protocol.StatelessResetToken, bool) {

@@ -2,6 +2,7 @@ package ackhandler
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/internal/quicpsk/internal/monotime"
@@ -76,7 +77,14 @@ func (h *receivedPacketTracker) IsPotentiallyDuplicate(pn protocol.PacketNumber)
 }
 
 // number of ack-eliciting packets received before sending an ACK
-const packetsBeforeAck = 2
+const (
+	packetsBeforeAck         = 2
+	maxAdaptivePacketsAck    = 16
+	adaptiveAckBootstrapPkts = 64
+	adaptiveAckRateWin       = 25 * time.Millisecond
+	adaptiveAckIdleReset     = 200 * time.Millisecond
+	adaptiveAckMaxCoalesce   = 6 * time.Millisecond
+)
 
 // The appDataReceivedPacketTracker tracks packets received in the Application Data packet number space.
 // It waits until at least 2 packets were received before queueing an ACK, or until the max_ack_delay was reached.
@@ -94,6 +102,13 @@ type appDataReceivedPacketTracker struct {
 	ackElicitingPacketsReceivedSinceLastAck int
 	ackAlarm                                monotime.Time
 
+	adaptiveAckEnabled   atomic.Bool
+	reorderThresholdAtom atomic.Int64
+	totalAckEliciting    uint64
+	rateWinStart         monotime.Time
+	rateWinPkts          int
+	prevRateWinPkts      int
+
 	logger utils.Logger
 }
 
@@ -103,7 +118,40 @@ func newAppDataReceivedPacketTracker(logger utils.Logger) *appDataReceivedPacket
 		maxAckDelay:           protocol.MaxAckDelay,
 		logger:                logger,
 	}
+	h.reorderThresholdAtom.Store(reorderingThreshold)
 	return h
+}
+
+func (h *appDataReceivedPacketTracker) EnableAdaptiveAck() {
+	h.adaptiveAckEnabled.Store(true)
+}
+
+func (h *appDataReceivedPacketTracker) SetReorderThreshold(pktThreshold int) {
+	ackReorder := int64(reorderingThreshold)
+	if pktThreshold > 3 {
+		ackReorder = int64(min(max(pktThreshold/2, 4), 48))
+	}
+	h.reorderThresholdAtom.Store(ackReorder)
+}
+
+func (h *appDataReceivedPacketTracker) effectivePacketsBeforeAck(rcvTime monotime.Time) int {
+	if !h.adaptiveAckEnabled.Load() {
+		return packetsBeforeAck
+	}
+	h.totalAckEliciting++
+	switch {
+	case h.rateWinStart.IsZero() || rcvTime.Sub(h.rateWinStart) >= adaptiveAckIdleReset:
+		h.rateWinStart, h.rateWinPkts, h.prevRateWinPkts = rcvTime, 1, 0
+	case rcvTime.Sub(h.rateWinStart) >= adaptiveAckRateWin:
+		h.prevRateWinPkts, h.rateWinStart, h.rateWinPkts = h.rateWinPkts, rcvTime, 1
+	default:
+		h.rateWinPkts++
+	}
+	if h.totalAckEliciting <= adaptiveAckBootstrapPkts {
+		return packetsBeforeAck
+	}
+	density := max(h.rateWinPkts, h.prevRateWinPkts)
+	return min(max(packetsBeforeAck, density/10), maxAdaptivePacketsAck)
 }
 
 func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, ecn protocol.ECN, rcvTime monotime.Time, ackEliciting bool) error {
@@ -118,16 +166,23 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 		return nil
 	}
 	h.ackElicitingPacketsReceivedSinceLastAck++
+	ackThresh := h.effectivePacketsBeforeAck(rcvTime)
 	isMissing := h.isMissing(pn)
-	if !h.ackQueued && h.shouldQueueACK(pn, ecn, isMissing) {
+	if !h.ackQueued && h.shouldQueueACK(pn, ecn, isMissing, ackThresh) {
 		h.ackQueued = true
 		h.ackAlarm = 0 // cancel the ack alarm
 	}
 	if !h.ackQueued {
-		// No ACK queued, but we'll need to acknowledge the packet after max_ack_delay.
-		h.ackAlarm = rcvTime.Add(h.maxAckDelay)
-		if h.logger.Debug() {
-			h.logger.Debugf("\tSetting ACK timer to max ack delay: %s", h.maxAckDelay)
+		delay := h.maxAckDelay
+		if ackThresh > packetsBeforeAck && h.ackElicitingPacketsReceivedSinceLastAck >= packetsBeforeAck {
+			delay = min(delay, adaptiveAckMaxCoalesce)
+		}
+		target := rcvTime.Add(delay)
+		if h.ackAlarm.IsZero() || target.Before(h.ackAlarm) {
+			h.ackAlarm = target
+			if h.logger.Debug() {
+				h.logger.Debugf("\tSetting ACK timer to %s", delay)
+			}
 		}
 	}
 	return nil
@@ -158,10 +213,11 @@ func (h *appDataReceivedPacketTracker) hasNewMissingPackets() bool {
 	if h.lastAck == nil {
 		return false
 	}
-	if h.largestObserved < reorderingThreshold {
+	rt := protocol.PacketNumber(max(int64(reorderingThreshold), h.reorderThresholdAtom.Load()))
+	if h.largestObserved < rt {
 		return false
 	}
-	highestMissing := h.packetHistory.HighestMissingUpTo(h.largestObserved - reorderingThreshold)
+	highestMissing := h.packetHistory.HighestMissingUpTo(h.largestObserved - rt)
 	if highestMissing == protocol.InvalidPacketNumber {
 		return false
 	}
@@ -169,10 +225,12 @@ func (h *appDataReceivedPacketTracker) hasNewMissingPackets() bool {
 		// the packet was already reported missing in the last ACK
 		return false
 	}
-	return highestMissing > h.lastAck.LargestAcked()-reorderingThreshold
+	return highestMissing > h.lastAck.LargestAcked()-rt
 }
 
-func (h *appDataReceivedPacketTracker) shouldQueueACK(pn protocol.PacketNumber, ecn protocol.ECN, wasMissing bool) bool {
+func (h *appDataReceivedPacketTracker) shouldQueueACK(
+	pn protocol.PacketNumber, ecn protocol.ECN, wasMissing bool, ackThresh int,
+) bool {
 	// Send an ACK if this packet was reported missing in an ACK sent before.
 	// Ack decimation with reordering relies on the timer to send an ACK, but if
 	// missing packets we reported in the previous ACK, send an ACK immediately.
@@ -183,10 +241,9 @@ func (h *appDataReceivedPacketTracker) shouldQueueACK(pn protocol.PacketNumber, 
 		return true
 	}
 
-	// send an ACK every 2 ack-eliciting packets
-	if h.ackElicitingPacketsReceivedSinceLastAck >= packetsBeforeAck {
+	if h.ackElicitingPacketsReceivedSinceLastAck >= ackThresh {
 		if h.logger.Debug() {
-			h.logger.Debugf("\tQueueing ACK because packet %d packets were received after the last ACK (using initial threshold: %d).", h.ackElicitingPacketsReceivedSinceLastAck, packetsBeforeAck)
+			h.logger.Debugf("\tQueueing ACK because %d packets were received after the last ACK (threshold: %d).", h.ackElicitingPacketsReceivedSinceLastAck, ackThresh)
 		}
 		return true
 	}

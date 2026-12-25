@@ -79,6 +79,12 @@ type sentPoint struct {
 	bytes uint64
 }
 
+type fbRatePoint struct {
+	at    time.Time
+	winMs uint16
+	bytes uint32
+}
+
 type probeState struct {
 	preProbeDeliv, preProbeSent      uint64
 	probeBestDeliv, probeSecondDeliv uint64
@@ -111,7 +117,9 @@ type flowState struct {
 	cruiseBaseLoss, probeGain                     float64
 	delivRing                                     [24]delivPoint
 	sentHist                                      [32]sentPoint
-	delivRingPos, sentHistPos, activeFlowSamples  int
+	fbRateRing                                    [6]fbRatePoint
+	delivRingPos, sentHistPos, fbRatePos          int
+	activeFlowSamples                             int
 	qRecentCnt, qRecentPos                        int
 	mildTrimStreak                                int
 	collapseDur                                   time.Duration
@@ -121,7 +129,7 @@ type flowState struct {
 	qRecent                                       [3]uint16
 	stateEnteredAt, lastSampleAt, drainCooldownAt time.Time
 	lastProbeAt, lastStartupStep, startupRaisedAt time.Time
-	lastActiveAt, lastLowQueueAt                  time.Time
+	lastActiveAt, lastLowQueueAt, lastDelivAt     time.Time
 	probeCooldown                                 time.Duration
 }
 
@@ -215,6 +223,13 @@ func (s *Sender) QueueExcessFrac() float64 {
 func (s *Sender) Mode() Mode            { return s.mode }
 func (s *Sender) Bias() float64         { return s.bias }
 func (s *Sender) TargetWireBps() uint64 { return s.targetWireBps.Load() }
+
+// InFastProbe reports whether the sender is actively ramping (Startup or ProbeUp)
+// and benefits from higher-frequency (25ms) one-way delay sampling.
+func (s *Sender) InFastProbe() bool {
+	st := State(s.stateAtom.Load())
+	return st == StateStartup || st == StateProbeUp
+}
 
 func (s *Sender) coldStartBps() uint64 {
 	if s.isServer {
@@ -654,8 +669,27 @@ func (s *Sender) sampleMetricsLocked(
 		lag = minRTT
 	}
 	alignedSentBps := s.alignedSentBpsLocked(now, lag, winDur, sentBps)
-	if delivBps == 0 && fb.WindowMs >= 50 && fb.RxWireBytes >= 8*1024 {
-		delivBps = (uint64(fb.RxWireBytes) * 1000) / uint64(fb.WindowMs)
+	if fromFEC && fb.WindowMs > 0 {
+		s.fbRateRing[s.fbRatePos] = fbRatePoint{at: now, winMs: fb.WindowMs, bytes: fb.RxWireBytes}
+		s.fbRatePos = (s.fbRatePos + 1) % len(s.fbRateRing)
+	}
+	if delivBps == 0 {
+		if fb.WindowMs >= 50 && fb.RxWireBytes >= 8*1024 {
+			delivBps = (uint64(fb.RxWireBytes) * 1000) / uint64(fb.WindowMs)
+		} else if fromFEC && fb.WindowMs > 0 {
+			// Synthesize sliding-window delivery rate across consecutive 20ms urgent feedbacks
+			// (e.g. from legacy peers that omit DeliveryBps on <35ms urgent windows).
+			var sumMs, sumBytes uint64
+			for _, pt := range s.fbRateRing {
+				if pt.winMs > 0 && !pt.at.IsZero() && now.Sub(pt.at) <= 220*time.Millisecond {
+					sumMs += uint64(pt.winMs)
+					sumBytes += uint64(pt.bytes)
+				}
+			}
+			if sumMs >= 40 && sumBytes >= 6*1024 {
+				delivBps = (sumBytes * 1000) / sumMs
+			}
+		}
 	}
 	if delivBps > 0 && sentBps > 0 {
 		if upper := max(curTarget, max(sentBps, alignedSentBps)) * 22 / 10; upper > minWireBps {
@@ -730,7 +764,7 @@ func (s *Sender) sampleMetricsLocked(
 	isActive := sentBytes >= minActiveBytes && (sentBps >= (effActiveTarget*68)/100 || startupSig)
 
 	if delivBps > 0 {
-		s.lastDelivBps = delivBps
+		s.lastDelivBps, s.lastDelivAt = delivBps, now
 		if s.delivEWMA == 0 {
 			s.delivEWMA = float64(delivBps)
 		} else if isActive || delivBps >= uint64(s.delivEWMA*0.75) {
@@ -833,25 +867,38 @@ func (s *Sender) updateStreaksAndCheckCollapseLocked(c *fbContext) bool {
 	if refSent == 0 {
 		refSent = c.sentBps
 	}
-	hasRates, ratio := c.delivBps > 0 && refSent > 0, 0.0
-	if hasRates {
-		ratio = float64(c.delivBps) / float64(refSent)
+	rateDeliv := c.delivBps
+	shortUrgentNoRate := false
+	if rateDeliv == 0 && c.elapsed < 50*time.Millisecond {
+		if s.lastDelivBps > 0 && !s.lastDelivAt.IsZero() && c.now.Sub(s.lastDelivAt) <= 140*time.Millisecond {
+			rateDeliv = s.lastDelivBps
+		} else if c.rawLoss > 0 {
+			shortUrgentNoRate = true
+		}
 	}
-	bumpDur(hasRates && excessPol >= c.policerLossMin && ratio < s.lF(0.79, 0.71), &s.policerDur, c.elapsed)
-	bumpDur(c.hasQueue && c.effQueueMs >= c.qHigh && hasRates && c.rawLoss >= 0.08 && ratio < 0.86, &s.queuedLossDur, c.elapsed)
+	hasRates, ratio := rateDeliv > 0 && refSent > 0, 0.0
+	if hasRates {
+		ratio = float64(rateDeliv) / float64(refSent)
+	}
+	if !shortUrgentNoRate {
+		bumpDur(hasRates && excessPol >= c.policerLossMin && ratio < s.lF(0.79, 0.71), &s.policerDur, c.elapsed)
+		bumpDur(c.hasQueue && c.effQueueMs >= c.qHigh && hasRates && c.rawLoss >= 0.08 && ratio < 0.86, &s.queuedLossDur, c.elapsed)
+	}
 
 	queuedCollapse := c.hasQueue && c.effQueueMs >= c.qHigh && hasRates && c.rawLoss >= 0.22 && ratio < 0.58
 	hardDropCollapse := hasRates && c.rawLoss >= 0.38 && ratio < 0.50
-	bumpDur(queuedCollapse || hardDropCollapse, &s.collapseDur, c.elapsed)
+	if !shortUrgentNoRate {
+		bumpDur(queuedCollapse || hardDropCollapse, &s.collapseDur, c.elapsed)
+	}
 
 	qColNeed := max(200*time.Millisecond, clamp(c.minRTT, 100*time.Millisecond, 260*time.Millisecond))
 	hColNeed := max(300*time.Millisecond, clamp(c.minRTT, 150*time.Millisecond, 320*time.Millisecond))
-	if (queuedCollapse && s.collapseDur >= qColNeed) || (hardDropCollapse && s.collapseDur >= hColNeed) {
+	if ((queuedCollapse && s.collapseDur >= qColNeed) || (hardDropCollapse && s.collapseDur >= hColNeed)) && rateDeliv > 0 {
 		clear(s.delivRing[:])
-		s.delivRing[0], s.delivRingPos = delivPoint{at: c.now, bps: c.delivBps}, 1
-		s.delivEWMA, s.extQueueFloorMs, s.collapseDur, s.mildTrimStreak = float64(c.delivBps), 0, 0, 0
+		s.delivRing[0], s.delivRingPos = delivPoint{at: c.now, bps: rateDeliv}, 1
+		s.delivEWMA, s.extQueueFloorMs, s.collapseDur, s.mildTrimStreak = float64(rateDeliv), 0, 0, 0
 		s.streakState = streakState{}
-		s.finishLocked(s.backoffAndDrainLocked(c, s.lMul(c.delivBps, 0.92, 0.97)))
+		s.finishLocked(s.backoffAndDrainLocked(c, s.lMul(rateDeliv, 0.92, 0.97)))
 		return true
 	}
 	return false
@@ -877,14 +924,16 @@ func (s *Sender) stepStartupLocked(c *fbContext) uint64 {
 		s.setCruiseLocked(s.scaleBps(c.anchor, frac), c.rawLoss)
 		return s.drainNowLocked(c)
 	}
+	if c.hasQueue && c.effQueueMs >= c.qHigh {
+		if base := max(c.delivBps, c.anchor); base > 0 {
+			// While waiting for a second confirmation tick to exit Startup, throttle back
+			// toward observed delivery instead of continuing to pump at 2-3x Startup gain.
+			hold := s.capBps(uint64(float64(base) * s.lF(1.02, 1.12)))
+			return min(c.curTarget, hold)
+		}
+	}
 	if c.delivBps == 0 {
 		return c.curTarget
-	}
-	if c.hasQueue && c.effQueueMs >= c.qHigh {
-		// While waiting for a second confirmation tick to exit Startup, throttle back
-		// toward observed delivery instead of continuing to pump at 2-3x Startup gain.
-		hold := s.capBps(uint64(float64(max(c.delivBps, c.anchor)) * s.lF(1.02, 1.12)))
-		return min(c.curTarget, hold)
 	}
 
 	queueRising, effDeliv := c.hasQueue && c.effQueueMs >= c.qLow, c.delivBps
@@ -1185,9 +1234,27 @@ func (s *Sender) startupGain(resume, boost bool) float64 {
 	return g
 }
 
+func (s *Sender) updatePacerBurstLocked(wireBps uint64) {
+	if s.pacer == nil {
+		return
+	}
+	mds := max(congestion.ByteCount(s.maxDatagramSize.Load()), congestion.InitialPacketSize)
+	payBps := s.wireToPayloadBps(wireBps)
+	if s.policerDur > 0 {
+		// Under shallow token-bucket policers, cap pacing bursts to ~1ms of payload rate (min 2*MDS)
+		// to prevent back-half tail drops in sendmmsg/GSO batches.
+		capB := min(max(payBps/1000, 2*mds), congestion.ByteCount(20*1024))
+		s.pacer.SetDynamicBurstCap(capB, true)
+		return
+	}
+	capB := min(max((payBps*2)/1000, 4*mds), congestion.ByteCount(48*1024))
+	s.pacer.SetDynamicBurstCap(capB, false)
+}
+
 func (s *Sender) finishLocked(nextTarget uint64) {
 	bps := s.capBps(nextTarget)
 	s.targetWireBps.Store(bps)
+	s.updatePacerBurstLocked(bps)
 	var notifyFn func(uint64)
 	if s.onRateChanged != nil {
 		if prev := s.lastNotifiedBps; prev == 0 || bps*100 >= prev*105 || bps*100 <= prev*95 {

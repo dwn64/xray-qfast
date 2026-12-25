@@ -58,3 +58,58 @@ func TestSpuriousLossAdaptsBothPacketAndTimeReorderAtZeroParity(t *testing.T) {
 		t.Fatalf("expected adaptiveReorderTime widened >= 50ms from 90ms spurious arrival, got %v", h.adaptiveReorderTime)
 	}
 }
+
+func TestPSKSequentialPNAndAdaptiveAckFrequency(t *testing.T) {
+	// 1. DisablePacketNumberSkipping produces strictly contiguous 1-RTT packet numbers.
+	rttStats := utils.NewRTTStats()
+	h := NewSentPacketHandler(
+		0, 1200, rttStats, &utils.ConnectionStats{}, true, false,
+		func(protocol.PacketNumber) {}, protocol.PerspectiveClient, false, nil, utils.DefaultLogger,
+	).(*sentPacketHandler)
+	h.DisablePacketNumberSkipping()
+	for want := protocol.PacketNumber(0); want < 2000; want++ {
+		if got := h.PopPacketNumber(protocol.Encryption1RTT); got != want {
+			t.Fatalf("expected contiguous PN %d in PSK mode, got %d", want, got)
+		}
+	}
+
+	// 2. EnableAdaptiveAck keeps 2-pkt ACKs during bootstrap (<=64) and scales up to 16 under high density,
+	//    while SetReorderThreshold suppresses false immediate ACKs on in-group FEC gaps.
+	rph := NewReceivedPacketHandler(utils.DefaultLogger)
+	rph.EnableAdaptiveAck()
+	rph.SetReorderThreshold(24) // ackReorder = 12
+
+	t0 := monotime.Time(time.Second)
+	bootAcks := 0
+	for pn := protocol.PacketNumber(0); pn < 64; pn++ {
+		now := t0.Add(time.Duration(pn) * 100 * time.Microsecond)
+		if err := rph.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, true); err != nil {
+			t.Fatal(err)
+		}
+		if rph.GetAckFrame(protocol.Encryption1RTT, now, true) != nil {
+			bootAcks++
+		}
+	}
+	if bootAcks != 32 {
+		t.Fatalf("expected 32 ACKs over 64 bootstrap packets (1 per 2), got %d", bootAcks)
+	}
+
+	// High-rate bulk burst: 160 packets within 16ms -> threshold scales up so ACK count << 80!
+	bulkAcks := 0
+	for pn := protocol.PacketNumber(64); pn < 224; pn++ {
+		// Drop PN=100 (in-group gap < ackReorder=12) to verify no 1:1 immediate ACK storm.
+		if pn == 100 {
+			continue
+		}
+		now := t0.Add(time.Duration(pn) * 100 * time.Microsecond)
+		if err := rph.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, true); err != nil {
+			t.Fatal(err)
+		}
+		if rph.GetAckFrame(protocol.Encryption1RTT, now, true) != nil {
+			bulkAcks++
+		}
+	}
+	if bulkAcks > 24 {
+		t.Fatalf("expected adaptive ACK decimation to coalesce 160 high-rate packets into <=24 ACKs, got %d", bulkAcks)
+	}
+}

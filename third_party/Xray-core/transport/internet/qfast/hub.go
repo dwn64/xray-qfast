@@ -132,6 +132,61 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 	if l.fecConn != nil {
 		l.fecConn.MarkPeerAuthenticated(conn.RemoteAddr())
 	}
+
+	var adaptivePtr atomic.Pointer[adaptive.Sender]
+	var setReorderWinPtr atomic.Pointer[func(int)]
+	var rs reorderSyncer
+	rs.onPktThresh = func(pkts int) {
+		if fn := setReorderWinPtr.Load(); fn != nil && *fn != nil {
+			(*fn)(pkts)
+		}
+	}
+	var ratioFn func() uint64
+	var initAddr net.Addr
+	var setBound func(net.Addr)
+	if fc := l.fecConn; fc != nil {
+		var boundAddr atomic.Pointer[net.Addr]
+		initAddr = conn.RemoteAddr()
+		setBound = func(a net.Addr) { boundAddr.Store(&a) }
+		setBound(initAddr)
+		conn.SetOnRemoteAddrChanged(func(oldAddr, newAddr net.Addr) {
+			setBound(newAddr)
+			fc.MigrateTXPeer(oldAddr, newAddr)
+			oldP, newP := netPrefixFingerprint(oldAddr), netPrefixFingerprint(newAddr)
+			if oldP != "" && newP != "" && oldP != newP {
+				if as := adaptivePtr.Load(); as != nil {
+					as.ResetForNetworkChange(0)
+				}
+			}
+		})
+		if l.config.BuildFECConfig(true).Mode != fec.ModeOff {
+			ratioFn = fc.RatioFuncFor(conn.RemoteAddr)
+		}
+		rs.interleaveFn = func() int { return fc.CurrentInterleaveFor(conn.RemoteAddr()) }
+		paramsFn, fbFn := rs.hooks(conn, adaptivePtr.Load)
+		fc.BindPeerHooks(initAddr, rttStatsProvider(conn), paramsFn)
+		fc.BindPeerFeedback(initAddr, fbFn)
+		defer func() {
+			if ap := boundAddr.Load(); ap != nil && *ap != nil {
+				fc.UnbindPeerHooks(*ap)
+			}
+			fc.UnbindPeerHooks(conn.RemoteAddr())
+		}()
+	}
+
+	// Pre-install default zero-retx adaptive CC + FEC hooks immediately before awaiting the
+	// 0-RTT control stream so out-of-order first-flight arrivals never fall back to Reno.
+	srvUpBps, udpIdle := l.config.upAndIdle()
+	as, setReorderWin := installCongestion(conn, "auto", bbr.ProfileAggressive, srvUpBps, false, true, ratioFn)
+	if setReorderWin != nil {
+		setReorderWinPtr.Store(&setReorderWin)
+	}
+	if as != nil {
+		adaptivePtr.Store(as)
+		l.lastCC.Store(as)
+	}
+	bindCCAndFEC(l.fecConn, conn.RemoteAddr, as, srvUpBps)
+
 	prof, err := readControlProfile(conn)
 	if err != nil {
 		if conn.Context().Err() == nil {
@@ -144,66 +199,42 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 		return
 	}
 
-	var adaptivePtr atomic.Pointer[adaptive.Sender]
-	var setReorderWinPtr atomic.Pointer[func(int)]
-	var rs reorderSyncer
-	rs.onPktThresh = func(pkts int) {
-		if fn := setReorderWinPtr.Load(); fn != nil && *fn != nil {
-			(*fn)(pkts)
-		}
-	}
-	var ratioFn func() uint64
+	hadRatioFn := ratioFn != nil
 	if fc := l.fecConn; fc != nil {
-		var boundAddr atomic.Pointer[net.Addr]
-		initAddr := conn.RemoteAddr()
-		setBound := func(a net.Addr) { boundAddr.Store(&a) }
-		setBound(initAddr)
-		conn.SetOnRemoteAddrChanged(func(oldAddr, newAddr net.Addr) {
-			setBound(newAddr)
-			fc.MigrateTXPeer(oldAddr, newAddr)
-			oldP, newP := netPrefixFingerprint(oldAddr), netPrefixFingerprint(newAddr)
-			if oldP != "" && newP != "" && oldP != newP {
-				if as := adaptivePtr.Load(); as != nil {
-					as.ResetForNetworkChange(0)
-				}
-			}
-		})
-		if prof.FECMode != fec.ModeOff {
+		curAddr := conn.RemoteAddr()
+		if curAddr != nil && initAddr != nil && curAddr.String() != initAddr.String() {
+			setBound(curAddr)
+			fc.MigrateTXPeer(initAddr, curAddr)
+		}
+		fc.ConfigurePeerTX(curAddr, prof.toFECConfig())
+		if prof.FECMode == fec.ModeOff {
+			ratioFn = nil
+		} else if ratioFn == nil {
 			ratioFn = fc.RatioFuncFor(conn.RemoteAddr)
 		}
-		rs.interleaveFn = func() int { return fc.CurrentInterleaveFor(conn.RemoteAddr()) }
-		paramsFn, fbFn := rs.hooks(conn, adaptivePtr.Load)
-		fc.BindPeerHooks(initAddr, rttStatsProvider(conn), paramsFn)
-		fc.BindPeerFeedback(initAddr, fbFn)
-		fc.ConfigurePeerTX(initAddr, prof.toFECConfig())
-		if cur := conn.RemoteAddr(); cur != nil && initAddr != nil && cur.String() != initAddr.String() {
-			setBound(cur)
-			fc.MigrateTXPeer(initAddr, cur)
-		}
-		defer func() {
-			if ap := boundAddr.Load(); ap != nil && *ap != nil {
-				fc.UnbindPeerHooks(*ap)
-			}
-			fc.UnbindPeerHooks(conn.RemoteAddr())
-		}()
 	}
 
-	srvUpBps, udpIdle := l.config.upAndIdle()
 	capBps := prof.DownBps
 	if srvUpBps > 0 && (capBps == 0 || srvUpBps < capBps) {
 		capBps = srvUpBps
 	}
-	as, setReorderWin := installCongestion(
-		conn, prof.Congestion, bbr.Profile(prof.BBRProfile), capBps, prof.BrutalLossComp, true, ratioFn,
-	)
-	if setReorderWin != nil {
-		setReorderWinPtr.Store(&setReorderWin)
-	}
-	if as != nil {
+	needReinstallCC := NormalizeCongestion(prof.Congestion) != "auto" || capBps != srvUpBps ||
+		hadRatioFn != (ratioFn != nil)
+	if needReinstallCC {
+		as, setReorderWin = installCongestion(
+			conn, prof.Congestion, bbr.Profile(prof.BBRProfile), capBps, prof.BrutalLossComp, true, ratioFn,
+		)
+		if setReorderWin != nil {
+			setReorderWinPtr.Store(&setReorderWin)
+		} else {
+			setReorderWinPtr.Store(nil)
+		}
 		adaptivePtr.Store(as)
-		l.lastCC.Store(as)
+		if as != nil {
+			l.lastCC.Store(as)
+		}
+		bindCCAndFEC(l.fecConn, conn.RemoteAddr, as, capBps)
 	}
-	bindCCAndFEC(l.fecConn, conn.RemoteAddr, as, capBps)
 
 	startUDPSessions(conn, func(sc stat.Connection) { l.addConn(clientCtx, sc) }, udpIdle, true)
 	for {

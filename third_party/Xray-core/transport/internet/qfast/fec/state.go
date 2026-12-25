@@ -80,14 +80,15 @@ type deliveredPacket struct {
 }
 
 type detachedParityGroup struct {
-	sessionID, groupID          uint32
-	addr                        net.Addr
-	flags                       uint8
-	actualD, actualP, shardSize int
-	xorMode                     bool
-	xorBuf                      *[]byte
-	shards                      [MaxDataShards]*[]byte
-	lens                        [MaxDataShards]int
+	sessionID, groupID                  uint32
+	addr                                net.Addr
+	flags                               uint8
+	actualD, actualP, shardSize, xorLen int
+	xorMode, hasDeferred                bool
+	xorBuf                              *[]byte
+	shards                              [MaxDataShards]*[]byte
+	rawSegs                             [MaxDataShards][]byte
+	lens                                [MaxDataShards]int
 }
 
 func makePeerAddrKey(addr net.Addr) peerAddrKey {
@@ -187,6 +188,10 @@ func (g *detachedParityGroup) wireBytes() uint64 {
 func (g *detachedParityGroup) releaseShards() {
 	releaseXORBuf(&g.xorBuf)
 	releaseShardSlice(g.shards[:], g.lens[:], g.actualD)
+	if g.hasDeferred {
+		clear(g.rawSegs[:g.actualD])
+		g.hasDeferred = false
+	}
 }
 
 func encodeDataShard(dst, payload []byte) int {
@@ -219,9 +224,25 @@ type txPeer struct {
 	actualRatioMilli atomic.Uint64
 	lastOwdNs        atomic.Int64
 	feedbackFn       atomic.Pointer[func(LinkFeedback)]
+	fastOwdFn        atomic.Pointer[func() bool]
+}
+
+func (tp *txPeer) isFastOwdProbe() bool {
+	if fn := tp.fastOwdFn.Load(); fn != nil && *fn != nil {
+		return (*fn)()
+	}
+	return false
 }
 
 func (tp *txPeer) controller() *adaptiveController { return tp.ctrlPtr.Load() }
+
+func (tp *txPeer) materializeOpenBucketsLocked() {
+	for i := range tp.large {
+		tp.large[i].materializeDeferredLocked()
+	}
+	tp.medium.materializeDeferredLocked()
+	tp.small.materializeDeferredLocked()
+}
 
 func (tp *txPeer) releaseBucketsLocked() {
 	for i := range tp.large {
@@ -355,45 +376,91 @@ func (tp *txPeer) recordWireBytesKindLocked(payloadBytes, wireBytes uint64, isLa
 	var lastPay uint64
 	if ctrl.cfg.Mode != ModeAuto || (tp.winLargeBytes > 0 && tp.winLargeBytes*2 >= tp.winPayloadBytes) {
 		inst := min(max((tp.winWireBytes*1000+tp.winPayloadBytes/2)/tp.winPayloadBytes, uint64(1000)), maxCap)
+		var next uint64
 		if prev := tp.actualRatioMilli.Load(); prev == 0 {
-			tp.actualRatioMilli.Store(inst)
+			next = inst
 		} else if inst < prev {
-			tp.actualRatioMilli.Store((prev + 3*inst) / 4)
+			next = (prev + 3*inst) / 4
 		} else {
-			tp.actualRatioMilli.Store((prev + inst) / 2)
+			next = (prev + inst) / 2
 		}
+		tp.actualRatioMilli.Store(next)
+		ctrl.actualRatioHint.Store(next)
 		lastPay = tp.winPayloadBytes
 	}
 	tp.wireRatioWindow = wireRatioWindow{winStart: now, lastWinPay: lastPay}
 }
 
 type txBucket struct {
-	groupID                     uint32
-	plannedD, plannedP          int
-	count, maxLen, parityBudget int
-	startedAt                   time.Time
-	xorMode                     bool
-	xorBuf                      *[]byte
-	shards                      [MaxDataShards]*[]byte
-	lens                        [MaxDataShards]int
+	groupID                             uint32
+	plannedD, plannedP                  int
+	count, maxLen, xorLen, parityBudget int
+	startedAt                           time.Time
+	xorMode, hasDeferred                bool
+	xorBuf                              *[]byte
+	shards                              [MaxDataShards]*[]byte
+	rawSegs                             [MaxDataShards][]byte
+	lens                                [MaxDataShards]int
 }
 
 func (b *txBucket) release() {
 	releaseXORBuf(&b.xorBuf)
 	releaseShardSlice(b.shards[:], b.lens[:], b.count)
-	b.count, b.maxLen, b.xorMode = 0, 0, false
+	if b.hasDeferred {
+		clear(b.rawSegs[:b.count])
+	}
+	b.count, b.maxLen, b.xorLen, b.xorMode, b.hasDeferred = 0, 0, 0, false, false
 }
 
 func (b *txBucket) addXOR(seg []byte) { b.addShard(seg, true) }
 func (b *txBucket) addRS(seg []byte)  { b.addShard(seg, false) }
+
+func (b *txBucket) addDeferred(seg []byte, xor bool) {
+	b.xorMode, b.hasDeferred = xor, true
+	b.rawSegs[b.count] = seg
+	b.maxLen = max(b.maxLen, 2+len(seg))
+	b.count++
+}
+
+func (b *txBucket) materializeDeferredLocked() {
+	if !b.hasDeferred || b.count == 0 {
+		return
+	}
+	if b.xorMode {
+		if b.xorBuf == nil {
+			b.xorBuf = shardPool.get(MaxShardBufSize)
+			b.xorLen = 0
+		}
+		for i := range b.count {
+			if seg := b.rawSegs[i]; seg != nil {
+				xorFold(&b.xorBuf, &b.xorLen, seg, true)
+				b.rawSegs[i] = nil
+			}
+		}
+		b.maxLen = max(b.maxLen, b.xorLen)
+	} else {
+		for i := range b.count {
+			if seg := b.rawSegs[i]; seg != nil {
+				sb := shardPool.get(MaxShardBufSize)
+				slen := encodeDataShard(*sb, seg)
+				b.shards[i], b.lens[i] = sb, slen
+				b.maxLen = max(b.maxLen, slen)
+				b.rawSegs[i] = nil
+			}
+		}
+	}
+	b.hasDeferred = false
+}
 
 func (b *txBucket) addShard(seg []byte, xor bool) {
 	b.xorMode = xor
 	if xor {
 		if b.xorBuf == nil {
 			b.xorBuf = shardPool.get(MaxShardBufSize)
+			b.xorLen = 0
 		}
-		xorFold(&b.xorBuf, &b.maxLen, seg, true)
+		xorFold(&b.xorBuf, &b.xorLen, seg, true)
+		b.maxLen = max(b.maxLen, b.xorLen)
 	} else {
 		sb := shardPool.get(MaxShardBufSize)
 		slen := encodeDataShard(*sb, seg)
@@ -455,17 +522,26 @@ func (b *txBucket) detachLocked(
 	}
 	out := detachedParityGroup{
 		sessionID: sessionID, groupID: gid, addr: addr, flags: flags,
-		actualD: actualD, actualP: actualP, shardSize: shardSize, xorMode: isXOR,
+		actualD: actualD, actualP: actualP, shardSize: shardSize, xorLen: b.xorLen,
+		xorMode: isXOR, hasDeferred: b.hasDeferred,
 	}
 	if isXOR {
 		out.xorBuf, b.xorBuf = b.xorBuf, nil
+		if b.hasDeferred {
+			for i := range actualD {
+				out.rawSegs[i], b.rawSegs[i] = b.rawSegs[i], nil
+			}
+		}
 	} else {
 		for i := range actualD {
 			out.shards[i], out.lens[i] = b.shards[i], b.lens[i]
 			b.shards[i], b.lens[i] = nil, 0
+			if b.hasDeferred {
+				out.rawSegs[i], b.rawSegs[i] = b.rawSegs[i], nil
+			}
 		}
 	}
-	b.count, b.maxLen, b.xorMode = 0, 0, false
+	b.count, b.maxLen, b.xorLen, b.xorMode, b.hasDeferred = 0, 0, 0, false, false
 	return out, true
 }
 
@@ -491,11 +567,17 @@ type rxGroup struct {
 	lens   [MaxTotalShards]int
 }
 
+const rxPeerLocalShardCache = 16
+
 func (g *rxGroup) tryFinish(budget *rxShardBudget) bool {
+	return g.tryFinishPeer(budget, nil)
+}
+
+func (g *rxGroup) tryFinishPeer(budget *rxShardBudget, rp *rxPeer) bool {
 	if g.actualD > 0 {
 		if full := (uint64(1) << uint(g.actualD)) - 1; (g.deliveredMask & full) == full {
 			g.done = true
-			g.releaseShards(budget)
+			g.releaseShardsPeer(budget, rp)
 			return true
 		}
 	}
@@ -503,7 +585,13 @@ func (g *rxGroup) tryFinish(budget *rxShardBudget) bool {
 }
 
 func (g *rxGroup) ingestShard(idx int, payload []byte, isData, isXOR bool, budget *rxShardBudget, auth bool) bool {
-	if g.done || g.tryFinish(budget) {
+	return g.ingestShardPeer(idx, payload, isData, isXOR, budget, auth, nil)
+}
+
+func (g *rxGroup) ingestShardPeer(
+	idx int, payload []byte, isData, isXOR bool, budget *rxShardBudget, auth bool, rp *rxPeer,
+) bool {
+	if g.done || g.tryFinishPeer(budget, rp) {
 		return false
 	}
 	if g.xorMode {
@@ -519,7 +607,7 @@ func (g *rxGroup) ingestShard(idx int, payload []byte, isData, isXOR bool, budge
 				g.xorBroken = true
 				return false
 			}
-			g.xorBuf, g.heldBytes, g.heldFromAuth = shardPool.get(MaxShardBufSize), g.heldBytes+MaxShardBufSize, auth
+			g.xorBuf, g.heldBytes, g.heldFromAuth = rp.allocShard(MaxShardBufSize), g.heldBytes+MaxShardBufSize, auth
 		}
 		xorFold(&g.xorBuf, &g.xorLen, payload, isData)
 		g.xorCount++
@@ -536,7 +624,7 @@ func (g *rxGroup) ingestShard(idx int, payload []byte, isData, isXOR bool, budge
 	if !budget.tryReserve(charge, useAuth) {
 		return false
 	}
-	sb, slen := shardPool.get(int(charge)), len(payload)
+	sb, slen := rp.allocShard(int(charge)), len(payload)
 	if isData {
 		slen = encodeDataShard(*sb, payload)
 		g.maxDataLen = max(g.maxDataLen, slen)
@@ -549,9 +637,23 @@ func (g *rxGroup) ingestShard(idx int, payload []byte, isData, isXOR bool, budge
 }
 
 func (g *rxGroup) releaseShards(budget *rxShardBudget) {
-	releaseXORBuf(&g.xorBuf)
+	g.releaseShardsPeer(budget, nil)
+}
+
+func (g *rxGroup) releaseShardsPeer(budget *rxShardBudget, rp *rxPeer) {
+	if g.xorBuf != nil {
+		rp.freeShard(g.xorBuf)
+		g.xorBuf = nil
+	}
 	g.xorLen = 0
-	releaseShardSlice(g.shards[:], g.lens[:], min(g.highestSlot, MaxTotalShards))
+	n := min(g.highestSlot, MaxTotalShards)
+	for i := range n {
+		if g.shards[i] != nil {
+			rp.freeShard(g.shards[i])
+			g.shards[i] = nil
+		}
+		g.lens[i] = 0
+	}
 	g.highestSlot = 0
 	if g.heldBytes > 0 {
 		budget.release(g.heldBytes, g.heldFromAuth)
@@ -570,11 +672,48 @@ type rxPeer struct {
 	lastSeenNs                atomic.Int64
 	groups                    map[uint32]*rxGroup
 	lastGroup                 *rxGroup
+	freeShards                [rxPeerLocalShardCache]*[]byte
+	freeCnt                   int
 	ring                      [MaxGroupsPerPeer]uint32
 	ringHead, ringLen         int
 	unsettledOff              int
 	loss                      lossTracker
 	owd                       owdTracker
+}
+
+func (rp *rxPeer) allocShard(n int) *[]byte {
+	if rp != nil && n <= MaxShardBufSize && rp.freeCnt > 0 {
+		rp.freeCnt--
+		sb := rp.freeShards[rp.freeCnt]
+		rp.freeShards[rp.freeCnt] = nil
+		*sb = (*sb)[:n]
+		return sb
+	}
+	return shardPool.get(n)
+}
+
+func (rp *rxPeer) freeShard(sb *[]byte) {
+	if sb == nil {
+		return
+	}
+	if rp != nil && cap(*sb) == MaxShardBufSize && rp.freeCnt < len(rp.freeShards) {
+		*sb = (*sb)[:MaxShardBufSize]
+		rp.freeShards[rp.freeCnt] = sb
+		rp.freeCnt++
+		return
+	}
+	shardPool.put(sb)
+}
+
+func (rp *rxPeer) drainFreeShards() {
+	if rp == nil {
+		return
+	}
+	for i := range rp.freeCnt {
+		shardPool.put(rp.freeShards[i])
+		rp.freeShards[i] = nil
+	}
+	rp.freeCnt = 0
 }
 
 func newRXPeer(sessionID uint32, addr net.Addr, auth bool, now time.Time) *rxPeer {
@@ -598,9 +737,10 @@ func (rp *rxPeer) isAuthenticated() bool {
 
 func (rp *rxPeer) release(budget *rxShardBudget) {
 	for _, g := range rp.groups {
-		g.releaseShards(budget)
+		g.releaseShardsPeer(budget, rp)
 		rxGroupPool.Put(g)
 	}
+	rp.drainFreeShards()
 	rp.groups, rp.lastGroup, rp.ringHead, rp.ringLen, rp.unsettledOff = nil, nil, 0, 0, 0
 }
 
@@ -610,7 +750,7 @@ func (rp *rxPeer) evictGroup(gid uint32, g *rxGroup, unrecCounter *atomic.Uint64
 	if rp.lastGroup == g {
 		rp.lastGroup = nil
 	}
-	g.releaseShards(budget)
+	g.releaseShardsPeer(budget, rp)
 	rxGroupPool.Put(g)
 }
 
@@ -663,6 +803,9 @@ func (rp *rxPeer) evictExpiredGroups(now time.Time, unrecCounter *atomic.Uint64,
 	}
 	rp.ringLen = kept
 	rp.unsettledOff = 0
+	if kept == 0 {
+		rp.drainFreeShards()
+	}
 }
 
 func countMissingMask(mask uint64, limit int) (lost, maxRun, runs int) {
@@ -814,11 +957,17 @@ func (rp *rxPeer) maybeBuildFeedback(now time.Time, force bool, unrecCounter *at
 		}
 	}
 
-	rx := max(rp.loss.rxTotal, rp.loss.dataSeqRx)
+	rx := max(rp.loss.rxTotal, rp.loss.dataSeqRx+rp.loss.wireParityRx)
 	targetDataLost := max(rp.loss.cumGroupDataLost, rp.loss.cumDataSeqLost)
 	lost := rp.loss.lostTotal + rp.loss.unbilledDataLost()
 	maxBurst := max(rp.loss.maxBurst, rp.loss.dataSeqMaxBurst)
-	lossRuns := max(rp.loss.lossRuns, rp.loss.dataSeqLossRuns)
+	lossRuns := rp.loss.lossRuns
+	if rp.loss.dataSeqLossRuns > 0 && rp.loss.dataSeqLost > 0 {
+		// Wire-order dataSeq runs are immune to block-interleaving de-correlation (where an
+		// I-way interleaved burst of B packets gets split into I separate 1-pkt group runs).
+		// Scale wire-order run count proportionally to total window losses to preserve true meanBurst.
+		lossRuns = (lost*rp.loss.dataSeqLossRuns + rp.loss.dataSeqLost/2) / rp.loss.dataSeqLost
+	}
 	if rp.loss.lateReordered > 0 && rp.loss.lateReordered > lost*2 {
 		maxBurst, lossRuns = 0, 0
 	} else if lost > 0 {
@@ -996,6 +1145,7 @@ func (w *seqWindow) record(
 // lossWindow holds per-feedback-interval counters reset cleanly as a unit in resetWindow.
 type lossWindow struct {
 	dataSeqRx, dataSeqLost, dataSeqMaxBurst, dataSeqLossRuns int
+	wireParityRx                                             int
 	rxTotal, lostTotal, lateReordered, lossRuns              int
 	maxBurst, recovered, unrecovered                         int
 	rxSpanPkts                                               int
@@ -1005,8 +1155,23 @@ type lossWindow struct {
 	lossSpike                                                bool
 }
 
+const (
+	delivRateRingSlots   = 6
+	delivRateSliceDur    = 20 * time.Millisecond
+	delivRateMaxAge      = 160 * time.Millisecond
+	delivRateIdleResetAge = 250 * time.Millisecond
+)
+
+type rxRateBucket struct {
+	first, last       time.Time
+	firstBytes, bytes uint64
+	pkts              int
+}
+
 type lossTracker struct {
 	lossWindow
+	delivRing                                           [delivRateRingSlots]rxRateBucket
+	delivPos                                            int
 	rawWin, dataWin                                     seqWindow
 	observedReorderPkts                                 int
 	observedReorderAge                                  time.Duration
@@ -1031,26 +1196,78 @@ func (l *lossTracker) recordWireArrival(wireBytes int, now time.Time) {
 	if l.rxSpanPkts == 0 {
 		l.rxSpanFirst, l.rxSpanLast = now, now
 		l.rxSpanFirstBytes, l.rxSpanBytes, l.rxSpanPkts = wb, wb, 1
+	} else {
+		if now.After(l.rxSpanLast) {
+			l.rxSpanLast = now
+		}
+		l.rxSpanBytes += wb
+		l.rxSpanPkts++
+	}
+	cur := &l.delivRing[l.delivPos]
+	if cur.pkts > 0 && now.Sub(cur.last) >= delivRateIdleResetAge {
+		clear(l.delivRing[:])
+		l.delivPos = 0
+		cur = &l.delivRing[0]
+	}
+	if cur.pkts == 0 {
+		*cur = rxRateBucket{first: now, last: now, firstBytes: wb, bytes: wb, pkts: 1}
 		return
 	}
-	if now.After(l.rxSpanLast) {
-		l.rxSpanLast = now
+	if now.Sub(cur.first) >= delivRateSliceDur {
+		l.delivPos = (l.delivPos + 1) % delivRateRingSlots
+		l.delivRing[l.delivPos] = rxRateBucket{first: now, last: now, firstBytes: wb, bytes: wb, pkts: 1}
+		return
 	}
-	l.rxSpanBytes += wb
-	l.rxSpanPkts++
+	if now.After(cur.last) {
+		cur.last = now
+	}
+	cur.bytes += wb
+	cur.pkts++
 }
 
 func (l *lossTracker) computeDeliveryBps(winDur time.Duration) uint64 {
 	span := l.rxSpanLast.Sub(l.rxSpanFirst)
-	if l.rxSpanPkts < 8 || l.rxSpanBytes <= l.rxSpanFirstBytes || l.rxSpanBytes < 8*1024 ||
-		span < 35*time.Millisecond || (span < 70*time.Millisecond && l.rxSpanPkts < 14) {
+	if l.rxSpanPkts >= 8 && l.rxSpanBytes > l.rxSpanFirstBytes && l.rxSpanBytes >= 8*1024 &&
+		(span >= 70*time.Millisecond || (span >= 35*time.Millisecond && l.rxSpanPkts >= 14)) {
+		rate := float64(l.rxSpanBytes-l.rxSpanFirstBytes) / span.Seconds()
+		if span < 70*time.Millisecond && winDur >= 60*time.Millisecond {
+			rate = min(rate, (float64(l.rxWireBytes)/winDur.Seconds())*1.5)
+		}
+		return uint64(max(0.0, rate))
+	}
+	// Urgent 20ms feedback windows (<35ms) reset lossWindow before a single window reaches 35ms;
+	// aggregate across the decoupled 120ms rolling delivery ring so CC never loses rate visibility
+	// during sustained policer drops or queue collapse.
+	refLast := l.rxSpanLast
+	if refLast.IsZero() {
+		refLast = l.delivRing[l.delivPos].last
+	}
+	if refLast.IsZero() {
 		return 0
 	}
-	rate := float64(l.rxSpanBytes-l.rxSpanFirstBytes) / span.Seconds()
-	if span < 70*time.Millisecond && winDur >= 60*time.Millisecond {
-		rate = min(rate, (float64(l.rxWireBytes)/winDur.Seconds())*1.5)
+	var earliest, latest time.Time
+	var earliestFirstBytes, aggBytes uint64
+	var aggPkts int
+	for i := range l.delivRing {
+		b := &l.delivRing[i]
+		if b.pkts == 0 || refLast.Sub(b.last) > delivRateMaxAge {
+			continue
+		}
+		if earliest.IsZero() || b.first.Before(earliest) {
+			earliest, earliestFirstBytes = b.first, b.firstBytes
+		}
+		if latest.IsZero() || b.last.After(latest) {
+			latest = b.last
+		}
+		aggBytes += b.bytes
+		aggPkts += b.pkts
 	}
-	return uint64(max(0.0, rate))
+	aggSpan := latest.Sub(earliest)
+	if aggPkts < 8 || aggBytes <= earliestFirstBytes || aggBytes < 8*1024 ||
+		aggSpan < 35*time.Millisecond || (aggSpan < 70*time.Millisecond && aggPkts < 14) {
+		return 0
+	}
+	return uint64(max(0.0, float64(aggBytes-earliestFirstBytes)/aggSpan.Seconds()))
 }
 
 func (l *lossTracker) resetWindow() {

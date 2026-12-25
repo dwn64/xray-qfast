@@ -105,3 +105,34 @@ func TestOWDBaselineDriftPeriodicMicroDrain(t *testing.T) {
 		t.Fatalf("expected 20s OWD baseline-drift guard to trigger diagnostic drain, got state=%s", st)
 	}
 }
+
+func TestUrgentShortWindowLegacyZeroDeliverySynthesizesRateAndDetectsPolicer(t *testing.T) {
+	// Simulate a 25 MB/s Cruise sender hitting a 10 MB/s shallow policer (55% hard drop, 0ms OWD)
+	// while talking to a legacy receiver whose 20ms urgent feedbacks report DeliveryBps == 0.
+	s := NewSenderWithMode(25_000_000, 0, true, ModeZeroRetx, nil)
+	s.SetRTTStatsProvider(&stubRTT{min: 100 * time.Millisecond, smoothed: 105 * time.Millisecond, latest: 105 * time.Millisecond, has: true})
+	now := time.Now()
+	s.lastSampleAt = now
+	startCruise := s.Snapshot().CruiseWireBps
+
+	for range 22 {
+		now = now.Add(20 * time.Millisecond)
+		s.sentWireBytes.Add(500_000) // 25 MB/s sent
+		s.onFeedbackAt(fec.LinkFeedback{
+			WindowMs:    20,
+			RawLossBps:  5500, // 55% policer drop
+			RxTotal:     45,
+			LostTotal:   55,
+			Unrecovered: 40,
+			RxWireBytes: 200_000, // 10 MB/s delivered, but legacy peer sets DeliveryBps = 0 on 20ms window
+			DeliveryBps: 0,
+			OWDDeltaMs:  2,
+		}, now, true)
+	}
+
+	gotCruise := s.Snapshot().CruiseWireBps
+	if gotCruise >= (startCruise*70)/100 {
+		t.Fatalf("expected sender to synthesize urgent delivery rate and back off under 55%% policer: start=%d got=%d",
+			startCruise, gotCruise)
+	}
+}

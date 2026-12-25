@@ -19,6 +19,7 @@ const (
 	defragSlots          = 16
 	maxUDPFragments      = 64
 	maxUDPAssembledBytes = 65535
+	maxRetainedDefragCap = 16384
 	defragTimeout        = 2 * time.Second
 )
 
@@ -240,25 +241,25 @@ type defragEntry struct {
 	spans          [maxUDPFragments]defragSpan
 }
 
+func (s *defragEntry) resetKeepData() {
+	var dataBuf []byte
+	if cap(s.data) <= maxRetainedDefragCap {
+		dataBuf = s.data[:0]
+	}
+	*s = defragEntry{data: dataBuf}
+}
+
 // Defragger reassembles multi-fragment UDPMessage datagrams in a bounded fixed slot table.
 type Defragger struct {
 	slots [defragSlots]defragEntry
 }
 
-// Feed inserts a fragment and returns the reassembled message once all fragments arrive.
-func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
-	if m.FragCount == 0 || m.FragID >= m.FragCount || m.FragCount > maxUDPFragments {
-		return nil
-	}
-	if m.FragCount == 1 {
-		cp := *m
-		return &cp
-	}
+func (d *Defragger) insertFragment(m *UDPMessage) *defragEntry {
 	now, slotIdx, freeIdx, oldestIdx := time.Now(), -1, -1, 0
 	for i := range d.slots {
 		s := &d.slots[i]
 		if s.used && now.Sub(s.createdAt) > defragTimeout {
-			*s = defragEntry{}
+			s.resetKeepData()
 		}
 		if s.used && s.pktID == m.PacketID && s.fragCount == m.FragCount && s.dest == m.Dest {
 			slotIdx = i
@@ -276,10 +277,17 @@ func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
 		if freeIdx >= 0 {
 			slotIdx = freeIdx
 		}
+		s := &d.slots[slotIdx]
 		initCap := min(maxUDPAssembledBytes, int(m.FragCount)*max(len(m.Data), 64))
-		d.slots[slotIdx] = defragEntry{
+		var dataBuf []byte
+		if cap(s.data) >= initCap {
+			dataBuf = s.data[:0]
+		} else {
+			dataBuf = make([]byte, 0, initCap)
+		}
+		*s = defragEntry{
 			used: true, inOrder: true, pktID: m.PacketID, fragCount: m.FragCount,
-			createdAt: now, dest: m.Dest, data: make([]byte, 0, initCap),
+			createdAt: now, dest: m.Dest, data: dataBuf,
 		}
 	}
 	s := &d.slots[slotIdx]
@@ -288,7 +296,7 @@ func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
 		return nil
 	}
 	if len(s.data)+len(m.Data) > maxUDPAssembledBytes {
-		*s = defragEntry{}
+		s.resetKeepData()
 		return nil
 	}
 	if m.FragID != s.cnt {
@@ -302,8 +310,29 @@ func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
 	if s.cnt < s.fragCount {
 		return nil
 	}
-	assembled := s.data
-	if !s.inOrder {
+	return s
+}
+
+// Feed inserts a fragment and returns an exclusively owned reassembled UDPMessage once complete.
+func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
+	if m.FragCount == 0 || m.FragID >= m.FragCount || m.FragCount > maxUDPFragments {
+		return nil
+	}
+	if m.FragCount == 1 {
+		cp := *m
+		return &cp
+	}
+	s := d.insertFragment(m)
+	if s == nil {
+		return nil
+	}
+	var assembled []byte
+	if s.inOrder {
+		assembled = s.data
+		s.data = nil
+	} else {
+		// Retain s.data inside the slot for the next fragmented packet so steady-state
+		// out-of-order reassembly allocates only 1 output slice instead of 2.
 		assembled = make([]byte, len(s.data))
 		pos := 0
 		for i := uint8(0); i < s.fragCount; i++ {
@@ -311,9 +340,51 @@ func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
 			pos += copy(assembled[pos:], s.data[sp.off:sp.end])
 		}
 	}
-	out := &UDPMessage{
-		SessionID: m.SessionID, PacketID: m.PacketID, FragCount: 1, Dest: s.dest, Data: assembled,
+	dest := s.dest
+	s.resetKeepData()
+	return &UDPMessage{
+		SessionID: m.SessionID, PacketID: m.PacketID, FragCount: 1, Dest: dest, Data: assembled,
 	}
-	*s = defragEntry{}
-	return out
+}
+
+// FeedIntoBuffer inserts a fragment and, once complete, writes the ordered payload directly into
+// a pooled buf.Buffer while retaining the slot's staging slice for zero steady-state heap allocations.
+func (d *Defragger) FeedIntoBuffer(m *UDPMessage) *buf.Buffer {
+	if m.FragCount == 0 || m.FragID >= m.FragCount || m.FragCount > maxUDPFragments {
+		return nil
+	}
+	if m.FragCount == 1 {
+		var b *buf.Buffer
+		if len(m.Data) <= buf.Size {
+			b = buf.New()
+		} else {
+			b = buf.NewWithSize(int32(len(m.Data)))
+		}
+		_, _ = b.Write(m.Data)
+		dest := m.Dest
+		b.UDP = &dest
+		return b
+	}
+	s := d.insertFragment(m)
+	if s == nil {
+		return nil
+	}
+	var b *buf.Buffer
+	if len(s.data) <= buf.Size {
+		b = buf.New()
+	} else {
+		b = buf.NewWithSize(int32(len(s.data)))
+	}
+	if s.inOrder {
+		_, _ = b.Write(s.data)
+	} else {
+		for i := uint8(0); i < s.fragCount; i++ {
+			sp := s.spans[i]
+			_, _ = b.Write(s.data[sp.off:sp.end])
+		}
+	}
+	dest := s.dest
+	b.UDP = &dest
+	s.resetKeepData()
+	return b
 }

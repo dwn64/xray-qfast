@@ -62,6 +62,14 @@ func (h *ReceivedPacketHandler) IgnorePacketsBelow(pn protocol.PacketNumber) {
 	h.appDataPackets.IgnoreBelow(pn)
 }
 
+func (h *ReceivedPacketHandler) EnableAdaptiveAck() {
+	h.appDataPackets.EnableAdaptiveAck()
+}
+
+func (h *ReceivedPacketHandler) SetReorderThreshold(pktThreshold int) {
+	h.appDataPackets.SetReorderThreshold(pktThreshold)
+}
+
 func (h *ReceivedPacketHandler) DropPackets(encLevel protocol.EncryptionLevel) {
 	//nolint:exhaustive // 1-RTT packet number space is never dropped.
 	switch encLevel {
