@@ -105,10 +105,13 @@ type sentPacketHandler struct {
 	rttStats        *utils.RTTStats
 	connStats       *utils.ConnectionStats
 
-	reorderPktThreshold atomic.Int64
-	lossDelayOffsetNs   atomic.Int64
-	adaptiveReorderPkt  int64
-	adaptiveReorderAt   monotime.Time
+	reorderPktThreshold   atomic.Int64
+	lossDelayOffsetNs     atomic.Int64
+	reorderAdaptEnabled   atomic.Bool
+	adaptiveReorderPkt    int64
+	adaptiveReorderAt     monotime.Time
+	adaptiveReorderTime   time.Duration
+	adaptiveReorderTimeAt monotime.Time
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -428,8 +431,14 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 
 	priorInFlight := h.bytesInFlight
 	ackedPackets, hasAckEliciting, err := h.detectAndRemoveAckedPackets(ack, encLevel)
-	if err != nil || len(ackedPackets) == 0 {
+	if err != nil {
 		return false, err
+	}
+	if len(ackedPackets) == 0 {
+		if encLevel == protocol.Encryption1RTT && largestAcked == pnSpace.largestAcked && h.reorderAdaptEnabled.Load() {
+			h.detectSpuriousLosses(ack, rcvTime.Add(-min(ack.DelayTime, h.rttStats.MaxAckDelay())))
+		}
+		return false, nil
 	}
 
 	// In handshake-less 0-RTT PSK mode (no EncryptionHandshake packets), a valid 1-RTT ACK
@@ -574,15 +583,30 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime mon
 	for _, pn := range spuriousLosses {
 		h.lostPackets.Delete(pn)
 	}
-	if maxPacketReordering > 0 && h.reorderPktThreshold.Load() > packetThreshold {
-		// Cellular/5G (RLC-AM/HARQ) and ECMP links can reorder 50-200 packets with 0% real loss.
-		// Widen the packet reordering threshold based on verified spurious-loss ACK arrivals.
-		const maxAdaptiveReorderPkt = 256
-		want := min(int64(maxPacketReordering)+16, maxAdaptiveReorderPkt)
-		if want > h.adaptiveReorderPkt {
-			h.adaptiveReorderPkt = want
+	if h.reorderAdaptEnabled.Load() {
+		if maxPacketReordering > 0 {
+			// Cellular/5G (RLC-AM/HARQ) and ECMP links can reorder 50-200 packets with 0% real loss.
+			// Widen the packet reordering threshold based on verified spurious-loss ACK arrivals.
+			const maxAdaptiveReorderPkt = 256
+			want := min(int64(maxPacketReordering)+16, maxAdaptiveReorderPkt)
+			if want > h.adaptiveReorderPkt {
+				h.adaptiveReorderPkt = want
+			}
+			h.adaptiveReorderAt = ackTime
 		}
-		h.adaptiveReorderAt = ackTime
+		if maxTimeReordering > 0 {
+			// Also adapt the time-domain reordering tolerance (RACK-style reo_wnd) so low-RTT
+			// links with 5G HARQ / ECMP time reordering do not trigger spurious time-based losses.
+			baseLossDelay := time.Duration(timeThreshold * float64(max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT())))
+			if extra := maxTimeReordering - baseLossDelay + 10*time.Millisecond; extra > 0 {
+				const maxAdaptiveReorderTime = 240 * time.Millisecond
+				wantTime := min(extra, maxAdaptiveReorderTime)
+				if wantTime > h.adaptiveReorderTime {
+					h.adaptiveReorderTime = wantTime
+				}
+				h.adaptiveReorderTimeAt = ackTime
+			}
+		}
 	}
 }
 
@@ -857,6 +881,7 @@ func (h *sentPacketHandler) SetReorderThreshold(pktThreshold int64, lossDelayOff
 	}
 	h.reorderPktThreshold.Store(pktThreshold)
 	h.lossDelayOffsetNs.Store(int64(lossDelayOffset))
+	h.reorderAdaptEnabled.Store(true)
 }
 
 func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protocol.EncryptionLevel) {
@@ -866,9 +891,23 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 
 	maxRTT := float64(max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT()))
 	lossDelay := time.Duration(timeThreshold * maxRTT)
-	if off := h.lossDelayOffsetNs.Load(); off > 0 {
-		lossDelay += time.Duration(off) + 2*h.rttStats.MeanDeviation()
+	var extraDelay time.Duration
+	if off := time.Duration(h.lossDelayOffsetNs.Load()); off > 0 {
+		extraDelay = off + 2*h.rttStats.MeanDeviation()
 	}
+	if h.reorderAdaptEnabled.Load() && h.adaptiveReorderTime > 0 {
+		if !h.adaptiveReorderTimeAt.IsZero() && now.Sub(h.adaptiveReorderTimeAt) >= 15*time.Second {
+			h.adaptiveReorderTime = (h.adaptiveReorderTime * 3) / 4
+			if h.adaptiveReorderTime < 5*time.Millisecond {
+				h.adaptiveReorderTime = 0
+			}
+			h.adaptiveReorderTimeAt = now
+		}
+		if h.adaptiveReorderTime > extraDelay {
+			extraDelay = h.adaptiveReorderTime
+		}
+	}
+	lossDelay += extraDelay
 
 	// Minimum time of granularity before packets are deemed lost.
 	lossDelay = max(lossDelay, protocol.TimerGranularity)
@@ -876,14 +915,14 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 	pktThreshold := int64(packetThreshold)
 	if custom := h.reorderPktThreshold.Load(); custom > pktThreshold {
 		pktThreshold = custom
+	}
+	if h.reorderAdaptEnabled.Load() && h.adaptiveReorderPkt > pktThreshold {
+		if !h.adaptiveReorderAt.IsZero() && now.Sub(h.adaptiveReorderAt) >= 15*time.Second {
+			h.adaptiveReorderPkt = max(pktThreshold, h.adaptiveReorderPkt-16)
+			h.adaptiveReorderAt = now
+		}
 		if h.adaptiveReorderPkt > pktThreshold {
-			if !h.adaptiveReorderAt.IsZero() && now.Sub(h.adaptiveReorderAt) >= 15*time.Second {
-				h.adaptiveReorderPkt = max(pktThreshold, h.adaptiveReorderPkt-16)
-				h.adaptiveReorderAt = now
-			}
-			if h.adaptiveReorderPkt > pktThreshold {
-				pktThreshold = h.adaptiveReorderPkt
-			}
+			pktThreshold = h.adaptiveReorderPkt
 		}
 	}
 

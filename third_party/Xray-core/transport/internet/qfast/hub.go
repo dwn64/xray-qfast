@@ -145,7 +145,13 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 	}
 
 	var adaptivePtr atomic.Pointer[adaptive.Sender]
+	var setReorderWinPtr atomic.Pointer[func(int)]
 	var rs reorderSyncer
+	rs.onPktThresh = func(pkts int) {
+		if fn := setReorderWinPtr.Load(); fn != nil && *fn != nil {
+			(*fn)(pkts)
+		}
+	}
 	var ratioFn func() uint64
 	if fc := l.fecConn; fc != nil {
 		var boundAddr atomic.Pointer[net.Addr]
@@ -165,6 +171,7 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 		if prof.FECMode != fec.ModeOff {
 			ratioFn = fc.RatioFuncFor(conn.RemoteAddr)
 		}
+		rs.interleaveFn = func() int { return fc.CurrentInterleaveFor(conn.RemoteAddr()) }
 		paramsFn, fbFn := rs.hooks(conn, adaptivePtr.Load)
 		fc.BindPeerHooks(initAddr, rttStatsProvider(conn), paramsFn)
 		fc.BindPeerFeedback(initAddr, fbFn)
@@ -186,9 +193,12 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 	if srvUpBps > 0 && (capBps == 0 || srvUpBps < capBps) {
 		capBps = srvUpBps
 	}
-	as := installCongestion(
+	as, setReorderWin := installCongestion(
 		conn, prof.Congestion, bbr.Profile(prof.BBRProfile), capBps, prof.BrutalLossComp, true, ratioFn,
 	)
+	if setReorderWin != nil {
+		setReorderWinPtr.Store(&setReorderWin)
+	}
 	if as != nil {
 		adaptivePtr.Store(as)
 		l.lastCC.Store(as)

@@ -73,6 +73,12 @@ type delivPoint struct {
 	bps uint64
 }
 
+type sentPoint struct {
+	end   time.Time
+	dur   time.Duration
+	bytes uint64
+}
+
 type probeState struct {
 	preProbeDeliv, preProbeSent      uint64
 	probeBestDeliv, probeSecondDeliv uint64
@@ -83,11 +89,11 @@ type probeState struct {
 type lossCompState struct {
 	lossCompActive    bool
 	lossCompBaseDeliv uint64
-	lossCompTicks     int
+	lossCompDur       time.Duration
 }
 
 type streakState struct {
-	highQStreak, severeQStreak, policerStreak, queuedLossStreak int
+	highQDur, severeQDur, policerDur, queuedLossDur time.Duration
 }
 
 type flowState struct {
@@ -104,16 +110,18 @@ type flowState struct {
 	preDrainDeliv, ewmaRandLoss                   float64
 	cruiseBaseLoss, probeGain                     float64
 	delivRing                                     [24]delivPoint
-	delivRingPos, activeFlowSamples               int
+	sentHist                                      [32]sentPoint
+	delivRingPos, sentHistPos, activeFlowSamples  int
 	qRecentCnt, qRecentPos                        int
-	mildTrimStreak, collapseStreak                int
+	mildTrimStreak                                int
+	collapseDur                                   time.Duration
 	probeSuccessStreak, probeFlatStreak           int
 	startupFlatCnt                                int
 	lastQueueMs, prevRawQueueMs, preDrainQueueMs  uint16
 	qRecent                                       [3]uint16
 	stateEnteredAt, lastSampleAt, drainCooldownAt time.Time
 	lastProbeAt, lastStartupStep, startupRaisedAt time.Time
-	lastActiveAt                                  time.Time
+	lastActiveAt, lastLowQueueAt                  time.Time
 	probeCooldown                                 time.Duration
 }
 
@@ -174,12 +182,14 @@ func NewSenderWithBias(seedWireBps, maxWireBps uint64, isServer bool, bias float
 		maxColdCal:   congestion.ByteCount(lerp(6*1024*1024, 12*1024*1024, b)),
 		baseCwndMult: lerp(2.05, 2.55, b), stExcessMult: lerp(0.75, 1.25, b),
 		stMinExcessMult: lerp(0.40, 0.72, b), stMaxQueueMs: lerp(80.0, 210.0, b),
-		flowState: flowState{lastSampleAt: now, owdJitterMs: 4.0},
+		flowState: flowState{lastSampleAt: now, lastLowQueueAt: now, owdJitterMs: 4.0},
 	}
 	s.maxDatagramSize.Store(int64(congestion.InitialPacketSize))
 	s.fwdQueueMsAtom.Store(uint32(fec.OWDUnavailable))
 	s.applySeedLocked(seedWireBps, now, true)
 	s.pacer = common.NewPacer(s.effectivePayloadBps)
+	s.pacer.SetMinPacingDelay(500 * time.Microsecond)
+	s.pacer.SetMaxBurstBytes(48 * 1024)
 	return s
 }
 
@@ -320,7 +330,7 @@ func (s *Sender) Snapshot() Stats {
 func (s *Sender) ResetForNetworkChange(seedWireBps uint64) {
 	now := time.Now()
 	s.mu.Lock()
-	s.flowState = flowState{lastSampleAt: now, owdJitterMs: 4.0}
+	s.flowState = flowState{lastSampleAt: now, lastLowQueueAt: now, owdJitterMs: 4.0}
 	s.queueExcessBits.Store(0)
 	s.reorderPktsAtom.Store(0)
 	s.startupBestDelivAtom.Store(0)
@@ -529,21 +539,22 @@ func (s *Sender) OnLinkFeedback(fb fec.LinkFeedback) {
 
 type fbContext struct {
 	now                             time.Time
-	minRTT                          time.Duration
+	elapsed, minRTT                 time.Duration
 	rttMs, rawLoss, policerLossMin  float64
 	initGain                        float64
-	sentBps, delivBps               uint64
+	sentBps, alignedSentBps         uint64
+	delivBps                        uint64
 	curTarget, anchor               uint64
 	hasQueue                        bool
 	rawQueueMs, queueMs, effQueueMs uint16
 	qLow, qHigh, qSevere            uint16
 }
 
-func bumpStreak(cond bool, p *int) {
+func bumpDur(cond bool, dur *time.Duration, dt time.Duration) {
 	if cond {
-		*p++
+		*dur += min(dt, 150*time.Millisecond)
 	} else {
-		*p = 0
+		*dur = 0
 	}
 }
 
@@ -591,6 +602,40 @@ func (s *Sender) onFeedbackAt(fb fec.LinkFeedback, now time.Time, fromFEC bool) 
 	s.finishLocked(next)
 }
 
+func (s *Sender) alignedSentBpsLocked(now time.Time, lag, winDur time.Duration, fallback uint64) uint64 {
+	if lag <= 25*time.Millisecond {
+		return fallback
+	}
+	winDur = clamp(winDur, 25*time.Millisecond, 500*time.Millisecond)
+	tEnd := now.Add(-lag)
+	tStart := tEnd.Add(-winDur)
+	var overlapBytes float64
+	var overlapDur time.Duration
+	for _, pt := range s.sentHist {
+		if pt.dur <= 0 || pt.end.IsZero() {
+			continue
+		}
+		ptStart := pt.end.Add(-pt.dur)
+		lo := ptStart
+		if tStart.After(lo) {
+			lo = tStart
+		}
+		hi := pt.end
+		if tEnd.Before(hi) {
+			hi = tEnd
+		}
+		if hi.After(lo) {
+			ov := hi.Sub(lo)
+			overlapDur += ov
+			overlapBytes += float64(pt.bytes) * (float64(ov) / float64(pt.dur))
+		}
+	}
+	if overlapDur >= (winDur*4)/10 && overlapBytes > 0 {
+		return uint64(overlapBytes / overlapDur.Seconds())
+	}
+	return fallback
+}
+
 func (s *Sender) sampleMetricsLocked(
 	fb fec.LinkFeedback, now time.Time, srtt, minRTT, latestRTT time.Duration, hasRTT, fromFEC bool,
 ) (fbContext, bool) {
@@ -598,11 +643,22 @@ func (s *Sender) sampleMetricsLocked(
 	sentBytes := s.sentWireBytes.Swap(0)
 	s.lastSampleAt = now
 	sentBps, delivBps, curTarget := uint64(float64(sentBytes)/elapsed.Seconds()), fb.DeliveryBps, s.targetWireBps.Load()
+	s.sentHist[s.sentHistPos] = sentPoint{end: now, dur: elapsed, bytes: sentBytes}
+	s.sentHistPos = (s.sentHistPos + 1) % len(s.sentHist)
+	winDur := elapsed
+	if fb.WindowMs >= 20 {
+		winDur = time.Duration(fb.WindowMs) * time.Millisecond
+	}
+	lag := srtt
+	if lag <= 0 {
+		lag = minRTT
+	}
+	alignedSentBps := s.alignedSentBpsLocked(now, lag, winDur, sentBps)
 	if delivBps == 0 && fb.WindowMs >= 50 && fb.RxWireBytes >= 8*1024 {
 		delivBps = (uint64(fb.RxWireBytes) * 1000) / uint64(fb.WindowMs)
 	}
 	if delivBps > 0 && sentBps > 0 {
-		if upper := max(curTarget, sentBps) * 22 / 10; upper > minWireBps {
+		if upper := max(curTarget, max(sentBps, alignedSentBps)) * 22 / 10; upper > minWireBps {
 			delivBps = min(delivBps, upper)
 		}
 	}
@@ -621,11 +677,17 @@ func (s *Sender) sampleMetricsLocked(
 	if hasQueue {
 		if s.hasRawQueue {
 			if diff := math.Abs(float64(rawQueueMs) - float64(s.prevRawQueueMs)); diff <= 180 {
-				s.owdJitterMs = clamp(ewma(s.owdJitterMs, diff, 0.15), 2.0, 65.0)
+				s.owdJitterMs = clamp(ewmaDt(s.owdJitterMs, diff, 0.15, elapsed), 2.0, 65.0)
 			}
 		}
 		s.prevRawQueueMs, s.hasRawQueue = rawQueueMs, true
-		queueMs = s.pushQueueSampleLocked(rawQueueMs)
+		if fromFEC && fb.OWDDeltaMs != fec.OWDUnavailable {
+			// Receiver's owdTracker already runs a 3-sample median filter; skip a second
+			// cascaded median to eliminate 100-200ms of unnecessary phase lag.
+			queueMs = rawQueueMs
+		} else {
+			queueMs = s.pushQueueSampleLocked(rawQueueMs)
+		}
 		s.lastQueueMs = queueMs
 	}
 	if fromFEC {
@@ -638,6 +700,9 @@ func (s *Sender) sampleMetricsLocked(
 
 	rawLoss := float64(fb.RawLossBps) / 10000.0
 	qLow, qHigh, qSevere := s.queueThresholdsLocked(minRTT)
+	if hasQueue && queueMs <= qLow {
+		s.lastLowQueueAt = now
+	}
 	elapsedMs := uint64(max(int64(elapsed/time.Millisecond), 15))
 	minActiveBytes := max(uint64(1200), min(uint64(6*1024), (curTarget*elapsedMs)/2000))
 	effActiveTarget := curTarget
@@ -669,7 +734,7 @@ func (s *Sender) sampleMetricsLocked(
 		if s.delivEWMA == 0 {
 			s.delivEWMA = float64(delivBps)
 		} else if isActive || delivBps >= uint64(s.delivEWMA*0.75) {
-			s.bwVarBps = ewma(s.bwVarBps, math.Abs(float64(delivBps)-s.delivEWMA), 0.16)
+			s.bwVarBps = ewmaDt(s.bwVarBps, math.Abs(float64(delivBps)-s.delivEWMA), 0.16, elapsed)
 			alpha := 0.35
 			if float64(delivBps) > s.delivEWMA {
 				switch s.state {
@@ -679,7 +744,7 @@ func (s *Sender) sampleMetricsLocked(
 					alpha = 0.60
 				}
 			}
-			s.delivEWMA = ewma(s.delivEWMA, float64(delivBps), alpha)
+			s.delivEWMA = ewmaDt(s.delivEWMA, float64(delivBps), alpha, elapsed)
 		}
 		s.delivRing[s.delivRingPos] = delivPoint{at: now, bps: delivBps}
 		s.delivRingPos = (s.delivRingPos + 1) % len(s.delivRing)
@@ -691,9 +756,12 @@ func (s *Sender) sampleMetricsLocked(
 	effQueueMs := queueMs
 	if hasQueue {
 		if float64(queueMs) < s.extQueueFloorMs {
-			s.extQueueFloorMs = ewma(s.extQueueFloorMs, float64(queueMs), 0.35)
-		} else if s.extQueueFloorMs *= 0.992; s.extQueueFloorMs < 5 {
-			s.extQueueFloorMs = 0
+			s.extQueueFloorMs = ewmaDt(s.extQueueFloorMs, float64(queueMs), 0.35, elapsed)
+		} else {
+			dtSteps := clamp(float64(elapsed)/float64(100*time.Millisecond), 0.15, 5.0)
+			if s.extQueueFloorMs *= math.Pow(0.992, dtSteps); s.extQueueFloorMs < 5 {
+				s.extQueueFloorMs = 0
+			}
 		}
 		delivDrop := s.state != StateDrain && s.activeFlowSamples >= 4 &&
 			s.delivEWMA > 0 && uint64(s.delivEWMA) < (s.cruiseBps*65)/100
@@ -708,9 +776,10 @@ func (s *Sender) sampleMetricsLocked(
 	}
 
 	return fbContext{
-		now: now, minRTT: minRTT, rttMs: clamp(float64(minRTT/time.Millisecond), 15, 600),
+		now: now, elapsed: elapsed, minRTT: minRTT, rttMs: clamp(float64(minRTT/time.Millisecond), 15, 600),
 		rawLoss: rawLoss, policerLossMin: s.lF(0.12, 0.19), initGain: s.initProbeGain(s.bwCVLocked()),
-		sentBps: sentBps, delivBps: delivBps, curTarget: curTarget, anchor: s.deliveryAnchorLocked(now, delivBps),
+		sentBps: sentBps, alignedSentBps: alignedSentBps, delivBps: delivBps,
+		curTarget: curTarget, anchor: s.deliveryAnchorLocked(now, delivBps),
 		hasQueue: hasQueue, rawQueueMs: rawQueueMs, queueMs: queueMs, effQueueMs: effQueueMs,
 		qLow: qLow, qHigh: qHigh, qSevere: qSevere,
 	}, isActive
@@ -740,40 +809,47 @@ func (s *Sender) updateStreaksAndCheckCollapseLocked(c *fbContext) bool {
 		if c.rawLoss > s.ewmaRandLoss {
 			a = 0.45
 		}
-		s.ewmaRandLoss = ewma(s.ewmaRandLoss, c.rawLoss, a)
+		s.ewmaRandLoss = ewmaDt(s.ewmaRandLoss, c.rawLoss, a, c.elapsed)
 		if c.rawLoss < 0.015 && (!c.hasQueue || c.effQueueMs <= c.qLow) {
 			s.lossCompSuppressed = false
 		}
 	} else if c.hasQueue && c.effQueueMs >= c.qHigh {
-		s.ewmaRandLoss *= 0.5
+		dtSteps := clamp(float64(c.elapsed)/float64(100*time.Millisecond), 0.15, 3.0)
+		s.ewmaRandLoss *= math.Pow(0.5, dtSteps)
 		s.lossCompState = lossCompState{}
 	}
 
-	bumpStreak(c.hasQueue && c.effQueueMs >= c.qHigh, &s.highQStreak)
-	if c.hasQueue && s.highQStreak == 0 {
+	bumpDur(c.hasQueue && c.effQueueMs >= c.qHigh, &s.highQDur, c.elapsed)
+	if c.hasQueue && s.highQDur == 0 {
 		s.mildTrimStreak = 0
 	}
-	bumpStreak(c.hasQueue && (c.effQueueMs >= c.qSevere || c.queueMs >= c.qSevere+160), &s.severeQStreak)
+	bumpDur(c.hasQueue && (c.effQueueMs >= c.qSevere || c.queueMs >= c.qSevere+160), &s.severeQDur, c.elapsed)
 
 	excessPol := c.rawLoss
 	if s.state == StateCruise && s.cruiseBaseLoss > 0 {
 		excessPol = max(0.0, c.rawLoss-s.cruiseBaseLoss)
 	}
-	hasRates, ratio := c.delivBps > 0 && c.sentBps > 0, 0.0
-	if hasRates {
-		ratio = float64(c.delivBps) / float64(c.sentBps)
+	refSent := c.alignedSentBps
+	if refSent == 0 {
+		refSent = c.sentBps
 	}
-	bumpStreak(hasRates && excessPol >= c.policerLossMin && ratio < s.lF(0.79, 0.71), &s.policerStreak)
-	bumpStreak(c.hasQueue && c.effQueueMs >= c.qHigh && hasRates && c.rawLoss >= 0.08 && ratio < 0.86, &s.queuedLossStreak)
+	hasRates, ratio := c.delivBps > 0 && refSent > 0, 0.0
+	if hasRates {
+		ratio = float64(c.delivBps) / float64(refSent)
+	}
+	bumpDur(hasRates && excessPol >= c.policerLossMin && ratio < s.lF(0.79, 0.71), &s.policerDur, c.elapsed)
+	bumpDur(c.hasQueue && c.effQueueMs >= c.qHigh && hasRates && c.rawLoss >= 0.08 && ratio < 0.86, &s.queuedLossDur, c.elapsed)
 
 	queuedCollapse := c.hasQueue && c.effQueueMs >= c.qHigh && hasRates && c.rawLoss >= 0.22 && ratio < 0.58
 	hardDropCollapse := hasRates && c.rawLoss >= 0.38 && ratio < 0.50
-	bumpStreak(queuedCollapse || hardDropCollapse, &s.collapseStreak)
+	bumpDur(queuedCollapse || hardDropCollapse, &s.collapseDur, c.elapsed)
 
-	if (queuedCollapse && s.collapseStreak >= 2) || (hardDropCollapse && s.collapseStreak >= 3) {
+	qColNeed := max(200*time.Millisecond, clamp(c.minRTT, 100*time.Millisecond, 260*time.Millisecond))
+	hColNeed := max(300*time.Millisecond, clamp(c.minRTT, 150*time.Millisecond, 320*time.Millisecond))
+	if (queuedCollapse && s.collapseDur >= qColNeed) || (hardDropCollapse && s.collapseDur >= hColNeed) {
 		clear(s.delivRing[:])
 		s.delivRing[0], s.delivRingPos = delivPoint{at: c.now, bps: c.delivBps}, 1
-		s.delivEWMA, s.extQueueFloorMs, s.collapseStreak, s.mildTrimStreak = float64(c.delivBps), 0, 0, 0
+		s.delivEWMA, s.extQueueFloorMs, s.collapseDur, s.mildTrimStreak = float64(c.delivBps), 0, 0, 0
 		s.streakState = streakState{}
 		s.finishLocked(s.backoffAndDrainLocked(c, s.lMul(c.delivBps, 0.92, 0.97)))
 		return true
@@ -783,10 +859,13 @@ func (s *Sender) updateStreaksAndCheckCollapseLocked(c *fbContext) bool {
 
 func (s *Sender) stepStartupLocked(c *fbContext) uint64 {
 	severeFrac, kneeFrac := s.lF(0.95, 1.00), s.lF(0.97, 1.00)
-	severeHit := (c.hasQueue && ((s.bias < 0.5 && c.effQueueMs >= c.qSevere) || s.severeQStreak >= 2)) ||
+	sevNeed := max(200*time.Millisecond, clamp(c.minRTT, 100*time.Millisecond, 260*time.Millisecond))
+	polNeed := time.Duration(s.lI(2, 3)) * 100 * time.Millisecond
+	highNeed := time.Duration(s.lI(2, 3)) * 100 * time.Millisecond
+	severeHit := (c.hasQueue && ((s.bias < 0.5 && c.effQueueMs >= c.qSevere) || s.severeQDur >= sevNeed)) ||
 		(c.hasQueue && c.effQueueMs >= c.qHigh && c.rawLoss >= s.lF(0.05, 0.08)) ||
-		(s.policerStreak >= s.lI(2, 3) && (s.startupFlatCnt >= 1 || c.rawLoss >= 0.35))
-	congestedKnee := c.hasQueue && s.highQStreak >= s.lI(2, 3) && s.prevStartupDel > 0 &&
+		(s.policerDur >= polNeed && (s.startupFlatCnt >= 1 || c.rawLoss >= 0.35))
+	congestedKnee := c.hasQueue && s.highQDur >= highNeed && s.prevStartupDel > 0 &&
 		c.delivBps > 0 && float64(c.delivBps) < float64(s.prevStartupDel)*s.lF(1.10, 1.06)
 	if (severeHit || congestedKnee) && c.anchor > 0 {
 		frac := kneeFrac
@@ -798,8 +877,14 @@ func (s *Sender) stepStartupLocked(c *fbContext) uint64 {
 		s.setCruiseLocked(s.scaleBps(c.anchor, frac), c.rawLoss)
 		return s.drainNowLocked(c)
 	}
-	if c.delivBps == 0 || (c.hasQueue && c.effQueueMs >= c.qHigh) {
+	if c.delivBps == 0 {
 		return c.curTarget
+	}
+	if c.hasQueue && c.effQueueMs >= c.qHigh {
+		// While waiting for a second confirmation tick to exit Startup, throttle back
+		// toward observed delivery instead of continuing to pump at 2-3x Startup gain.
+		hold := s.capBps(uint64(float64(max(c.delivBps, c.anchor)) * s.lF(1.02, 1.12)))
+		return min(c.curTarget, hold)
 	}
 
 	queueRising, effDeliv := c.hasQueue && c.effQueueMs >= c.qLow, c.delivBps
@@ -808,7 +893,11 @@ func (s *Sender) stepStartupLocked(c *fbContext) uint64 {
 			effDeliv = min(effDeliv, capD)
 		}
 	}
-	if !queueRising && c.rawLoss > 0.005 && c.rawLoss < 0.35 && c.sentBps > 0 && c.delivBps >= (c.sentBps*55)/100 {
+	refSent := c.alignedSentBps
+	if refSent == 0 {
+		refSent = c.sentBps
+	}
+	if !queueRising && c.rawLoss > 0.005 && c.rawLoss < 0.35 && refSent > 0 && c.delivBps >= (refSent*55)/100 {
 		effDeliv = uint64(float64(c.delivBps) / (1.0 - c.rawLoss))
 	}
 	if c.hasQueue && c.effQueueMs >= uint16(math.Round(max(15.0, s.owdJitterMs*2.5))) && effDeliv < (c.curTarget*88)/100 {
@@ -827,7 +916,7 @@ func (s *Sender) stepStartupLocked(c *fbContext) uint64 {
 		gain = s.lF(1.25, 1.45)
 	}
 	cand := uint64(float64(effDeliv) * gain)
-	policerDrop := c.rawLoss >= 0.30 && c.sentBps > 0 && c.delivBps < (c.sentBps*60)/100
+	policerDrop := c.rawLoss >= 0.30 && refSent > 0 && c.delivBps < (refSent*60)/100
 	if cand >= (c.curTarget*104)/100 && !policerDrop {
 		next := s.capBps(cand)
 		if next >= (c.curTarget*108)/100 || s.startupRaisedAt.IsZero() {
@@ -851,7 +940,7 @@ func (s *Sender) stepStartupLocked(c *fbContext) uint64 {
 	readyStep := s.lastStartupStep.IsZero() || c.now.Sub(s.lastStartupStep) >= max(c.minRTT/2, 90*time.Millisecond)
 	if readyRaise && readyStep {
 		nonCongBurst := !queueRising && c.rawLoss > 0.015 && c.rawLoss < 0.28 &&
-			c.sentBps > 0 && float64(c.delivBps) >= float64(c.sentBps)*(1.0-c.rawLoss)*0.80
+			refSent > 0 && float64(c.delivBps) >= float64(refSent)*(1.0-c.rawLoss)*0.80
 		if grew && (!queueRising || effDeliv >= (c.curTarget*80)/100) {
 			s.startupFlatCnt = 0
 		} else if !nonCongBurst && (c.sentBps >= (c.curTarget*78)/100 || queueRising) &&
@@ -889,11 +978,15 @@ func (s *Sender) stepDrainLocked(c *fbContext) uint64 {
 		time.Duration(float64(c.minRTT)*s.lF(3.5, 2.5)),
 		s.lD(380*time.Millisecond, 260*time.Millisecond), s.lD(1100*time.Millisecond, 750*time.Millisecond),
 	)
+	refSent := c.alignedSentBps
+	if refSent == 0 {
+		refSent = c.sentBps
+	}
 	extQueueHeld := c.hasQueue && elapsed >= max(minDrain+100*time.Millisecond, 260*time.Millisecond) &&
 		s.preDrainQueueMs >= 65 && float64(c.queueMs) >= float64(s.preDrainQueueMs)*0.82 &&
 		float64(c.rawQueueMs) >= float64(s.preDrainQueueMs)*0.80 && c.queueMs < c.qSevere+140 && c.rawLoss < 0.03 &&
-		c.sentBps > 0 && c.delivBps > 0 && float64(c.delivBps) >= float64(c.sentBps)*0.82 &&
-		float64(c.delivBps) <= float64(c.sentBps)*1.12 && s.preDrainDeliv > 0 && s.delivEWMA >= s.preDrainDeliv*0.65
+		refSent > 0 && c.delivBps > 0 && float64(c.delivBps) >= float64(refSent)*0.82 &&
+		float64(c.delivBps) <= float64(refSent)*1.12 && s.preDrainDeliv > 0 && s.delivEWMA >= s.preDrainDeliv*0.65
 
 	drained := (c.hasQueue && c.effQueueMs <= c.qLow && elapsed >= 80*time.Millisecond) ||
 		elapsed >= maxDrain || extQueueHeld || (elapsed >= minDrain && c.hasQueue && c.effQueueMs < c.qHigh)
@@ -903,7 +996,7 @@ func (s *Sender) stepDrainLocked(c *fbContext) uint64 {
 		}
 		s.toCruiseLocked(c.now)
 		s.drainCooldownAt = c.now.Add(clamp(c.minRTT*2, 220*time.Millisecond, 520*time.Millisecond))
-		s.highQStreak, s.severeQStreak, s.queuedLossStreak = 0, 0, 0
+		s.highQDur, s.severeQDur, s.queuedLossDur = 0, 0, 0
 		return s.cruiseBps
 	}
 	return s.capBps(s.drainTargetBps(s.cruiseBps, c))
@@ -915,7 +1008,8 @@ func (s *Sender) stepCruiseLocked(c *fbContext) uint64 {
 	}
 	inCooldown := c.now.Before(s.drainCooldownAt)
 	if !inCooldown {
-		if c.anchor > 0 && s.severeQStreak >= s.lI(2, 3) {
+		sevNeed := max(time.Duration(s.lI(2, 3))*100*time.Millisecond, clamp(c.minRTT, 100*time.Millisecond, 260*time.Millisecond))
+		if c.anchor > 0 && s.severeQDur >= sevNeed {
 			sevFloor := s.lF(0.76, 0.86)
 			if s.activeFlowSamples >= 4 && c.queueMs >= c.qSevere+240 &&
 				s.delivEWMA > 0 && uint64(s.delivEWMA) < (s.cruiseBps*65)/100 {
@@ -928,25 +1022,34 @@ func (s *Sender) stepCruiseLocked(c *fbContext) uint64 {
 			}
 			return s.backoffAndDrainLocked(c, backed)
 		}
-		if c.anchor > 0 && s.queuedLossStreak >= 4 {
-			s.queuedLossStreak, s.highQStreak = 0, 0
+		if c.anchor > 0 && s.queuedLossDur >= 400*time.Millisecond {
+			s.queuedLossDur, s.highQDur = 0, 0
 			target := max(min(s.cruiseBps, s.lMul(c.anchor, 0.95, 0.99)), s.lMul(s.cruiseBps, 0.86, 0.92))
-			return s.cruiseBackoffLocked(c.now, target, c.initGain, true)
+			return s.cruiseBackoffLocked(c.now, c.minRTT, target, c.initGain, true)
 		}
-		if c.anchor > 0 && s.highQStreak >= s.lI(3, 6) {
+		highNeed := time.Duration(s.lI(3, 6)) * 100 * time.Millisecond
+		if c.anchor > 0 && s.highQDur >= highNeed {
 			s.mildTrimStreak++
 			if s.mildTrimStreak >= 2 && c.hasQueue && c.queueMs >= 65 && c.queueMs < c.qSevere && c.rawLoss < 0.03 {
-				s.highQStreak, s.mildTrimStreak = 0, 0
+				s.highQDur, s.mildTrimStreak = 0, 0
 				return s.drainNowLocked(c)
 			}
-			s.highQStreak = 0
+			s.highQDur = 0
 			lo := s.lMul(s.cruiseBps, 0.87, 0.92)
 			target := max(min(s.lMul(s.cruiseBps, 0.96, 0.98), s.lMul(c.anchor, 0.96, 0.99)), lo)
-			return s.cruiseBackoffLocked(c.now, target, c.initGain, false)
+			return s.cruiseBackoffLocked(c.now, c.minRTT, target, c.initGain, false)
 		}
-		if s.policerStreak >= s.lI(3, 4) && c.delivBps > 0 {
-			s.policerStreak = 0
-			return s.cruiseBackoffLocked(c.now, s.lMul(c.anchor, 0.95, 1.00), c.initGain, true)
+		polNeed := max(time.Duration(s.lI(3, 4))*100*time.Millisecond, clamp(c.minRTT, 150*time.Millisecond, 320*time.Millisecond))
+		if s.policerDur >= polNeed && c.delivBps > 0 {
+			s.policerDur = 0
+			return s.cruiseBackoffLocked(c.now, c.minRTT, s.lMul(c.anchor, 0.95, 1.00), c.initGain, true)
+		}
+		// Guard against 20s OWD min-offset baseline drift (LEDBAT late-comer effect):
+		// if queue never dipped below qLow for >=20s, run one brief diagnostic drain to verify baseline.
+		if c.hasQueue && c.queueMs > c.qLow && !s.lastLowQueueAt.IsZero() &&
+			c.now.Sub(s.lastLowQueueAt) >= 20*time.Second && c.rawLoss < 0.05 {
+			s.lastLowQueueAt = c.now
+			return s.drainNowLocked(c)
 		}
 	}
 
@@ -1110,10 +1213,16 @@ func (s *Sender) backoffAndDrainLocked(c *fbContext, newCruise uint64) uint64 {
 	return s.drainNowLocked(c)
 }
 
-func (s *Sender) cruiseBackoffLocked(now time.Time, newCruise uint64, initGain float64, suppressComp bool) uint64 {
+func (s *Sender) cruiseBackoffLocked(
+	now time.Time, minRTT time.Duration, newCruise uint64, initGain float64, suppressComp bool,
+) uint64 {
 	s.setCruiseLocked(s.capBps(newCruise), 0)
 	s.probeSuccessStreak, s.probeGain = 0, initGain
 	s.probeCooldown, s.lastProbeAt = s.adaptiveProbeCoolLocked(false, true), now
+	// Hold off subsequent Cruise backoffs for at least 1 RTT so in-flight packets reflect the cut.
+	if cd := now.Add(clamp(minRTT, 100*time.Millisecond, 320*time.Millisecond)); cd.After(s.drainCooldownAt) {
+		s.drainCooldownAt = cd
+	}
 	s.lossCompSuppressed = s.lossCompSuppressed || suppressComp
 	return s.cruiseBps
 }
@@ -1168,18 +1277,20 @@ func (s *Sender) pushQueueSampleLocked(ms uint16) uint16 {
 
 func (s *Sender) compensatedCruiseLocked(c *fbContext) uint64 {
 	extra := min(s.ewmaRandLoss-s.cruiseBaseLoss, s.lF(0.08, 0.20))
-	if s.lossCompSuppressed || s.policerStreak > 0 || (c.hasQueue && c.effQueueMs > c.qLow+22) || extra <= 0.012 {
+	if s.lossCompSuppressed || s.policerDur > 0 || (c.hasQueue && c.effQueueMs > c.qLow+22) || extra <= 0.012 {
 		s.lossCompState = lossCompState{}
 		return s.cruiseBps
 	}
 	if s.lossCompActive {
-		if s.lossCompTicks++; s.lossCompTicks >= 3 && s.lossCompBaseDeliv > 0 && c.delivBps > 0 {
+		s.lossCompDur += min(c.elapsed, 150*time.Millisecond)
+		verifyNeed := max(300*time.Millisecond, clamp(c.minRTT, 150*time.Millisecond, 350*time.Millisecond))
+		if s.lossCompDur >= verifyNeed && s.lossCompBaseDeliv > 0 && c.delivBps > 0 {
 			if c.delivBps < uint64(float64(s.lossCompBaseDeliv)*(1.0+extra*0.35)) {
 				s.lossCompSuppressed = true
 				s.lossCompState = lossCompState{}
 				return s.cruiseBps
 			}
-			s.lossCompTicks = 0
+			s.lossCompDur = 0
 		}
 	} else {
 		s.lossCompState = lossCompState{lossCompActive: true, lossCompBaseDeliv: c.delivBps}
@@ -1215,6 +1326,11 @@ func (s *Sender) drainTargetBps(cruise uint64, c *fbContext) uint64 {
 	return uint64(float64(cruise) * frac)
 }
 
-func lerp(a, b, t float64) float64             { return a + (b-a)*t }
-func ewma(cur, v, a float64) float64           { return a*v + (1-a)*cur }
+func lerp(a, b, t float64) float64   { return a + (b-a)*t }
+func ewma(cur, v, a float64) float64 { return a*v + (1-a)*cur }
+func ewmaDt(cur, v, a100 float64, dt time.Duration) float64 {
+	dtMs := clamp(float64(dt)/float64(time.Millisecond), 15.0, 500.0)
+	a := 1.0 - math.Pow(1.0-clamp(a100, 0, 0.99), dtMs/100.0)
+	return a*v + (1-a)*cur
+}
 func clamp[T ~float64 | ~int64](v, lo, hi T) T { return min(max(v, lo), hi) }

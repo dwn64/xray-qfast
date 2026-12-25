@@ -77,10 +77,7 @@ func (v *Validator) rebuildRingLocked() {
 	snap := make([]quic.PSKIdentity, 0, len(v.order))
 	for _, id := range v.order {
 		if e := v.byID[id]; e != nil {
-			snap = append(snap, quic.PSKIdentity{
-				ID:  e.id,
-				Key: []byte(e.psk),
-			})
+			snap = append(snap, quic.NewPSKIdentity(e.id, []byte(e.psk)))
 		}
 	}
 	v.ring.Store(&snap)

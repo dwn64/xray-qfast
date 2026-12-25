@@ -347,3 +347,22 @@ func TestBBRInfBandwidthScalingAndStartupExit(t *testing.T) {
 		t.Fatalf("BBR trapped in Startup at infBandwidth: atFullBW=%v mode=%v fullBWRounds=%d", b.atFullBW, b.mode, b.fullBWRounds)
 	}
 }
+
+func TestBBRDynamicReorderRingRetention(t *testing.T) {
+	clk := &fakeClock{now: monotime.Time(time.Second)}
+	b := NewBbrSender(clk, 1200, ProfileAggressive)
+	b.SetReorderWindow(200) // e.g. 5G/ECMP heavy reordering
+	const sz = congestion.ByteCount(1200)
+	t0 := clk.now
+
+	// Send packets 1..220; packet 20 is heavily reordered and arrives AFTER packet 210 is acked.
+	for pn := congestion.PacketNumber(1); pn <= 220; pn++ {
+		b.OnPacketSent(t0.Add(time.Duration(pn)*time.Millisecond), 10*sz, pn, sz, true)
+	}
+	// Ack packet 210: previously hardcoded leastUnacked = 210 - 112 = 98 would evict packet 20!
+	b.OnCongestionEventEx(10*sz, t0.Add(250*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 210, BytesAcked: sz}}, nil)
+	if sp := b.ring.get(20); sp == nil {
+		t.Fatal("packet 20 was prematurely evicted from BBR pktRing despite reorderWindow=200")
+	}
+}

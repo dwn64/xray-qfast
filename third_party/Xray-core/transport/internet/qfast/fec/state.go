@@ -202,16 +202,19 @@ type wireRatioWindow struct {
 type txPeer struct {
 	mu                          sync.Mutex
 	sessionID, rawSeq           uint32
+	nextLargeGID, interleaveCur uint32
 	dataSeq                     uint16
 	addr                        net.Addr
 	alive                       atomic.Bool
 	cfg                         Config
 	ctrlPtr                     atomic.Pointer[adaptiveController]
-	large, small                txBucket
+	large                       [maxInterleave]txBucket
+	medium, small               txBucket
 	burstRemaining, tinyWinCnt  int
 	inActiveSet, tinyHighRate   bool
 	lastActive, lastLargeActive time.Time
 	lastTX, tinyWinStart        time.Time
+	lastTXNs                    atomic.Int64
 	wireRatioWindow
 	actualRatioMilli atomic.Uint64
 	lastOwdNs        atomic.Int64
@@ -220,10 +223,38 @@ type txPeer struct {
 
 func (tp *txPeer) controller() *adaptiveController { return tp.ctrlPtr.Load() }
 
+func (tp *txPeer) releaseBucketsLocked() {
+	for i := range tp.large {
+		tp.large[i].release()
+	}
+	tp.medium.release()
+	tp.small.release()
+}
+
+func (tp *txPeer) hasOpenBucketsLocked() bool {
+	if tp.small.count > 0 || tp.medium.count > 0 {
+		return true
+	}
+	for i := range tp.large {
+		if tp.large[i].count > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (tp *txPeer) allocLargeGroupIDLocked() uint32 {
+	gid := tp.nextLargeGID
+	if gid == 0 || (gid&smallBucketBit) != 0 {
+		gid = 1
+	}
+	tp.nextLargeGID = advanceGroupID(gid)
+	return gid
+}
+
 func (tp *txPeer) release() {
 	tp.mu.Lock()
-	tp.large.release()
-	tp.small.release()
+	tp.releaseBucketsLocked()
 	tp.mu.Unlock()
 }
 
@@ -285,10 +316,11 @@ func newTXPeer(sessionID uint32, addr net.Addr, cfg Config) *txPeer {
 		burst = firstPktDupBurstCount
 	}
 	tp := &txPeer{
-		sessionID: sessionID, addr: addr, cfg: cfg,
-		large: txBucket{groupID: 1}, small: txBucket{groupID: smallBucketBit | 1},
+		sessionID: sessionID, nextLargeGID: 1, addr: addr, cfg: cfg,
+		small: txBucket{groupID: smallBucketBit | 1},
 		burstRemaining: burst, lastTX: now, wireRatioWindow: wireRatioWindow{winStart: now},
 	}
+	tp.lastTXNs.Store(now.UnixNano())
 	tp.ctrlPtr.Store(newAdaptiveController(cfg))
 	tp.lastOwdNs.Store(now.UnixNano())
 	tp.alive.Store(true)
@@ -528,15 +560,19 @@ func (g *rxGroup) releaseShards(budget *rxShardBudget) {
 }
 
 type rxPeer struct {
+	mu                        sync.Mutex
 	sessionID, lastGID        uint32
 	sourceIP                  netip.Addr
 	authenticated, fbDirty    bool
+	alive, authAtom, dirtyAtm atomic.Bool
 	lastAddr                  net.Addr
 	lastSeen, lastFBAt, fbDue time.Time
+	lastSeenNs                atomic.Int64
 	groups                    map[uint32]*rxGroup
 	lastGroup                 *rxGroup
 	ring                      [MaxGroupsPerPeer]uint32
 	ringHead, ringLen         int
+	unsettledOff              int
 	loss                      lossTracker
 	owd                       owdTracker
 }
@@ -546,10 +582,18 @@ func newRXPeer(sessionID uint32, addr net.Addr, auth bool, now time.Time) *rxPee
 	if auth {
 		initCap = 16
 	}
-	return &rxPeer{
+	rp := &rxPeer{
 		sessionID: sessionID, sourceIP: makePeerIPKey(addr), authenticated: auth,
 		lastAddr: addr, lastSeen: now, groups: make(map[uint32]*rxGroup, initCap), lastFBAt: now,
 	}
+	rp.alive.Store(true)
+	rp.authAtom.Store(auth)
+	rp.lastSeenNs.Store(now.UnixNano())
+	return rp
+}
+
+func (rp *rxPeer) isAuthenticated() bool {
+	return rp.authAtom.Load()
 }
 
 func (rp *rxPeer) release(budget *rxShardBudget) {
@@ -557,7 +601,7 @@ func (rp *rxPeer) release(budget *rxShardBudget) {
 		g.releaseShards(budget)
 		rxGroupPool.Put(g)
 	}
-	rp.groups, rp.lastGroup, rp.ringHead, rp.ringLen = nil, nil, 0, 0
+	rp.groups, rp.lastGroup, rp.ringHead, rp.ringLen, rp.unsettledOff = nil, nil, 0, 0, 0
 }
 
 func (rp *rxPeer) evictGroup(gid uint32, g *rxGroup, unrecCounter *atomic.Uint64, budget *rxShardBudget) {
@@ -581,13 +625,16 @@ func (rp *rxPeer) getOrCreateGroup(
 		return g
 	}
 	capGroups := UnauthMaxGroupsPerPeer
-	if rp.authenticated {
+	if rp.isAuthenticated() {
 		capGroups = MaxGroupsPerPeer
 	}
 	for rp.ringLen >= capGroups {
 		oldID := rp.ring[rp.ringHead]
 		rp.ringHead = (rp.ringHead + 1) % MaxGroupsPerPeer
 		rp.ringLen--
+		if rp.unsettledOff > 0 {
+			rp.unsettledOff--
+		}
 		if og, ok := rp.groups[oldID]; ok {
 			rp.evictGroup(oldID, og, unrecCounter, budget)
 		}
@@ -615,23 +662,25 @@ func (rp *rxPeer) evictExpiredGroups(now time.Time, unrecCounter *atomic.Uint64,
 		}
 	}
 	rp.ringLen = kept
+	rp.unsettledOff = 0
 }
 
-func countMissingMask(mask uint64, limit int) (lost, maxRun int) {
+func countMissingMask(mask uint64, limit int) (lost, maxRun, runs int) {
 	if limit <= 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	missing := ((uint64(1) << uint(limit)) - 1) &^ mask
 	if lost = bits.OnesCount64(missing); lost <= 1 {
-		return lost, lost
+		return lost, lost, lost
 	}
 	for missing != 0 {
 		missing >>= uint(bits.TrailingZeros64(missing))
 		run := bits.TrailingZeros64(^missing)
 		maxRun = max(maxRun, run)
+		runs++
 		missing >>= uint(run)
 	}
-	return lost, maxRun
+	return lost, maxRun, runs
 }
 
 func (rp *rxPeer) recordGroupUnrec(g *rxGroup, n int, unrecCounter *atomic.Uint64, spike bool) {
@@ -649,24 +698,25 @@ func (rp *rxPeer) recordGroupUnrec(g *rxGroup, n int, unrecCounter *atomic.Uint6
 
 func (rp *rxPeer) settleGroupUnrecovered(g *rxGroup, unrecCounter *atomic.Uint64) {
 	if !g.unrecAccounted && !g.done && g.actualD > 0 {
-		missingData, _ := countMissingMask(g.deliveredMask, g.actualD)
+		missingData, _, _ := countMissingMask(g.deliveredMask, g.actualD)
 		rp.recordGroupUnrec(g, missingData, unrecCounter, true)
 	}
 }
 
-func (rp *rxPeer) recordGroupDataLoss(g *rxGroup, rxAdd, dataLost, parityLost, maxRun int) {
+func (rp *rxPeer) recordGroupDataLoss(g *rxGroup, rxAdd, dataLost, parityLost, maxRun, runs int) {
 	g.lossAccounted, g.lossWindowSeq = true, rp.loss.fbWindowSeq
 	g.reportedDataLost, g.reportedParityLost = dataLost, parityLost
 	rp.loss.rxTotal += rxAdd
 	rp.loss.lostTotal += parityLost
 	rp.loss.cumGroupDataLost += uint64(dataLost)
 	rp.loss.maxBurst = max(rp.loss.maxBurst, maxRun)
+	rp.loss.lossRuns += runs
 }
 
 func (rp *rxPeer) accountFullGroupLoss(g *rxGroup) int {
-	lost, maxRun := countMissingMask(g.receivedMask, g.actualD+g.actualP)
-	dataLost, _ := countMissingMask(g.receivedMask, g.actualD)
-	rp.recordGroupDataLoss(g, g.receivedCount, dataLost, lost-dataLost, maxRun)
+	lost, maxRun, runs := countMissingMask(g.receivedMask, g.actualD+g.actualP)
+	dataLost, _, _ := countMissingMask(g.receivedMask, g.actualD)
+	rp.recordGroupDataLoss(g, g.receivedCount, dataLost, lost-dataLost, maxRun, runs)
 	return lost
 }
 
@@ -683,17 +733,29 @@ func (rp *rxPeer) finalizeGroupLoss(g *rxGroup, unrecCounter *atomic.Uint64) {
 		return
 	}
 	highest := 63 - bits.LeadingZeros64(g.receivedMask&((uint64(1)<<MaxDataShards)-1))
-	lost, maxRun := countMissingMask(g.receivedMask, highest+1)
-	rp.recordGroupDataLoss(g, g.receivedCount, lost, 0, maxRun)
+	lost, maxRun, runs := countMissingMask(g.receivedMask, highest+1)
+	rp.recordGroupDataLoss(g, g.receivedCount, lost, 0, maxRun, runs)
 	if !g.unrecAccounted {
 		rp.recordGroupUnrec(g, lost, unrecCounter, false)
 	}
 	rp.loss.checkSpike(lost)
 }
 
+func groupSettled(g *rxGroup) bool {
+	return g == nil || (g.actualD > 0 && g.lossAccounted && (g.done || g.unrecAccounted))
+}
+
 func (rp *rxPeer) nextUnsettledDue(now time.Time) (minRem time.Duration) {
 	settleAge, earlyDoneAge := rp.loss.effectiveSettleAge(), rp.loss.effectiveEarlyDoneAge()
-	for _, g := range rp.groups {
+	for i := rp.unsettledOff; i < rp.ringLen; i++ {
+		g := rp.groups[rp.ring[(rp.ringHead+i)%MaxGroupsPerPeer]]
+		if i == rp.unsettledOff && groupSettled(g) {
+			rp.unsettledOff++
+			continue
+		}
+		if g == nil {
+			continue
+		}
 		var rem time.Duration
 		if g.actualD > 0 && !g.done && !g.unrecAccounted {
 			rem = settleAge - now.Sub(g.createdAt)
@@ -716,14 +778,20 @@ func (rp *rxPeer) maybeBuildFeedback(now time.Time, force bool, unrecCounter *at
 	settleAge, earlyDoneAge := rp.loss.effectiveSettleAge(), rp.loss.effectiveEarlyDoneAge()
 	if periodicReady || force {
 		keepTail := 2
-		if !force && rp.loss.isHeavilyReordered() && !rp.lastSeen.IsZero() && now.Sub(rp.lastSeen) < settleAge {
+		lastSeenNs := rp.lastSeenNs.Load()
+		if !force && rp.loss.isHeavilyReordered() && lastSeenNs > 0 && now.UnixNano()-lastSeenNs < int64(settleAge) {
 			keepTail = rp.loss.effectiveReorderWindow()
 		}
 		rp.loss.flushAgedRawSeq(uint32(keepTail))
 		rp.loss.flushAgedDataSeq(uint16(keepTail))
 	}
-	for _, g := range rp.groups {
-		if g.actualD == 0 || (g.lossAccounted && (g.done || g.unrecAccounted)) {
+	for i := rp.unsettledOff; i < rp.ringLen; i++ {
+		g := rp.groups[rp.ring[(rp.ringHead+i)%MaxGroupsPerPeer]]
+		if i == rp.unsettledOff && groupSettled(g) {
+			rp.unsettledOff++
+			continue
+		}
+		if g == nil || g.actualD == 0 || (g.lossAccounted && (g.done || g.unrecAccounted)) {
 			continue
 		}
 		allArrived, age := g.receivedCount >= g.actualD+g.actualP, now.Sub(g.createdAt)
@@ -734,12 +802,15 @@ func (rp *rxPeer) maybeBuildFeedback(now time.Time, force bool, unrecCounter *at
 			if allArrived || age >= settleAge {
 				rp.accountFullGroupLoss(g)
 			} else {
-				dataLost, _ := countMissingMask(g.receivedMask, g.actualD)
-				rp.recordGroupDataLoss(g, g.actualD-dataLost, dataLost, 0, 0)
+				dataLost, maxRun, runs := countMissingMask(g.receivedMask, g.actualD)
+				rp.recordGroupDataLoss(g, g.actualD-dataLost, dataLost, 0, maxRun, runs)
 			}
 		}
 		if age >= settleAge && !g.done && !g.unrecAccounted {
 			rp.settleGroupUnrecovered(g, unrecCounter)
+		}
+		if i == rp.unsettledOff && groupSettled(g) {
+			rp.unsettledOff++
 		}
 	}
 
@@ -747,8 +818,13 @@ func (rp *rxPeer) maybeBuildFeedback(now time.Time, force bool, unrecCounter *at
 	targetDataLost := max(rp.loss.cumGroupDataLost, rp.loss.cumDataSeqLost)
 	lost := rp.loss.lostTotal + rp.loss.unbilledDataLost()
 	maxBurst := max(rp.loss.maxBurst, rp.loss.dataSeqMaxBurst)
+	lossRuns := max(rp.loss.lossRuns, rp.loss.dataSeqLossRuns)
 	if rp.loss.lateReordered > 0 && rp.loss.lateReordered > lost*2 {
-		maxBurst = 0
+		maxBurst, lossRuns = 0, 0
+	} else if lost > 0 {
+		lossRuns = clampInt(lossRuns, 1, lost)
+	} else {
+		lossRuns = 0
 	}
 	total := rx + lost
 	if !force && total < 4 && rp.loss.unrecovered == 0 && (!urgentReady || lost == 0) {
@@ -776,7 +852,8 @@ func (rp *rxPeer) maybeBuildFeedback(now time.Time, force bool, unrecCounter *at
 		deliveryBps:  uint32(min(rp.loss.computeDeliveryBps(winDur), uint64(0xFFFFFFFF))),
 		reorderPkts:  uint16(min(rp.loss.observedReorderPkts, 0xFFFF)),
 		reorderAgeMs: uint16(min(int(rp.loss.observedReorderAge/time.Millisecond), 0xFFFF)),
-		owdDeltaMs:   rp.owd.current(now), rxBytesKB: uint32(rp.loss.rxBytes / 1024),
+		owdDeltaMs:   rp.owd.current(now), lossRuns: uint16(min(lossRuns, 0xFFFF)),
+		rxBytesKB: uint32(rp.loss.rxBytes / 1024),
 	}
 	rp.loss.lastWindowHadLoss = lost > 0 || rp.loss.unrecovered > 0 ||
 		(rp.loss.recovered > 0 && !rp.loss.isHeavilyReordered())
@@ -788,6 +865,7 @@ func (rp *rxPeer) maybeBuildFeedback(now time.Time, force bool, unrecCounter *at
 	}
 	rp.loss.resetWindow()
 	rp.lastFBAt, rp.fbDirty, rp.fbDue = now, false, time.Time{}
+	rp.dirtyAtm.Store(false)
 	return fb
 }
 
@@ -801,8 +879,13 @@ func (rp *rxPeer) schedulePendingFeedback(now time.Time) (bool, time.Time) {
 			rp.loss.dataSeqRx > 0 || rp.loss.dataSeqLost > 0 ||
 			max(rp.loss.cumGroupDataLost, rp.loss.cumDataSeqLost) > rp.loss.cumDataLostBilled
 		if !hasWork {
-			for _, g := range rp.groups {
-				if g.actualD > 0 && (!g.lossAccounted || (!g.done && !g.unrecAccounted)) {
+			for i := rp.unsettledOff; i < rp.ringLen; i++ {
+				g := rp.groups[rp.ring[(rp.ringHead+i)%MaxGroupsPerPeer]]
+				if i == rp.unsettledOff && groupSettled(g) {
+					rp.unsettledOff++
+					continue
+				}
+				if g != nil && g.actualD > 0 && (!g.lossAccounted || (!g.done && !g.unrecAccounted)) {
 					hasWork = true
 					break
 				}
@@ -822,6 +905,7 @@ func (rp *rxPeer) schedulePendingFeedback(now time.Time) (bool, time.Time) {
 	}
 	needWake := !rp.fbDirty || rp.fbDue.IsZero() || due.Before(rp.fbDue)
 	rp.fbDirty, rp.fbDue = true, due
+	rp.dirtyAtm.Store(true)
 	return needWake, due
 }
 
@@ -911,14 +995,14 @@ func (w *seqWindow) record(
 
 // lossWindow holds per-feedback-interval counters reset cleanly as a unit in resetWindow.
 type lossWindow struct {
-	dataSeqRx, dataSeqLost, dataSeqMaxBurst int
-	rxTotal, lostTotal, lateReordered       int
-	maxBurst, recovered, unrecovered        int
-	rxSpanPkts                              int
-	rxSpanFirst, rxSpanLast                 time.Time
-	rxBytes, rxWireBytes                    uint64
-	rxSpanFirstBytes, rxSpanBytes           uint64
-	lossSpike                               bool
+	dataSeqRx, dataSeqLost, dataSeqMaxBurst, dataSeqLossRuns int
+	rxTotal, lostTotal, lateReordered, lossRuns              int
+	maxBurst, recovered, unrecovered                         int
+	rxSpanPkts                                               int
+	rxSpanFirst, rxSpanLast                                  time.Time
+	rxBytes, rxWireBytes                                     uint64
+	rxSpanFirstBytes, rxSpanBytes                            uint64
+	lossSpike                                                bool
 }
 
 type lossTracker struct {
@@ -1048,12 +1132,18 @@ func (l *lossTracker) onDataSeqLost(run int) {
 	l.dataSeqLost++
 	l.cumDataSeqLost++
 	l.dataSeqMaxBurst = max(l.dataSeqMaxBurst, run)
+	if run == 1 {
+		l.dataSeqLossRuns++
+	}
 	l.checkSpike(1)
 }
 
 func (l *lossTracker) onRawSeqLost(run int) {
 	l.lostTotal++
 	l.maxBurst = max(l.maxBurst, run)
+	if run == 1 {
+		l.lossRuns++
+	}
 	l.checkSpike(1)
 }
 

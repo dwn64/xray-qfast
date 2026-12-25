@@ -371,23 +371,23 @@ func (m *udpSessionManager) cleanLoop() {
 func installCongestion(
 	conn *quic.Conn, mode string, bbrProf bbr.Profile, capBps uint64,
 	lossComp, isServer bool, ratioFn func() uint64,
-) *adaptive.Sender {
+) (*adaptive.Sender, func(int)) {
 	switch NormalizeCongestion(mode) {
 	case "reno":
-		return nil
+		return nil, nil
 	case "bbr":
-		congestion.UseBBRWithFEC(conn, bbrProf, ratioFn, 0, 0)
-		return nil
+		_, setReorder := congestion.UseBBRWithFECReorder(conn, bbrProf, ratioFn, 0, 0)
+		return nil, setReorder
 	case "brutal":
 		if capBps > 0 {
 			congestion.UseBrutalWithFEC(conn, capBps, lossComp, ratioFn)
-			return nil
+			return nil, nil
 		}
-		return congestion.UseAdaptiveWithFECMode(conn, 0, 0, isServer, adaptive.ModeBandwidth, ratioFn)
+		return congestion.UseAdaptiveWithFECMode(conn, 0, 0, isServer, adaptive.ModeBandwidth, ratioFn), nil
 	case CongestionAutoBandwidth:
-		return congestion.UseAdaptiveWithFECMode(conn, 0, capBps, isServer, adaptive.ModeBandwidth, ratioFn)
+		return congestion.UseAdaptiveWithFECMode(conn, 0, capBps, isServer, adaptive.ModeBandwidth, ratioFn), nil
 	default:
-		return congestion.UseAdaptiveWithFECMode(conn, 0, capBps, isServer, adaptive.ModeZeroRetx, ratioFn)
+		return congestion.UseAdaptiveWithFECMode(conn, 0, capBps, isServer, adaptive.ModeZeroRetx, ratioFn), nil
 	}
 }
 

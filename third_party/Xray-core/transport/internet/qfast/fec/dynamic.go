@@ -41,8 +41,9 @@ func tendencyBiasForProfile(profile string) float64 {
 
 func lerpFloat(a, b, t float64) float64 { return a + (b-a)*t }
 
-// solveDynamicDP selects optimal (d, p) by maximizing log(efficiency) - lambda*E[unrecovered]
-// over an exact two-state Gilbert-Elliott Markov burst-loss DP (zero heap allocations).
+// solveDynamicDP jointly selects optimal (d, p) by maximizing
+// log(efficiency) - lambda*E[unrecovered] - delayPenalty over a single-pass
+// two-state Gilbert-Elliott Markov burst-loss DP (zero heap allocations).
 func solveDynamicDP(in dynamicFECInput) (d, p int, expRetx float64) {
 	bias, srtt := clampVal(in.bias, 0, 1), in.srtt
 	if srtt <= 0 {
@@ -57,24 +58,45 @@ func solveDynamicDP(in dynamicFECInput) (d, p int, expRetx float64) {
 		pHat = min(max(pHat, (0.008*(1.0-2.0*bias)*60.0+in.longPhysLost)/(60.0+longN)), 0.90)
 	}
 
+	var dTarget, dLo, dHi int
 	if in.fixedD > 0 {
-		d = clampInt(in.fixedD, 1, MaxDataShards)
+		dTarget = clampInt(in.fixedD, 1, MaxDataShards)
+		dLo, dHi = dTarget, dTarget
 	} else {
 		gDelay := clampVal(srttSec*lerpFloat(0.05, 0.08, bias)*(1.0+2.1*(1.0-math.Exp(-pps/700.0))), 0.004, 0.022)
 		dRate := pps * gDelay
 		if pHat >= 0.015 && pps >= 400 {
 			dRate = max(dRate, min(pps*0.022, 32))
 		}
-		d = clampInt(int(math.Round(dRate)), 4, MaxDataShards)
+		dCap := MaxDataShards
+		dTarget = clampInt(int(math.Round(dRate)), 4, MaxDataShards)
+		coldEscort := false
 		if in.txBytesSinceIdle > 0 {
 			bdp := float64(256 * 1024)
 			if in.linkRateBps > 0 {
 				bdp = clampVal(float64(in.linkRateBps)*srttSec*0.25, 128*1024, 1536*1024)
 			}
-			rampD := int(math.Round(6.0 + 26.0*(1.0-math.Exp(-float64(in.txBytesSinceIdle)/bdp))))
-			d = min(d, clampInt(rampD, 6, MaxDataShards))
+			rampD := clampInt(int(math.Round(6.0+26.0*(1.0-math.Exp(-float64(in.txBytesSinceIdle)/bdp)))), 6, MaxDataShards)
+			dCap = rampD
+			dTarget = min(dTarget, rampD)
 		} else if longN < 16 && pps < 200 {
-			d = max(d, 6)
+			dTarget = max(dTarget, 6)
+			coldEscort = true
+		}
+		if coldEscort {
+			dLo, dHi = dTarget, dTarget
+		} else {
+			dLo = max(4, dTarget-max(2, dTarget/4))
+			dHi = min(dCap, dTarget+max(4, dTarget/2))
+			if pps > 0 {
+				maxDelayD := max(dTarget, int(math.Round(pps*0.024)))
+				dHi = min(dHi, maxDelayD)
+			}
+			if dTarget >= 28 {
+				dLo = max(dLo, 28)
+			}
+			dLo = min(dLo, dTarget)
+			dHi = max(dHi, dTarget)
 		}
 	}
 
@@ -87,12 +109,23 @@ func solveDynamicDP(in dynamicFECInput) (d, p int, expRetx float64) {
 	if in.fixedD == 0 {
 		gsoCost = 0.010 * (1.0 - math.Exp(-pps/600.0))
 	}
-	maxP := min(MaxParityShards, MaxTotalShards-d, d)
-	if in.explicitMaxOH {
-		maxP = min(maxP, maxParityFor(d, in.maxOHPct))
+
+	maxPForD := func(cd int) int {
+		mp := min(MaxParityShards, MaxTotalShards-cd, cd)
+		if in.explicitMaxOH {
+			mp = min(mp, maxParityFor(cd, in.maxOHPct))
+		}
+		return mp
 	}
-	if maxP <= 0 || pHat <= 0 {
-		return d, 0, pHat
+	nMax := 0
+	for cd := dLo; cd <= dHi; cd++ {
+		if mp := maxPForD(cd); mp > 0 {
+			nMax = max(nMax, cd+mp)
+		}
+	}
+	nMax = min(nMax, MaxTotalShards)
+	if nMax <= 0 || pHat <= 0 {
+		return dTarget, 0, pHat
 	}
 
 	p01, p10 := pHat, 1.0-pHat
@@ -102,36 +135,75 @@ func solveDynamicDP(in dynamicFECInput) (d, p int, expRetx float64) {
 	}
 	stay0, stay1 := 1.0-p01, 1.0-p10
 	var dp0, dp1 [MaxTotalShards + 1]float64
+	var suffixExp [MaxTotalShards + 2]float64
 	dp0[0], dp1[1] = 1.0-pHat, pHat
-	advance := func(step int) {
-		for k := step; k >= 0; k-- {
-			v0, v1 := dp0[k], dp1[k]
-			dp0[k] = v0*stay0 + v1*p10
-			dp1[k+1] = v0*p01 + v1*stay1
+
+	// Baseline P=0 utility at dTarget.
+	bestD, bestP, bestU, bestER := dTarget, 0, -lambda*pHat, pHat
+	delayWeight := lerpFloat(0.28, 0.12, bias)
+	effPPS := max(pps, 150.0)
+
+	for n := 1; n <= nMax; n++ {
+		if n > 1 {
+			for k := n - 1; k >= 0; k-- {
+				v0, v1 := dp0[k], dp1[k]
+				dp0[k] = v0*stay0 + v1*p10
+				dp1[k+1] = v0*p01 + v1*stay1
+			}
+			dp1[0] = 0
 		}
-		dp1[0] = 0
+		if n < dLo {
+			continue
+		}
+		acc := 0.0
+		suffixExp[n+1] = 0
+		for k := n; k >= 1; k-- {
+			acc += float64(k) * (dp0[k] + dp1[k])
+			suffixExp[k] = acc
+		}
+		cdHi := min(dHi, n)
+		for cd := dLo; cd <= cdHi; cd++ {
+			candP := n - cd
+			if candP == 0 || candP > maxPForD(cd) {
+				continue
+			}
+			er := suffixExp[candP+1] / float64(n)
+			eff := (float64(cd) / float64(n)) * (1.0 - gsoCost)
+			var delayPen float64
+			if in.fixedD == 0 && cd != dTarget {
+				if cd > dTarget {
+					extraSec := float64(cd-dTarget) / effPPS
+					delayPen = delayWeight * (extraSec / srttSec)
+				}
+				delayPen += 0.0005 * math.Abs(float64(cd-dTarget)) / float64(max(dTarget, 4))
+			}
+			if u := math.Log(eff) - lambda*er - delayPen; u > bestU {
+				bestD, bestP, bestU, bestER = cd, candP, u, er
+			}
+		}
 	}
-	for step := 1; step < d; step++ {
-		advance(step)
+	return bestD, bestP, bestER
+}
+
+// computeInterleaveDepth picks sender block-interleaving depth (1, 2, or 4)
+// to spread correlated burst losses across independent FEC groups when PPS is high
+// enough to keep interleaving formation delay negligible relative to RTT.
+func computeInterleaveDepth(mode string, d, p int, meanBurst, pps float64, srtt time.Duration) int {
+	if mode != ModeAuto || p <= 0 || d < 8 || meanBurst < 1.6 {
+		return 1
 	}
-	bestP, bestU, bestER := 0, math.Inf(-1), 0.0
-	for candP := 0; candP <= maxP; candP++ {
-		n, expLost := d+candP, 0.0
-		for k := candP + 1; k <= n; k++ {
-			expLost += float64(k) * (dp0[k] + dp1[k])
-		}
-		er, eff := expLost/float64(n), 1.0
-		if candP > 0 {
-			eff = (float64(d) / float64(n)) * (1.0 - gsoCost)
-		}
-		if u := math.Log(eff) - lambda*er; u > bestU {
-			bestU, bestP, bestER = u, candP, er
-		}
-		if candP < maxP {
-			advance(n)
-		}
+	srttSec := 0.12
+	if srtt > 0 {
+		srttSec = srtt.Seconds()
 	}
-	return d, bestP, bestER
+	maxDelay := clampVal(srttSec*0.12, 0.006, 0.015)
+	if meanBurst >= 2.8 && pps >= float64(4*d)/maxDelay {
+		return 4
+	}
+	if pps >= float64(2*d)/maxDelay {
+		return 2
+	}
+	return 1
 }
 
 func shadowTierForD(d int) int {

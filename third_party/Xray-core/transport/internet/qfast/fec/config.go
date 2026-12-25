@@ -40,6 +40,8 @@ const (
 	DefaultBandwidthMaxOH                    = 40
 	DefaultZeroRetxMaxOH                     = 100
 	DefaultSmallThreshold                    = 256
+	MediumThreshold                          = 680
+	maxInterleave                            = 4
 	DefaultDataShards                        = 8
 	DefaultParityShards                      = 2
 	DefaultFlushInterval                     = 8 * time.Millisecond
@@ -127,7 +129,7 @@ type Stats struct {
 type LinkFeedback struct {
 	WindowMs, RawLossBps, RxTotal, LostTotal          uint16
 	Recovered, Unrecovered, ReorderPkts, ReorderAgeMs uint16
-	OWDDeltaMs                                        uint16
+	OWDDeltaMs, LossRuns                              uint16
 	MaxBurst                                          uint8
 	HeavilyReorder                                    bool
 	RxWireBytes                                       uint32
@@ -138,7 +140,7 @@ type feedbackMsg struct {
 	sessionID, rxWireBytes, deliveryBps, rxBytesKB    uint32
 	windowMs, rawLossBps, rxTotal, lostTotal          uint16
 	recovered, unrecovered, reorderPkts, reorderAgeMs uint16
-	owdDeltaMs                                        uint16
+	owdDeltaMs, lossRuns                              uint16
 	maxBurst, flags                                   uint8
 }
 
@@ -148,7 +150,7 @@ func (m feedbackMsg) toLinkFeedback() LinkFeedback {
 		HeavilyReorder: m.flags&fbFlagHeavilyReordered != 0,
 		RxTotal:        m.rxTotal, LostTotal: m.lostTotal, Recovered: m.recovered, Unrecovered: m.unrecovered,
 		RxWireBytes: m.rxWireBytes, DeliveryBps: uint64(m.deliveryBps),
-		ReorderPkts: m.reorderPkts, ReorderAgeMs: m.reorderAgeMs, OWDDeltaMs: m.owdDeltaMs,
+		ReorderPkts: m.reorderPkts, ReorderAgeMs: m.reorderAgeMs, OWDDeltaMs: m.owdDeltaMs, LossRuns: m.lossRuns,
 	}
 }
 
@@ -176,7 +178,8 @@ func encodeFeedback(dst []byte, m feedbackMsg) {
 	be.PutUint16(dst[28:30], m.reorderPkts)
 	be.PutUint16(dst[30:32], m.reorderAgeMs)
 	be.PutUint16(dst[32:34], m.owdDeltaMs)
-	clear(dst[34:40])
+	be.PutUint16(dst[34:36], m.lossRuns)
+	clear(dst[36:40])
 }
 
 func decodeFeedback(src []byte) (feedbackMsg, bool) {
@@ -190,7 +193,8 @@ func decodeFeedback(src []byte) (feedbackMsg, bool) {
 		maxBurst: src[10], flags: src[11], rxTotal: be.Uint16(src[12:14]), lostTotal: be.Uint16(src[14:16]),
 		recovered: be.Uint16(src[16:18]), unrecovered: be.Uint16(src[18:20]), rxWireBytes: wb,
 		deliveryBps: be.Uint32(src[24:28]), reorderPkts: be.Uint16(src[28:30]),
-		reorderAgeMs: be.Uint16(src[30:32]), owdDeltaMs: be.Uint16(src[32:34]), rxBytesKB: wb / 1024,
+		reorderAgeMs: be.Uint16(src[30:32]), owdDeltaMs: be.Uint16(src[32:34]),
+		lossRuns: be.Uint16(src[34:36]), rxBytesKB: wb / 1024,
 	}, true
 }
 
@@ -269,19 +273,36 @@ func (o *owdTracker) current(now time.Time) uint16 {
 	return o.median()
 }
 
-func (pc *PacketConn) maybeSendOwdSample(tp *txPeer, addr net.Addr, now time.Time) {
-	if tp == nil || addr == nil {
-		return
+func (tp *txPeer) claimOwdSlot(now time.Time) bool {
+	if tp == nil {
+		return false
 	}
 	nowNs, prevNs := now.UnixNano(), tp.lastOwdNs.Load()
-	if (prevNs > 0 && nowNs-prevNs < int64(owdSendSpacing)) || !tp.lastOwdNs.CompareAndSwap(prevNs, nowNs) {
-		return
+	return (prevNs <= 0 || nowNs-prevNs >= int64(owdSendSpacing)) && tp.lastOwdNs.CompareAndSwap(prevNs, nowNs)
+}
+
+func (tp *txPeer) tryClaimOwdFrame(now time.Time) (pkt [owdFrameSize]byte, ok bool) {
+	if !tp.claimOwdSlot(now) {
+		return pkt, false
 	}
-	var pkt [owdFrameSize]byte
 	pkt[0], pkt[1] = headerMagic|(frameFeedback<<frameTypeShift)|fbSubOwd, 1
 	binary.BigEndian.PutUint32(pkt[4:8], tp.sessionID)
 	binary.BigEndian.PutUint32(pkt[8:12], monoMicros(now))
-	_, _ = pc.WriteRawUnwrapped(pkt[:], addr)
+	return pkt, true
+}
+
+func (pc *PacketConn) maybeSendOwdSample(tp *txPeer, addr net.Addr, now time.Time) {
+	if tp == nil || addr == nil || !tp.claimOwdSlot(now) {
+		return
+	}
+	wb := wirePool.get(owdFrameSize)
+	pkt := (*wb)[:owdFrameSize]
+	pkt[0], pkt[1], pkt[2], pkt[3] = headerMagic|(frameFeedback<<frameTypeShift)|fbSubOwd, 1, 0, 0
+	binary.BigEndian.PutUint32(pkt[4:8], tp.sessionID)
+	binary.BigEndian.PutUint32(pkt[8:12], monoMicros(now))
+	clear(pkt[12:owdFrameSize])
+	_, _ = pc.WriteRawUnwrapped(pkt, addr)
+	wirePool.put(wb)
 }
 
 func (pc *PacketConn) handleRXOwd(raw []byte, addr net.Addr, now time.Time) {
@@ -290,9 +311,19 @@ func (pc *PacketConn) handleRXOwd(raw []byte, addr net.Addr, now time.Time) {
 	}
 	sessID, sendUs := binary.BigEndian.Uint32(raw[4:8]), binary.BigEndian.Uint32(raw[8:12])
 	pc.rxMu.Lock()
-	if rp := pc.rxBySess[sessID]; rp != nil && rp.authenticated {
+	rp := pc.rxBySess[sessID]
+	if rp != nil && rp.authenticated {
 		rp.lastAddr, rp.lastSeen = addr, now
-		rp.owd.record(sendUs, now)
+		rp.lastSeenNs.Store(now.UnixNano())
+	} else {
+		rp = nil
 	}
 	pc.rxMu.Unlock()
+	if rp != nil {
+		rp.mu.Lock()
+		if rp.alive.Load() {
+			rp.owd.record(sendUs, now)
+		}
+		rp.mu.Unlock()
+	}
 }

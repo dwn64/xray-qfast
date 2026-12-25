@@ -294,6 +294,7 @@ type bbrSender struct {
 	drainGain, pacingGain, cwndGain        float64
 	cycleOffset                            int
 	lastEstBps, freshSeq, consumedSeq      atomic.Uint64
+	reorderWinAtom                         atomic.Int64
 }
 
 var _ congestion.CongestionControlEx = (*bbrSender)(nil)
@@ -354,6 +355,15 @@ func (b *bbrSender) ConsumeFreshBandwidthBps() uint64 {
 			return b.lastEstBps.Load()
 		}
 	}
+}
+
+// SetReorderWindow informs BBR of the active link/FEC reordering span so pktRing
+// retains in-flight packets long enough to sample heavily reordered ACKs (5G/ECMP).
+func (b *bbrSender) SetReorderWindow(pkts int) {
+	if pkts < 0 {
+		pkts = 0
+	}
+	b.reorderWinAtom.Store(int64(min(pkts, maxTrackedPNSpan/2)))
 }
 
 func (b *bbrSender) SetRTTStatsProvider(p congestion.RTTStatsProvider) { b.rttStats = p }
@@ -773,10 +783,15 @@ func (b *bbrSender) updatePacingAndCWND(bytesAcked, bytesLost, extraAcked conges
 func (b *bbrSender) pruneRingAndRound(
 	acked []congestion.AckedPacketInfo, lost []congestion.LostPacketInfo, isRoundStart bool,
 ) {
+	keep := congestion.PacketNumber(max(112, int(b.reorderWinAtom.Load())+32))
+	if b.mds > 0 && b.inFlight > 0 {
+		inFlightPkts := congestion.PacketNumber(b.inFlight/b.mds) + 64
+		keep = min(max(keep, inFlightPkts), maxTrackedPNSpan/2)
+	}
 	var leastUnacked congestion.PacketNumber
 	if len(acked) > 0 {
-		if lastPN := acked[len(acked)-1].PacketNumber; lastPN > 112 {
-			leastUnacked = lastPN - 112
+		if lastPN := acked[len(acked)-1].PacketNumber; lastPN > keep {
+			leastUnacked = lastPN - keep
 		}
 	} else if len(lost) > 0 {
 		leastUnacked = lost[len(lost)-1].PacketNumber + 1

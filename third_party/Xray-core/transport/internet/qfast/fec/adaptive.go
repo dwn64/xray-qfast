@@ -32,6 +32,7 @@ type adaptiveController struct {
 	ppsCounter, lastTXCheckNs                     atomic.Int64
 	txBytesSinceIdle, lossObsSeq, consumedLossSeq atomic.Uint64
 	linkRateBps                                   atomic.Uint64
+	interleaveAtom                                atomic.Int32
 	congestedFlag                                 atomic.Bool
 	queueExcessFn                                 atomic.Pointer[func() float64]
 	peerRTTStatsFn                                atomic.Pointer[func() (time.Duration, time.Duration, time.Duration)]
@@ -55,6 +56,7 @@ type adaptiveController struct {
 
 func newAdaptiveController(cfg Config) *adaptiveController {
 	ac := &adaptiveController{cfg: cfg, tier: TierSmall, meanBurst: 1.0, ppsWindowStart: time.Now()}
+	ac.interleaveAtom.Store(1)
 	switch cfg.Mode {
 	case ModeOff:
 		ac.d = cfg.DataShards
@@ -125,6 +127,7 @@ func (ac *adaptiveController) currentTier() int          { return int((ac.packed
 func (ac *adaptiveController) ratioMilliFast() uint64    { return max(ac.packed.Load()>>42, uint64(1000)) }
 func (ac *adaptiveController) setLinkRateBps(bps uint64) { ac.linkRateBps.Store(bps) }
 func (ac *adaptiveController) isCongested() bool         { return ac.congestedFlag.Load() }
+func (ac *adaptiveController) interleaveDepth() int      { return clampInt(int(ac.interleaveAtom.Load()), 1, maxInterleave) }
 
 func (ac *adaptiveController) smallParity() (int, int) {
 	v := ac.packed.Load()
@@ -344,8 +347,21 @@ func (ac *adaptiveController) onFeedback(fb feedbackMsg, now time.Time) (int, in
 	}
 
 	srtt, minRTT, meanDev := ac.sampleRTTStats()
-	congested := fb.owdDeltaMs != OWDUnavailable && fb.owdDeltaMs >= 180 && (rawLoss >= 0.01 || fb.unrecovered > 0)
-	if minRTT > 0 && srtt > minRTT {
+	fnPtr := ac.queueExcessFn.Load()
+	hasCCQueue := fnPtr != nil && *fnPtr != nil
+	var ccQueueExcess float64
+	if hasCCQueue {
+		ccQueueExcess = clampVal((*fnPtr)(), 0, 1)
+	}
+	var congested bool
+	if hasCCQueue {
+		// Trust CC's jitter- and external-queue-adjusted QueueExcessFrac() rather than a
+		// hardcoded 180ms raw OWD cutoff that would bypass extQueueFloorMs.
+		congested = ccQueueExcess >= 0.72 && (rawLoss >= 0.01 || fb.unrecovered > 0)
+	} else {
+		congested = fb.owdDeltaMs != OWDUnavailable && fb.owdDeltaMs >= 180 && (rawLoss >= 0.01 || fb.unrecovered > 0)
+	}
+	if !congested && (!hasCCQueue || ccQueueExcess >= 0.35) && minRTT > 0 && srtt > minRTT {
 		r := float64(srtt) / float64(minRTT)
 		excessOK := srtt-minRTT >= max(congMinExcessRTT, time.Duration(2.5*float64(meanDev)))
 		if (fb.unrecovered > 0 && r > 1.70 && unrecRatio >= 0.03) ||
@@ -356,7 +372,7 @@ func (ac *adaptiveController) onFeedback(fb feedbackMsg, now time.Time) (int, in
 	ac.congestedFlag.Store(congested)
 
 	bias := tendencyBiasForProfile(ac.cfg.Profile)
-	qExcess := ac.sampleQueueExcessLocked(fb, srtt, minRTT, meanDev, congested)
+	qExcess := ac.sampleQueueExcessLocked(fb, srtt, minRTT, meanDev, hasCCQueue, ccQueueExcess, congested)
 	ac.owdExcessFrac = ewmaUpdate(ac.owdExcessFrac, qExcess, 0.45)
 
 	// Separate physical link loss from self-induced congestion tail drops.
@@ -385,14 +401,24 @@ func (ac *adaptiveController) onFeedback(fb feedbackMsg, now time.Time) (int, in
 			ac.longPhysRx, ac.longPhysLost = ac.longPhysRx*s, ac.longPhysLost*s
 		}
 		obsBurst, ba := 1.0, 0.12
-		if rawLoss >= 0.003 && fb.maxBurst >= 2 {
+		if fb.lossRuns > 0 && fb.lostTotal > 0 {
+			// Exact two-state Gilbert-Elliott MLE: mean burst = lost / lossRuns (PPS-invariant).
+			obsBurst = clampVal(float64(fb.lostTotal)/float64(fb.lossRuns), 1.0, 12.0)
+			runsWeight := clampVal(float64(fb.lossRuns)/8.0, 0.15, 1.0)
+			if obsBurst > ac.meanBurst {
+				ba = 0.35 * runsWeight
+			} else {
+				ba = 0.22 * runsWeight
+			}
+		} else if rawLoss >= 0.003 && fb.maxBurst >= 2 {
+			// Legacy peer fallback when lossRuns is omitted (0).
 			expRand := max(1.0, math.Log(max(total, 16.0))/math.Log(1.0/clampVal(rawLoss, 0.005, 0.85)))
 			if float64(fb.maxBurst) > expRand+0.5 {
 				obsBurst = clampVal(float64(fb.maxBurst)-expRand+1.0, 1.0, 12.0)
 			}
-		}
-		if obsBurst > ac.meanBurst {
-			ba = 0.35
+			if obsBurst > ac.meanBurst {
+				ba = 0.35
+			}
 		}
 		ac.meanBurst = ewmaUpdate(ac.meanBurst, obsBurst, ba)
 	} else if rawLoss < ac.ewmaPhysLoss {
@@ -405,11 +431,11 @@ func (ac *adaptiveController) onFeedback(fb feedbackMsg, now time.Time) (int, in
 }
 
 func (ac *adaptiveController) sampleQueueExcessLocked(
-	fb feedbackMsg, srtt, minRTT, meanDev time.Duration, congested bool,
+	fb feedbackMsg, srtt, minRTT, meanDev time.Duration, hasCCQueue bool, ccQueueExcess float64, congested bool,
 ) float64 {
 	var qExcess float64
-	if fnPtr := ac.queueExcessFn.Load(); fnPtr != nil && *fnPtr != nil {
-		qExcess = clampVal((*fnPtr)(), 0, 1)
+	if hasCCQueue {
+		qExcess = ccQueueExcess
 	} else if fb.owdDeltaMs != OWDUnavailable {
 		qExcess = clampVal((float64(fb.owdDeltaMs)-65.0)/165.0, 0, 1)
 	} else if minRTT > 0 && srtt > minRTT {
@@ -481,6 +507,7 @@ func (ac *adaptiveController) recomputeContinuousLocked(
 	_, newSmallP := ac.solveDPLocked(srtt, sd)
 	ac.d, ac.p = newD, min(newP, maxP)
 	ac.smallP, ac.tier = max(newSmallP, ac.extremeFloor(sd, congested)), shadowTierForD(newD)
+	ac.interleaveAtom.Store(int32(computeInterleaveDepth(ac.cfg.Mode, ac.d, ac.p, ac.meanBurst, ac.ewmaPPS, srtt)))
 	ac.storePackedLocked()
 	return ac.d, ac.p, calcRatioMilli(ac.d, ac.p), ac.d != oldD || ac.p != oldP || ac.tier != oldTier
 }

@@ -16,6 +16,16 @@ func UseBBRWithFEC(
 	conn *quic.Conn, profile bbr.Profile, ratioFn func() uint64,
 	seedWireBps uint64, seedMinRTT time.Duration,
 ) func() uint64 {
+	bwFn, _ := UseBBRWithFECReorder(conn, profile, ratioFn, seedWireBps, seedMinRTT)
+	return bwFn
+}
+
+// UseBBRWithFECReorder installs BBR with FEC wire-budget accounting and returns both the
+// bandwidth consumer and a hook to keep BBR's packet ring aligned with dynamic reorder thresholds.
+func UseBBRWithFECReorder(
+	conn *quic.Conn, profile bbr.Profile, ratioFn func() uint64,
+	seedWireBps uint64, seedMinRTT time.Duration,
+) (func() uint64, func(int)) {
 	sz := bbr.GetInitialPacketSize(conn.RemoteAddr())
 	if qsz := conn.InitialPacketSize(); qsz > 0 {
 		sz = min(qsz, sz)
@@ -29,7 +39,7 @@ func UseBBRWithFEC(
 		cc = &wireBudgetSender{inner: inner, ratioFn: ratioFn}
 	}
 	conn.SetCongestionControl(cc)
-	return inner.ConsumeFreshBandwidthBps
+	return inner.ConsumeFreshBandwidthBps, inner.SetReorderWindow
 }
 
 func attachCC(conn *quic.Conn, cc congestion.CongestionControl) {
@@ -180,6 +190,11 @@ func (w *wireBudgetSender) CanSend(b congestion.ByteCount) bool {
 	return w.inner.CanSend(w.wireFlight(b))
 }
 func (w *wireBudgetSender) SetMaxDatagramSize(s congestion.ByteCount) { w.inner.SetMaxDatagramSize(s) }
+func (w *wireBudgetSender) SetReorderWindow(pkts int) {
+	if rw, ok := w.inner.(interface{ SetReorderWindow(int) }); ok {
+		rw.SetReorderWindow(pkts)
+	}
+}
 func (w *wireBudgetSender) InSlowStart() bool                         { return w.inner.InSlowStart() }
 func (w *wireBudgetSender) InRecovery() bool                          { return w.inner.InRecovery() }
 func (w *wireBudgetSender) MaybeExitSlowStart()                       { w.inner.MaybeExitSlowStart() }

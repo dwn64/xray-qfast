@@ -113,3 +113,27 @@ func TestPacerSaturatedBandwidthAndAdditionOverflow(t *testing.T) {
 		t.Fatalf("huge deficit TimeUntilSend overflowed: got %d want MaxInt64", ts)
 	}
 }
+
+func TestPacerRateAdaptiveLowBurstAndCap(t *testing.T) {
+	// 1. Weak 5 Mbps link (625 KB/s) gets compact 3-pkt burst floor (~3.6 KB, ~6ms) instead of 10 pkts (~20ms).
+	bw := congestion.ByteCount(625_000)
+	p := NewPacer(func() congestion.ByteCount { return bw })
+	p.SetMaxDatagramSize(1200)
+	t0 := monotime.Time(10 * time.Second)
+	gotLow := p.Budget(t0)
+	if gotLow < 2*1200 || gotLow > 4*1200 {
+		t.Fatalf("expected compact low-rate burst in [2400..4800] at 5 Mbps, got %d", gotLow)
+	}
+
+	// 2. High-rate 500 Mbps link with SetMaxBurstBytes(48 KiB) + SetMinPacingDelay(500µs) bounds microbursts.
+	bw = 62_500_000
+	p.SetMinPacingDelay(500 * time.Microsecond)
+	p.SetMaxBurstBytes(48 * 1024)
+	if gotHigh := p.Budget(t0); gotHigh != 48*1024 {
+		t.Fatalf("expected capped high-rate burst 49152, got %d", gotHigh)
+	}
+	p.SentPacket(t0, p.Budget(t0))
+	if ts := p.TimeUntilSend(); ts != t0.Add(500*time.Microsecond) {
+		t.Fatalf("expected 500µs min pacing delay, got %v", ts.Sub(t0))
+	}
+}

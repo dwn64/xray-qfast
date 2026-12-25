@@ -26,9 +26,26 @@ import (
 )
 
 const (
-	firstPayloadWait     = 25 * time.Millisecond
+	// 4ms captures local-inbound client-first payloads (TLS ClientHello / HTTP) for 0-RTT
+	// coalescing while avoiding a 25ms stall on server-first protocols (SSH/MySQL/SMTP).
+	firstPayloadWait     = 4 * time.Millisecond
 	maxRetryFirstPayload = 16 * 1024
-	preRespPollInterval  = 25 * time.Millisecond
+	preRespPollInit      = 25 * time.Millisecond
+	preRespPollMax       = 100 * time.Millisecond
+)
+
+var errRetryAbort = goerrors.New("qfast: abort attempt for 0-RTT retry")
+
+type interruptibleErrReader interface {
+	ReturnAnError(error)
+	Recover() error
+}
+
+const (
+	retryWaitIdle int32 = iota
+	retryWaitReading
+	retryWaitConsumed
+	retryWaitAborted
 )
 
 func extractQFastPSK(ss *internet.MemoryStreamConfig, cfgPSK, role string) (string, error) {
@@ -216,6 +233,9 @@ func (c *Client) processTCP(
 		var respBytes atomic.Int64
 		var consumedMore atomic.Bool
 		var sawEOF atomic.Bool
+		var waitState atomic.Int32
+		var abortedMB buf.MultiBuffer
+		er, hasErrReader := link.Reader.(interruptibleErrReader)
 		stopPolling := make(chan struct{})
 		reqDone := make(chan struct{})
 		attemptCanRetry := attempt == 0 && canRetry
@@ -226,7 +246,8 @@ func (c *Client) processTCP(
 			defer close(reqDone)
 			return c.copyTCPRequestAttempt(
 				conn, addrBytes, firstPayload, attemptFirstMB, readErr, firstEOF,
-				link.Reader, tr, timer, sp, attemptCanRetry, &respBytes, &consumedMore, &sawEOF, stopPolling,
+				link.Reader, tr, er, hasErrReader, timer, sp, attemptCanRetry,
+				&respBytes, &consumedMore, &sawEOF, &waitState, &abortedMB, stopPolling,
 			)
 		}
 		resp := func() error {
@@ -248,13 +269,28 @@ func (c *Client) processTCP(
 		_ = conn.Close()
 		if attemptCanRetry && respBytes.Load() == 0 && isRetryableDeadConnErr(runErr) &&
 			ctx.Err() == nil && runCtx.Err() == nil {
+			if hasErrReader {
+				// Event-driven cancellation: wake blocked ReadMultiBuffer() immediately without polling.
+				if !waitState.CompareAndSwap(retryWaitIdle, retryWaitAborted) &&
+					waitState.CompareAndSwap(retryWaitReading, retryWaitAborted) {
+					er.ReturnAnError(errRetryAbort)
+				}
+			}
 			<-reqDone
+			if hasErrReader {
+				_ = er.Recover()
+			}
 			if !consumedMore.Load() {
 				if sawEOF.Load() {
 					firstEOF = true
 				}
+				if !abortedMB.IsEmpty() {
+					firstMB = abortedMB
+					abortedMB = nil
+				}
 				continue
 			}
+			buf.ReleaseMulti(abortedMB)
 		}
 		return errors.New("qfast: connection ends").Base(runErr)
 	}
@@ -264,8 +300,10 @@ func (c *Client) processTCP(
 func (c *Client) copyTCPRequestAttempt(
 	conn stat.Connection, addrBytes, firstPayload []byte, firstMB buf.MultiBuffer,
 	readErr error, firstEOF bool, reader buf.Reader, tr buf.TimeoutReader,
+	er interruptibleErrReader, hasErrReader bool,
 	timer *signal.ActivityTimer, sp policy.Session,
-	pollUntilFirstResp bool, respBytes *atomic.Int64, consumedMore, sawEOF *atomic.Bool, stopPolling <-chan struct{},
+	pollUntilFirstResp bool, respBytes *atomic.Int64, consumedMore, sawEOF *atomic.Bool,
+	waitState *atomic.Int32, abortedMB *buf.MultiBuffer, stopPolling <-chan struct{},
 ) (retErr error) {
 	abortedForRetry := false
 	defer func() {
@@ -281,10 +319,17 @@ func (c *Client) copyTCPRequestAttempt(
 	if len(firstPayload) > 0 {
 		bw := buf.NewBufferedWriter(rawWriter)
 		if _, err := bw.Write(addrBytes); err != nil {
+			buf.ReleaseMulti(firstMB)
 			return err
 		}
 		if _, err := bw.Write(firstPayload); err != nil {
+			buf.ReleaseMulti(firstMB)
 			return err
+		}
+		if !firstMB.IsEmpty() {
+			if err := bw.WriteMultiBuffer(firstMB); err != nil {
+				return err
+			}
 		}
 		timer.Update()
 		if err := bw.SetBuffered(false); err != nil {
@@ -318,19 +363,32 @@ func (c *Client) copyTCPRequestAttempt(
 	}
 
 	// Until the server sends its first response byte (or the client writes more data),
-	// poll link.Reader with a short timeout so a pre-response StatelessReset can cancel
-	// attempt 0 cleanly without leaving a competing reader goroutine on link.Reader.
-	if pollUntilFirstResp && tr != nil {
-		for respBytes.Load() == 0 {
-			select {
-			case <-stopPolling:
+	// wait cleanly so a pre-response StatelessReset can cancel attempt 0 without racing on link.Reader.
+	if pollUntilFirstResp {
+		if hasErrReader {
+			if !waitState.CompareAndSwap(retryWaitIdle, retryWaitReading) {
 				abortedForRetry = true
 				return nil
-			default:
 			}
-			mb, rerr := tr.ReadMultiBufferTimeout(preRespPollInterval)
-			if rerr == buf.ErrReadTimeout {
-				continue
+			mb, rerr := reader.ReadMultiBuffer()
+			if goerrors.Is(rerr, errRetryAbort) {
+				buf.ReleaseMulti(mb)
+				abortedForRetry = true
+				return nil
+			}
+			if !waitState.CompareAndSwap(retryWaitReading, retryWaitConsumed) {
+				// Main goroutine already aborted attempt 0 for 0-RTT retry: preserve any read bytes/EOF.
+				if !mb.IsEmpty() {
+					*abortedMB = mb
+				}
+				if rerr == io.EOF {
+					sawEOF.Store(true)
+				} else if rerr != nil {
+					consumedMore.Store(true)
+					return rerr
+				}
+				abortedForRetry = true
+				return nil
 			}
 			if !mb.IsEmpty() {
 				consumedMore.Store(true)
@@ -338,7 +396,6 @@ func (c *Client) copyTCPRequestAttempt(
 				if werr := rawWriter.WriteMultiBuffer(mb); werr != nil {
 					return werr
 				}
-				break
 			}
 			if rerr == io.EOF {
 				sawEOF.Store(true)
@@ -349,12 +406,44 @@ func (c *Client) copyTCPRequestAttempt(
 				consumedMore.Store(true)
 				return rerr
 			}
-		}
-		select {
-		case <-stopPolling:
-			abortedForRetry = true
-			return nil
-		default:
+		} else if tr != nil {
+			pollWait := preRespPollInit
+			for respBytes.Load() == 0 {
+				select {
+				case <-stopPolling:
+					abortedForRetry = true
+					return nil
+				default:
+				}
+				mb, rerr := tr.ReadMultiBufferTimeout(pollWait)
+				if rerr == buf.ErrReadTimeout {
+					pollWait = min(pollWait*2, preRespPollMax)
+					continue
+				}
+				if !mb.IsEmpty() {
+					consumedMore.Store(true)
+					timer.Update()
+					if werr := rawWriter.WriteMultiBuffer(mb); werr != nil {
+						return werr
+					}
+					break
+				}
+				if rerr == io.EOF {
+					sawEOF.Store(true)
+					closeStreamWrite(conn)
+					return nil
+				}
+				if rerr != nil {
+					consumedMore.Store(true)
+					return rerr
+				}
+			}
+			select {
+			case <-stopPolling:
+				abortedForRetry = true
+				return nil
+			default:
+			}
 		}
 	}
 
@@ -444,9 +533,19 @@ func (w *udpWriter) writeFragmented(maxSize int, dest net.Destination, full []by
 	binary.BigEndian.PutUint16(w.buf[4:6], pktID)
 	w.buf[7] = uint8(count)
 	copy(w.buf[8:], addrBytes)
+	// Balanced fragmentation: split evenly across count fragments so the tail fragment
+	// does not shrink below FEC SmallThreshold and get routed into a separate FEC bucket.
+	baseChunk := len(full) / count
+	rem := len(full) % count
+	off := 0
 	for fi := 0; fi < count; fi++ {
+		chunkLen := baseChunk
+		if fi < rem {
+			chunkLen++
+		}
 		w.buf[6] = uint8(fi)
-		n := hdrLen + copy(w.buf[hdrLen:], full[fi*maxPay:min((fi+1)*maxPay, len(full))])
+		n := hdrLen + copy(w.buf[hdrLen:], full[off:off+chunkLen])
+		off += chunkLen
 		if _, werr := w.writer.Write(w.buf[:n]); werr != nil {
 			return werr
 		}

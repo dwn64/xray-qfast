@@ -9,11 +9,11 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/internal/quicpsk/internal/ackhandler"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/handshake"
-	"github.com/xtls/xray-core/internal/quicpsk/internal/monotime"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/protocol"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/utils"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/wire"
@@ -59,8 +59,31 @@ const TLS_AEGIS_128L_SHA256 uint16 = handshake.TLS_AEGIS_128L_SHA256
 
 // PSKIdentity pairs an opaque user identity (e.g. email or account ID) with a PSK.
 type PSKIdentity struct {
-	ID  string
-	Key []byte
+	ID          string
+	Key         []byte
+	ikm         []byte
+	resetKey    StatelessResetKey
+	hasResetKey bool
+}
+
+// NewPSKIdentity constructs a PSKIdentity with precomputed HKDF IKM and StatelessResetKey
+// so multi-user 0-RTT probing avoids per-packet allocations and redundant reset-key derivation.
+func NewPSKIdentity(id string, key []byte) PSKIdentity {
+	k := append([]byte(nil), key...)
+	return PSKIdentity{
+		ID:          id,
+		Key:         k,
+		ikm:         handshake.PrecomputePSKIKM(k),
+		resetKey:    DerivePSKStatelessResetKey(k),
+		hasResetKey: true,
+	}
+}
+
+func (p PSKIdentity) statelessResetKey() StatelessResetKey {
+	if p.hasResetKey {
+		return p.resetKey
+	}
+	return DerivePSKStatelessResetKey(p.Key)
 }
 
 // PSKConfig configures handshake-less 0-RTT PSK mode.
@@ -511,6 +534,38 @@ type pskServer struct {
 	probeMu         sync.Mutex
 	probeBudget     float64
 	probeLastRefill time.Time
+
+	mruMu   sync.Mutex
+	mruSnap atomic.Pointer[[]string]
+}
+
+const pskMRUMaxIDs = 16
+
+func (s *pskServer) recordMRU(id string) {
+	if id == "" {
+		return
+	}
+	if cur := s.mruSnap.Load(); cur != nil && len(*cur) > 0 && (*cur)[0] == id {
+		return
+	}
+	s.mruMu.Lock()
+	var old []string
+	if cur := s.mruSnap.Load(); cur != nil {
+		old = *cur
+	}
+	if len(old) > 0 && old[0] == id {
+		s.mruMu.Unlock()
+		return
+	}
+	next := make([]string, 0, min(len(old)+1, pskMRUMaxIDs))
+	next = append(next, id)
+	for _, existing := range old {
+		if existing != id && len(next) < pskMRUMaxIDs {
+			next = append(next, existing)
+		}
+	}
+	s.mruSnap.Store(&next)
+	s.mruMu.Unlock()
 }
 
 func (s *pskServer) allowMultiKeyProbe(numKeys int) bool {
@@ -596,12 +651,11 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 	copy(cidKey[:], cid.Bytes())
 	alreadySeen := !staleTS && s.seen.Contains(cidKey, now)
 
-	// Copy packet into a stack buffer because UnpackShortHeader decrypts in place.
 	var probeBuf [protocol.MaxPacketBufferSize]byte
-	n := len(p.data)
-
 	var matchedKey []byte
 	var matchedID string
+	var matchedResetKey StatelessResetKey
+	hasMatchedResetKey := false
 
 	if s.pskConf.KeyRing != nil {
 		// Fast O(1) path for previously authenticated multi-user sessions that closed
@@ -619,39 +673,94 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 			return false
 		}
 		probed := 0
-		for _, cand := range candidates {
+		tryCandidate := func(cand PSKIdentity) (matched, sentReset bool) {
 			if len(cand.Key) == 0 {
-				continue
+				return false, false
 			}
 			probed++
-			copy(probeBuf[:n], p.data)
-			pn, coldStartOK, decrypted := probePSKPacketRaw(cand.Key, cid, s.pskConf.CipherSuite, probeBuf[:n], p.rcvTime, true)
+			pn, coldStartOK, decrypted := handshake.ProbePSKShortHeader(
+				cand.ikm, cand.Key, cid, s.pskConf.CipherSuite, p.data, probeBuf[:], true,
+			)
 			if !decrypted {
-				continue
+				return false, false
 			}
 			if !staleTS && !alreadySeen && coldStartOK && pn >= 0 && int64(pn) < s.pskConf.InitPNWindow {
 				matchedKey = cand.Key
 				matchedID = cand.ID
-				break
+				matchedResetKey = cand.statelessResetKey()
+				hasMatchedResetKey = true
+				return true, false
 			}
 			// Authenticated packet from a real user whose CID is stale, already closed, or
 			// past the cold-start PN/KeyPhase window (e.g. after server restart): emit a
 			// per-user stateless reset so the client reconnects in 1 RTT without reflecting
 			// to unauthenticated attackers.
-			s.tr.sendStatelessResetWithKey(p, DerivePSKStatelessResetKey(cand.Key))
-			return true
+			s.tr.sendStatelessResetWithKey(p, cand.statelessResetKey())
+			return false, true
+		}
+
+		// Probe recently active users first (MRU heuristic) to hit active reconnects in O(1).
+		var mruIdx [pskMRUMaxIDs]int
+		mruCnt := 0
+		if len(candidates) > 4 {
+			if mruPtr := s.mruSnap.Load(); mruPtr != nil && len(*mruPtr) > 0 {
+				for _, id := range *mruPtr {
+					for i, cand := range candidates {
+						if cand.ID == id {
+							if mruCnt < len(mruIdx) {
+								mruIdx[mruCnt] = i
+								mruCnt++
+							}
+							matched, sentReset := tryCandidate(cand)
+							if sentReset {
+								return true
+							}
+							if matched {
+								break
+							}
+							break
+						}
+					}
+					if len(matchedKey) > 0 {
+						break
+					}
+				}
+			}
+		}
+		if len(matchedKey) == 0 {
+			for i, cand := range candidates {
+				skipped := false
+				for j := range mruCnt {
+					if mruIdx[j] == i {
+						skipped = true
+						break
+					}
+				}
+				if skipped {
+					continue
+				}
+				matched, sentReset := tryCandidate(cand)
+				if sentReset {
+					return true
+				}
+				if matched {
+					break
+				}
+			}
 		}
 		if len(matchedKey) == 0 {
 			s.chargeFailedProbe(probed)
 			return false
 		}
+		s.recordMRU(matchedID)
 	} else {
 		if staleTS || alreadySeen {
 			return false
 		}
-		copy(probeBuf[:n], p.data)
-		pn, ok := probePSKPacket(s.pskConf.Key, cid, s.pskConf.CipherSuite, probeBuf[:n], p.rcvTime)
-		if !ok || pn < 0 || int64(pn) >= s.pskConf.InitPNWindow {
+		pn, coldStartOK, decrypted := handshake.ProbePSKShortHeader(
+			nil, s.pskConf.Key, cid, s.pskConf.CipherSuite, p.data, probeBuf[:], false,
+		)
+		if !decrypted || !coldStartOK || pn < 0 || int64(pn) >= s.pskConf.InitPNWindow {
 			return false
 		}
 		matchedKey = s.pskConf.Key
@@ -674,7 +783,10 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 	connPSKConf.Key = matchedKey
 	connResetter := s.tr.statelessResetter
 	if s.pskConf.KeyRing != nil {
-		rk := DerivePSKStatelessResetKey(matchedKey)
+		rk := matchedResetKey
+		if !hasMatchedResetKey {
+			rk = DerivePSKStatelessResetKey(matchedKey)
+		}
 		connResetter = newStatelessResetter(&rk)
 	}
 	connCtx, connCancel := context.WithCancelCause(context.Background())
@@ -717,61 +829,6 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 		conn.destroy(errors.New("quicpsk: accept queue full"))
 	}
 	return true
-}
-
-func probePSKPacket(psk []byte, cid protocol.ConnectionID, cipherSuite uint16, buf []byte, rcvTime monotime.Time) (protocol.PacketNumber, bool) {
-	pn, coldStartOK, decrypted := probePSKPacketRaw(psk, cid, cipherSuite, buf, rcvTime, false)
-	return pn, decrypted && coldStartOK
-}
-
-func probePSKPacketRaw(
-	psk []byte,
-	cid protocol.ConnectionID,
-	cipherSuite uint16,
-	buf []byte,
-	rcvTime monotime.Time,
-	allowPhase1Reset bool,
-) (protocol.PacketNumber, bool, bool) {
-	clientSecret := handshake.DerivePSKClientSecret(psk, cid, cipherSuite)
-	opener := handshake.NewPSKClientOpenerFromSecret(clientSecret, cipherSuite, protocol.Version1)
-	u := &packetUnpacker{shortHdrConnIDLen: cid.Len()}
-	l, wirePN, pnLen, kp, parseErr := u.unpackShortHeader(opener, buf)
-	if parseErr != nil && parseErr != wire.ErrInvalidReservedBits {
-		return 0, false, false
-	}
-	pn := opener.DecodePacketNumber(wirePN, pnLen)
-
-	if kp == protocol.KeyPhaseZero {
-		decrypted, err := opener.Open(buf[l:l], buf[l:], rcvTime, pn, kp, buf[:l])
-		if err != nil || parseErr != nil || len(decrypted) == 0 {
-			return 0, false, false
-		}
-		// A brand-new cold-start 0-RTT client packet can never start with an ACK frame;
-		// rejecting leading ACK frames provides defense-in-depth against creating zombie
-		// connections from post-restart stale sessions.
-		i := 0
-		for i < len(decrypted) && decrypted[i] == 0x00 {
-			i++
-		}
-		if i >= len(decrypted) || decrypted[i] == 0x02 || decrypted[i] == 0x03 {
-			return pn, false, true
-		}
-		return pn, true, true
-	}
-
-	// KeyPhaseOne packets are never valid for cold-start connection creation, but on
-	// multi-user servers after a restart (when resetTokens cache is empty) verifying
-	// generation-1 AEAD lets the server emit the user's Stateless Reset immediately.
-	if !allowPhase1Reset || parseErr != nil || len(buf) <= protocol.MinStatelessResetSize {
-		return 0, false, false
-	}
-	decrypted, err := handshake.OpenPSKClientPhase1FromSecret(
-		clientSecret, cipherSuite, protocol.Version1, buf[l:l], buf[l:], pn, buf[:l],
-	)
-	if err != nil || len(decrypted) == 0 {
-		return 0, false, false
-	}
-	return pn, false, true
 }
 
 type seenCIDEntry struct {

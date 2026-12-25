@@ -19,26 +19,29 @@ import (
 
 // reorderSyncer keeps QUIC loss-detection thresholds aligned with FEC group size and link reorder.
 type reorderSyncer struct {
-	mu      sync.Mutex
-	d, p    int
-	flush   time.Duration
-	reorder uint16
-	applied bool
+	mu           sync.Mutex
+	d, p         int
+	flush        time.Duration
+	reorder      uint16
+	reorderAgeMs uint16
+	applied      bool
+	interleaveFn func() int
+	onPktThresh  func(int)
 }
 
-func (r *reorderSyncer) apply(conn *quic.Conn, setFEC bool, d, p int, flush time.Duration, rp uint16) {
+func (r *reorderSyncer) apply(conn *quic.Conn, setFEC bool, d, p int, flush time.Duration, rp, rageMs uint16) {
 	r.mu.Lock()
 	if setFEC {
 		r.d, r.p, r.flush = d, p, flush
 	} else {
-		if r.reorder == rp && r.applied {
+		if r.reorder == rp && r.reorderAgeMs == rageMs && r.applied {
 			r.mu.Unlock()
 			return
 		}
-		r.reorder = rp
+		r.reorder, r.reorderAgeMs = rp, rageMs
 	}
 	r.applied = true
-	d, p, flush, rp = r.d, r.p, r.flush, r.reorder
+	d, p, flush, rp, rageMs, ilFn, onPkt := r.d, r.p, r.flush, r.reorder, r.reorderAgeMs, r.interleaveFn, r.onPktThresh
 	r.mu.Unlock()
 	if conn == nil {
 		return
@@ -49,20 +52,33 @@ func (r *reorderSyncer) apply(conn *quic.Conn, setFEC bool, d, p int, flush time
 		if d >= 16 {
 			extra = 48
 		}
-		pktThresh, delayOff = d+p+extra, flush+12*time.Millisecond
+		effSpan := d
+		if ilFn != nil {
+			if il := ilFn(); il > 1 {
+				effSpan = min(d*il, 160)
+			}
+		}
+		pktThresh, delayOff = min(effSpan+p+extra, 224), flush+12*time.Millisecond
 	}
 	if rp >= 8 {
 		pktThresh = max(pktThresh, min(int(rp)+24, 224))
 	}
+	if rageMs >= 10 {
+		ageOff := min(time.Duration(rageMs)*time.Millisecond+10*time.Millisecond, 240*time.Millisecond)
+		delayOff = max(delayOff, ageOff)
+	}
 	conn.SetReorderThreshold(pktThresh, delayOff)
+	if onPkt != nil {
+		onPkt(pktThresh)
+	}
 }
 
 func (r *reorderSyncer) hooks(
 	qc *quic.Conn, getAS func() *adaptive.Sender,
 ) (func(int, int, time.Duration, uint64), func(fec.LinkFeedback)) {
-	onParams := func(d, p int, fl time.Duration, _ uint64) { r.apply(qc, true, d, p, fl, 0) }
+	onParams := func(d, p int, fl time.Duration, _ uint64) { r.apply(qc, true, d, p, fl, 0, 0) }
 	onFeedback := func(fb fec.LinkFeedback) {
-		r.apply(qc, false, 0, 0, 0, fb.ReorderPkts)
+		r.apply(qc, false, 0, 0, 0, fb.ReorderPkts, fb.ReorderAgeMs)
 		if as := getAS(); as != nil {
 			as.OnLinkFeedback(fb)
 		}
@@ -177,10 +193,13 @@ func (c *client) ensureConnLocked(ctx context.Context) error {
 	if c.config != nil {
 		ccMode, lossComp = c.config.Congestion, c.config.BrutalLossComp
 	}
-	as := installCongestion(qc, ccMode, c.config.EffectiveBBRProfile(), upBps, lossComp, false, ratioFn)
+	as, setReorderWin := installCongestion(qc, ccMode, c.config.EffectiveBBRProfile(), upBps, lossComp, false, ratioFn)
 	bindCCAndFEC(fc, func() net.Addr { return udpAddr }, as, upBps)
 
-	var rs reorderSyncer
+	rs := reorderSyncer{
+		interleaveFn: func() int { return fc.CurrentInterleaveFor(nil) },
+		onPktThresh:  setReorderWin,
+	}
 	paramsFn, fbFn := rs.hooks(qc, func() *adaptive.Sender { return as })
 	fc.SetRTTStatsProvider(rttStatsProvider(qc))
 	fc.SetOnParamsChanged(paramsFn)

@@ -14,6 +14,8 @@ func storeFn[T any](p *atomic.Pointer[T], v T) { p.Store(&v) }
 
 const rxUDPAddrCacheSize = 64
 
+var zeroOwdTail [owdFrameSize - HeaderSize]byte
+
 type udpAddrCacheEntry struct {
 	ap   netip.AddrPort
 	addr *net.UDPAddr
@@ -219,6 +221,7 @@ func (pc *PacketConn) MarkPeerAuthenticated(addr net.Addr) {
 		for _, rp := range pc.rxBySess {
 			if !rp.authenticated && makePeerAddrKey(rp.lastAddr) == key {
 				rp.authenticated = true
+				rp.authAtom.Store(true)
 				pc.decUnauthLocked(rp)
 			}
 		}
@@ -259,9 +262,9 @@ func (pc *PacketConn) ConfigurePeerTX(addr net.Addr, peerCfg Config) {
 		tp.mu.Unlock()
 		return
 	}
-	tp.large.release()
-	tp.small.release()
-	tp.large.groupID, tp.small.groupID = advanceGroupID(tp.large.groupID), advanceGroupID(tp.small.groupID)
+	tp.releaseBucketsLocked()
+	tp.nextLargeGID = advanceGroupID(tp.nextLargeGID)
+	tp.small.groupID = advanceGroupID(tp.small.groupID)
 	pc.setPeerActiveLocked(tp, false)
 
 	oldCtrl, nextCtrl := tp.controller(), newAdaptiveController(ncfg)
@@ -362,8 +365,7 @@ func (pc *PacketConn) retireTXPeerLocked(key peerAddrKey, tp *txPeer, lockPeer b
 	}
 	tp.inActiveSet = true
 	pc.setPeerActiveLocked(tp, false)
-	tp.large.release()
-	tp.small.release()
+	tp.releaseBucketsLocked()
 	if lockPeer {
 		tp.mu.Unlock()
 	}
@@ -438,6 +440,14 @@ func (pc *PacketConn) RatioMilliFor(addr net.Addr) uint64 {
 	return max(pc.initRatioMilli, uint64(1000))
 }
 
+// CurrentInterleaveFor returns the active sender block-interleaving depth (1..4) for addr.
+func (pc *PacketConn) CurrentInterleaveFor(addr net.Addr) int {
+	if tp := pc.txPeerFor(addr, false); tp != nil {
+		return tp.controller().interleaveDepth()
+	}
+	return 1
+}
+
 // RatioFuncFor returns a low-overhead closure querying the FEC wire-to-payload ratio for remoteAddrFn.
 func (pc *PacketConn) RatioFuncFor(remoteAddrFn func() net.Addr) func() uint64 {
 	if !pc.cfg.IsServer && pc.cfg.Mode == ModeOff {
@@ -504,7 +514,10 @@ func (pc *PacketConn) Close() error {
 
 		pc.rxMu.Lock()
 		for _, rp := range pc.rxBySess {
+			rp.alive.Store(false)
+			rp.mu.Lock()
 			rp.release(&pc.rxBudget)
+			rp.mu.Unlock()
 		}
 		pc.rxBySess, pc.dirtyRXPeers, pc.authAddrs, pc.unauthByIP, pc.lastRXPeer = nil, nil, nil, nil, nil
 		pc.rxMu.Unlock()
@@ -554,15 +567,19 @@ func (pc *PacketConn) getOrCreateTXPeerLocked(addr net.Addr) *txPeer {
 	tp := pc.serverTXByAddr[key]
 	if tp == nil {
 		if len(pc.serverTXByAddr) >= MaxPeerStates {
+			// O(1) Redis-style sampled LRU over lock-free lastTXNs (avoids locking 4096 peer mutexes).
 			var oldKey peerAddrKey
 			var oldTP *txPeer
-			var oldTS time.Time
+			var oldTS int64
+			const sampleLimit = 16
+			sampled := 0
 			for k, cand := range pc.serverTXByAddr {
-				cand.mu.Lock()
-				ts := cand.lastTX
-				cand.mu.Unlock()
-				if oldTP == nil || ts.Before(oldTS) {
+				ts := cand.lastTXNs.Load()
+				if oldTP == nil || ts < oldTS {
 					oldTP, oldKey, oldTS = cand, k, ts
+				}
+				if sampled++; sampled >= sampleLimit {
+					break
 				}
 			}
 			if oldTP != nil {
@@ -647,6 +664,9 @@ func (tp *txPeer) appendBucketShardLocked(
 	bkt *txBucket, seg []byte, d, parity int, now time.Time, baseFlags uint8,
 ) (gid uint32, idx int, dseq uint16, flags uint8) {
 	if bkt.count == 0 {
+		if baseFlags&flagSmallBucket == 0 {
+			bkt.groupID = tp.allocLargeGroupIDLocked()
+		}
 		bkt.plannedD, bkt.plannedP, bkt.startedAt = d, parity, now
 		bkt.maxLen, bkt.xorMode = 0, parity == 1 && d >= 2
 	}
@@ -663,7 +683,7 @@ func (tp *txPeer) appendBucketShardLocked(
 
 func (pc *PacketConn) postTX(
 	tp *txPeer, ctrl *adaptiveController, res idleResumeInfo,
-	addr net.Addr, pkts, bytes int, now time.Time, promote bool,
+	addr net.Addr, pkts, bytes int, now time.Time, promote, emitOwd bool,
 ) {
 	if res.changed {
 		pc.publishParams(tp, res.d, res.p, res.tier, res.flush, res.ratio)
@@ -676,7 +696,9 @@ func (pc *PacketConn) postTX(
 				pc.publishParams(tp, pd, pp, pt, pf, pr)
 			}
 		}
-		pc.maybeSendOwdSample(tp, addr, now)
+		if emitOwd {
+			pc.maybeSendOwdSample(tp, addr, now)
+		}
 	}
 }
 
@@ -729,6 +751,7 @@ func (pc *PacketConn) WritePacketGSO(b []byte, addr net.Addr, gsoSize uint16) (i
 	}
 	res := tp.checkLargeResumeLocked(ctrl, now)
 	tp.lastTX, tp.lastActive = now, now
+	tp.lastTXNs.Store(now.UnixNano())
 	d, parity, _, rawLossBps := ctrl.current()
 	if parity == 0 {
 		return pc.writeGSORawSeqLocked(tp, tpCfg, ctrl, res, b, segSz, totalLen, addr, now, rawLossBps)
@@ -764,7 +787,7 @@ func (pc *PacketConn) writeGSORawSeqLocked(
 	}
 	err := pc.batch.writeSegmented(out, HeaderSize+segSz, addr, rawLossBps < 50)
 	gsoPool.put(gb)
-	pc.postTX(tp, ctrl, res, addr, largeCount, largeBytes, now, true)
+	pc.postTX(tp, ctrl, res, addr, largeCount, largeBytes, now, true, true)
 	pc.txRawSeq.Add(uint64(segCount))
 	return writeRet(totalLen, err)
 }
@@ -784,15 +807,27 @@ func (pc *PacketConn) writeGSOFECLocked(
 		dg       detachedParityGroup
 		insertAt int
 	}
-	var slotsArr [32]paritySlot
-	slots, bkt := slotsArr[:0], &tp.large
+	var slotsArr [48]paritySlot
+	slots := slotsArr[:0]
 	enforceCap, maxOHPct := tpCfg.Mode == ModeAuto, ctrl.effectiveMaxOHPct(false)
+	useMedium := tpCfg.Mode == ModeAuto && segSz <= MediumThreshold
+	interleave := 1
+	if tpCfg.Mode == ModeAuto && !useMedium {
+		interleave = ctrl.interleaveDepth()
+	}
 	var prechargedParity uint64
 
 	for rem := b; len(rem) > 0; {
 		l := min(len(rem), segSz)
 		seg := rem[:l]
 		rem = rem[l:]
+		var bkt *txBucket
+		if useMedium {
+			bkt = &tp.medium
+		} else {
+			bkt = &tp.large[tp.interleaveCur%uint32(interleave)]
+			tp.interleaveCur++
+		}
 		gid, idx, dseq, flags := tp.appendBucketShardLocked(bkt, seg, d, parity, now, flagDataSeq)
 		var item txPacketIov
 		encodeHeader(item.hdr[:], frameData, flags, uint8(dseq>>8), uint8(dseq), uint8(idx), sessID, gid)
@@ -808,16 +843,15 @@ func (pc *PacketConn) writeGSOFECLocked(
 			}
 		}
 	}
-	needSignalFlush := (bkt.count > 0 || tp.small.count > 0) && pc.setPeerActiveLocked(tp, true)
+	needSignalFlush := tp.hasOpenBucketsLocked() && pc.setPeerActiveLocked(tp, true)
 	tp.recordWireBytesKindLocked(uint64(len(b)), uint64(len(b)+segCount*HeaderSize)+prechargedParity, true, now)
 	tp.mu.Unlock()
 
 	if needSignalFlush {
 		pc.signalFlush()
 	}
-	pc.postTX(tp, ctrl, res, addr, segCount, len(b), now, true)
 
-	var borrowedArr [32]*[]byte
+	var borrowedArr [48]*[]byte
 	borrowed, anyFailed := borrowedArr[:0], false
 	var parityCount, parityWireBytes uint64
 	for si := range slots {
@@ -842,14 +876,27 @@ func (pc *PacketConn) writeGSOFECLocked(
 		}
 		validPkts = pkts[:n]
 	}
+	// Co-batch periodic OWD timestamp probe right behind the data/parity sendmmsg burst
+	// to avoid an extra syscall and prevent fq_codel sparse-flow queue bypass distortion.
+	coBatchedOwd := false
+	if len(validPkts) < len(pktBuf) {
+		if pkt, ok := tp.tryClaimOwdFrame(now); ok {
+			var item txPacketIov
+			copy(item.hdr[:], pkt[:HeaderSize])
+			item.payload = zeroOwdTail[:]
+			validPkts = append(validPkts, item)
+			coBatchedOwd = true
+		}
+	}
 	err := pc.writeIovs(validPkts, addr)
-	putTXPkts(pktBuf, len(pkts))
+	putTXPkts(pktBuf, len(validPkts))
 	for _, bp := range borrowed {
 		putParityBuf(bp)
 	}
 	for si := range slots {
 		slots[si].dg.releaseShards()
 	}
+	pc.postTX(tp, ctrl, res, addr, segCount, len(b), now, true, !coBatchedOwd)
 	pc.txData.Add(uint64(segCount))
 	if parityCount > 0 {
 		pc.txParity.Add(parityCount)
@@ -982,6 +1029,7 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	isSmall := len(p) <= tpCfg.SmallThreshold
 	shouldDup := tpCfg.FirstPktDup && tp.checkFirstPktDupLocked(now, true)
 	tp.lastTX = now
+	tp.lastTXNs.Store(now.UnixNano())
 	var res idleResumeInfo
 	largePkts, largeBytes := 0, 0
 	if !isSmall {
@@ -1008,7 +1056,7 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		tp.rawSeq++
 		tp.recordWireBytesKindLocked(uint64(len(p)), wBytes, !isSmall, now)
 		tp.mu.Unlock()
-		pc.postTX(tp, ctrl, res, addr, largePkts, largeBytes, now, false)
+		pc.postTX(tp, ctrl, res, addr, largePkts, largeBytes, now, false, true)
 		var flags uint8
 		if isSmall {
 			flags = flagSmallBucket
@@ -1019,9 +1067,19 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return writeRet(len(p), err)
 	}
 
-	bkt, baseFlags := &tp.large, flagDataSeq
+	var bkt *txBucket
+	baseFlags := flagDataSeq
 	if isSmall {
 		bkt, baseFlags = &tp.small, flagDataSeq|flagSmallBucket
+	} else if tpCfg.Mode == ModeAuto && len(p) <= MediumThreshold {
+		bkt = &tp.medium
+	} else {
+		interleave := 1
+		if tpCfg.Mode == ModeAuto {
+			interleave = ctrl.interleaveDepth()
+		}
+		bkt = &tp.large[tp.interleaveCur%uint32(interleave)]
+		tp.interleaveCur++
 	}
 	gid, idx, dseq, flags := tp.appendBucketShardLocked(bkt, p, d, parity, now, baseFlags)
 	var detached detachedParityGroup
@@ -1044,7 +1102,6 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if needSignalFlush {
 		pc.signalFlush()
 	}
-	pc.postTX(tp, ctrl, res, addr, largePkts, largeBytes, now, true)
 	encodeHeader(hdr[:], frameData, flags, uint8(dseq>>8), uint8(dseq), uint8(idx), sessID, gid)
 	if pc.batch != nil && hasDetached && (detached.addr == addr || makePeerAddrKey(detached.addr) == makePeerAddrKey(addr)) {
 		pktBuf := txPktsPool.Get().(*[maxTXPktBatch]txPacketIov)
@@ -1065,12 +1122,22 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 				cnt += detached.actualP
 			}
 		}
+		coBatchedOwd := false
+		if !isSmall && cnt < len(pktBuf) {
+			if pkt, ok := tp.tryClaimOwdFrame(now); ok {
+				copy(pktBuf[cnt].hdr[:], pkt[:HeaderSize])
+				pktBuf[cnt].payload = zeroOwdTail[:]
+				cnt++
+				coBatchedOwd = true
+			}
+		}
 		sentCnt, batchErr := pc.batch.writeIovBatchCount(pktBuf[:cnt], addr)
 		putTXPkts(pktBuf, cnt)
 		if parBuf != nil {
 			putParityBuf(parBuf)
 		}
 		detached.releaseShards()
+		pc.postTX(tp, ctrl, res, addr, largePkts, largeBytes, now, true, !coBatchedOwd)
 		var err error
 		if sentCnt == 0 {
 			err = batchErr
@@ -1094,6 +1161,7 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		}
 		return writeRet(len(p), err)
 	}
+	pc.postTX(tp, ctrl, res, addr, largePkts, largeBytes, now, true, true)
 	err := pc.emitSingleOrDup(hdr, p, addr, shouldDup)
 	pc.txData.Add(1)
 	if hasDetached {
@@ -1132,6 +1200,11 @@ type pendingFB struct {
 	addr net.Addr
 }
 
+type rxSnapItem struct {
+	rp   *rxPeer
+	addr net.Addr
+}
+
 func (pc *PacketConn) flushLoop() {
 	timer, gcTicker := time.NewTimer(time.Hour), time.NewTicker(15*time.Second)
 	timer.Stop()
@@ -1141,6 +1214,8 @@ func (pc *PacketConn) flushLoop() {
 	var txSnap []*txPeer
 	var pending []pendingParity
 	var pendingFBs []pendingFB
+	var rxSnap []rxSnapItem
+	var rxClean []*rxPeer
 	for {
 		select {
 		case <-pc.closed:
@@ -1159,7 +1234,9 @@ func (pc *PacketConn) flushLoop() {
 		}
 		txSnap, pending = pc.flushActiveTXPeers(now, txSnap[:0], pending[:0], updateDue)
 		clear(txSnap)
-		pendingFBs = pc.flushDirtyRXPeers(now, pendingFBs[:0], updateDue)
+		rxSnap, rxClean, pendingFBs = pc.flushDirtyRXPeers(now, rxSnap[:0], rxClean[:0], pendingFBs[:0], updateDue)
+		clear(rxSnap)
+		clear(rxClean)
 		for i := range pending {
 			pc.sendDetachedParity(pending[i].tp, &pending[i].dg, pending[i].dg.wireBytes())
 		}
@@ -1192,10 +1269,14 @@ func (pc *PacketConn) flushActiveTXPeers(
 			continue
 		}
 		tpCfg, ctrl := tp.cfg, tp.controller()
-		for _, bk := range [...]struct {
+		buckets := [...]struct {
 			b *txBucket
 			f uint8
-		}{{&tp.large, 0}, {&tp.small, flagSmallBucket}} {
+		}{
+			{&tp.large[0], 0}, {&tp.large[1], 0}, {&tp.large[2], 0}, {&tp.large[3], 0},
+			{&tp.medium, 0}, {&tp.small, flagSmallBucket},
+		}
+		for _, bk := range buckets {
 			if bk.b.count == 0 {
 				continue
 			}
@@ -1220,7 +1301,7 @@ func (pc *PacketConn) flushActiveTXPeers(
 				pending = append(pending, pendingParity{tp: tp, dg: dg})
 			}
 		}
-		if tp.large.count == 0 && tp.small.count == 0 {
+		if !tp.hasOpenBucketsLocked() {
 			pc.setPeerActiveLocked(tp, false)
 		}
 		tp.mu.Unlock()
@@ -1229,34 +1310,59 @@ func (pc *PacketConn) flushActiveTXPeers(
 }
 
 func (pc *PacketConn) flushDirtyRXPeers(
-	now time.Time, pendingFBs []pendingFB, updateDue func(time.Duration),
-) []pendingFB {
+	now time.Time, snap []rxSnapItem, clean []*rxPeer, pendingFBs []pendingFB, updateDue func(time.Duration),
+) ([]rxSnapItem, []*rxPeer, []pendingFB) {
 	pc.rxMu.Lock()
 	for rp := range pc.dirtyRXPeers {
-		switch {
-		case !rp.fbDirty || rp.lastAddr == nil:
+		if rp.lastAddr == nil || !rp.alive.Load() {
 			delete(pc.dirtyRXPeers, rp)
-		case now.Before(rp.fbDue):
+			continue
+		}
+		snap = append(snap, rxSnapItem{rp: rp, addr: rp.lastAddr})
+	}
+	pc.rxMu.Unlock()
+
+	for _, it := range snap {
+		rp := it.rp
+		rp.mu.Lock()
+		if !rp.alive.Load() || !rp.fbDirty {
+			rp.mu.Unlock()
+			clean = append(clean, rp)
+			continue
+		}
+		if now.Before(rp.fbDue) {
 			updateDue(rp.fbDue.Sub(now))
-		default:
-			if fb := rp.maybeBuildFeedback(now, false, &pc.rxUnrecovered); fb != nil {
-				pendingFBs = append(pendingFBs, pendingFB{fb: *fb, addr: rp.lastAddr})
-				if _, due := rp.schedulePendingFeedback(now); rp.fbDirty {
-					updateDue(due.Sub(now))
-				} else {
-					delete(pc.dirtyRXPeers, rp)
-				}
-			} else if minRem := rp.nextUnsettledDue(now); minRem > 0 {
-				rp.fbDirty, rp.fbDue = true, now.Add(minRem)
-				updateDue(minRem)
+			rp.mu.Unlock()
+			continue
+		}
+		if fb := rp.maybeBuildFeedback(now, false, &pc.rxUnrecovered); fb != nil {
+			pendingFBs = append(pendingFBs, pendingFB{fb: *fb, addr: it.addr})
+			if _, due := rp.schedulePendingFeedback(now); rp.fbDirty {
+				updateDue(due.Sub(now))
 			} else {
-				rp.fbDirty, rp.fbDue = false, time.Time{}
+				clean = append(clean, rp)
+			}
+		} else if minRem := rp.nextUnsettledDue(now); minRem > 0 {
+			rp.fbDirty, rp.fbDue = true, now.Add(minRem)
+			rp.dirtyAtm.Store(true)
+			updateDue(minRem)
+		} else {
+			rp.fbDirty, rp.fbDue = false, time.Time{}
+			rp.dirtyAtm.Store(false)
+			clean = append(clean, rp)
+		}
+		rp.mu.Unlock()
+	}
+	if len(clean) > 0 {
+		pc.rxMu.Lock()
+		for _, rp := range clean {
+			if !rp.dirtyAtm.Load() {
 				delete(pc.dirtyRXPeers, rp)
 			}
 		}
+		pc.rxMu.Unlock()
 	}
-	pc.rxMu.Unlock()
-	return pendingFBs
+	return snap, clean, pendingFBs
 }
 
 func (pc *PacketConn) gcIdlePeers(now time.Time) {
@@ -1271,6 +1377,7 @@ func (pc *PacketConn) gcIdlePeers(now time.Time) {
 		}
 		pc.txMu.Unlock()
 	}
+	var live []*rxPeer
 	pc.rxMu.Lock()
 	for sid, rp := range pc.rxBySess {
 		ttl := peerIdleTimeout
@@ -1280,7 +1387,7 @@ func (pc *PacketConn) gcIdlePeers(now time.Time) {
 		if now.Sub(rp.lastSeen) >= ttl {
 			pc.deleteRXPeerLocked(sid, rp)
 		} else {
-			rp.evictExpiredGroups(now, &pc.rxUnrecovered, &pc.rxBudget)
+			live = append(live, rp)
 		}
 	}
 	for k, ts := range pc.authAddrs {
@@ -1289,14 +1396,24 @@ func (pc *PacketConn) gcIdlePeers(now time.Time) {
 		}
 	}
 	pc.rxMu.Unlock()
+	for _, rp := range live {
+		rp.mu.Lock()
+		if rp.alive.Load() {
+			rp.evictExpiredGroups(now, &pc.rxUnrecovered, &pc.rxBudget)
+		}
+		rp.mu.Unlock()
+	}
 }
 
 func (pc *PacketConn) deleteRXPeerLocked(sid uint32, rp *rxPeer) {
+	rp.alive.Store(false)
 	if !rp.authenticated {
 		pc.decUnauthLocked(rp)
 	}
 	delete(pc.dirtyRXPeers, rp)
+	rp.mu.Lock()
 	rp.release(&pc.rxBudget)
+	rp.mu.Unlock()
 	delete(pc.rxBySess, sid)
 	if pc.lastRXPeer == rp {
 		pc.lastRXPeer, pc.lastRXSess = nil, 0
@@ -1420,13 +1537,20 @@ func (pc *PacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				continue
 			}
 			pc.rxMu.Lock()
-			if rp := pc.getOrCreateRXPeerLocked(sid, addr, now); rp != nil {
-				if dup = rp.loss.recordRawSeq(gid, len(payload)); !dup {
-					rp.loss.recordWireArrival(HeaderSize+len(payload), now)
-					fb, wake = pc.finishRXFeedbackLocked(rp, now)
-				}
-			}
+			rp := pc.getOrCreateRXPeerLocked(sid, addr, now)
 			pc.rxMu.Unlock()
+			if rp != nil {
+				var syncDirty int8
+				rp.mu.Lock()
+				if rp.alive.Load() {
+					if dup = rp.loss.recordRawSeq(gid, len(payload)); !dup {
+						rp.loss.recordWireArrival(HeaderSize+len(payload), now)
+						fb, wake, syncDirty = pc.finishRXFeedbackPeerLocked(rp, now)
+					}
+				}
+				rp.mu.Unlock()
+				pc.syncDirtyRXPeer(rp, syncDirty)
+			}
 		case frameData:
 			idx := int(raw[3])
 			if idx >= MaxDataShards || len(payload) == 0 || len(payload) > MaxPayloadSize {
@@ -1470,21 +1594,21 @@ func (pc *PacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
-func (pc *PacketConn) acceptShardLocked(
+func (pc *PacketConn) acceptShardPeerLocked(
 	rp *rxPeer, g *rxGroup, idx int, bit uint64, payload []byte,
 	isData, isXOR bool, addr net.Addr, now time.Time, directDst []byte,
-) (int, *feedbackMsg, bool) {
+) (int, *feedbackMsg, bool, int8) {
 	g.receivedMask |= bit
 	g.receivedCount++
 	rp.loss.rxBytes += uint64(len(payload))
 	rp.loss.recordWireArrival(HeaderSize+len(payload), now)
 	refundLateLoss(rp, g, now, isData, false)
 	directN := 0
-	if g.ingestShard(idx, payload, isData, isXOR, &pc.rxBudget, rp.authenticated) {
+	if g.ingestShard(idx, payload, isData, isXOR, &pc.rxBudget, rp.isAuthenticated()) {
 		directN = pc.tryRecoverLocked(rp, g, addr, directDst)
 	}
-	fb, wake := pc.finishRXFeedbackLocked(rp, now)
-	return directN, fb, wake
+	fb, wake, syncDirty := pc.finishRXFeedbackPeerLocked(rp, now)
+	return directN, fb, wake, syncDirty
 }
 
 func (pc *PacketConn) handleRXData(
@@ -1492,7 +1616,14 @@ func (pc *PacketConn) handleRXData(
 	payload []byte, addr net.Addr, now time.Time,
 ) (dup bool, fb *feedbackMsg, wake bool) {
 	pc.rxMu.Lock()
-	if rp := pc.getOrCreateRXPeerLocked(sessID, addr, now); rp != nil {
+	rp := pc.getOrCreateRXPeerLocked(sessID, addr, now)
+	pc.rxMu.Unlock()
+	if rp == nil {
+		return
+	}
+	var syncDirty int8
+	rp.mu.Lock()
+	if rp.alive.Load() {
 		if hasDataSeq {
 			rp.loss.recordDataSeq(dataSeq)
 		}
@@ -1512,10 +1643,11 @@ func (pc *PacketConn) handleRXData(
 			}
 			g.deliveredMask |= bit
 			refundUnrec(rp, g, 1, &pc.rxUnrecovered)
-			_, fb, wake = pc.acceptShardLocked(rp, g, idx, bit, payload, true, isXOR, addr, now, nil)
+			_, fb, wake, syncDirty = pc.acceptShardPeerLocked(rp, g, idx, bit, payload, true, isXOR, addr, now, nil)
 		}
 	}
-	pc.rxMu.Unlock()
+	rp.mu.Unlock()
+	pc.syncDirtyRXPeer(rp, syncDirty)
 	return
 }
 
@@ -1524,7 +1656,14 @@ func (pc *PacketConn) handleRXParity(
 	payload []byte, addr net.Addr, now time.Time, directDst []byte,
 ) (directN int, fb *feedbackMsg, wake bool) {
 	pc.rxMu.Lock()
-	if rp := pc.getOrCreateRXPeerLocked(sessID, addr, now); rp != nil {
+	rp := pc.getOrCreateRXPeerLocked(sessID, addr, now)
+	pc.rxMu.Unlock()
+	if rp == nil {
+		return
+	}
+	var syncDirty int8
+	rp.mu.Lock()
+	if rp.alive.Load() {
 		g, bit := rp.getOrCreateGroup(gid, now, &pc.rxUnrecovered, &pc.rxBudget), uint64(1)<<uint(idx)
 		if g.actualD == 0 {
 			g.actualD, g.actualP, g.parityLen = actualD, actualP, len(payload)
@@ -1534,10 +1673,11 @@ func (pc *PacketConn) handleRXParity(
 		}
 		if g.actualD == actualD && g.actualP == actualP && g.parityLen == len(payload) &&
 			(!g.xorMode || actualP == 1) && g.receivedMask&bit == 0 {
-			directN, fb, wake = pc.acceptShardLocked(rp, g, idx, bit, payload, false, isXOR, addr, now, directDst)
+			directN, fb, wake, syncDirty = pc.acceptShardPeerLocked(rp, g, idx, bit, payload, false, isXOR, addr, now, directDst)
 		}
 	}
-	pc.rxMu.Unlock()
+	rp.mu.Unlock()
+	pc.syncDirtyRXPeer(rp, syncDirty)
 	return
 }
 
@@ -1563,10 +1703,6 @@ func (pc *PacketConn) handleFeedback(fb feedbackMsg, now time.Time) {
 		return
 	}
 	pc.rawLossBps.Store(uint32(fb.rawLossBps))
-	ctrl := tp.controller()
-	if d, p, ratio, changed := ctrl.onFeedback(fb, now); changed {
-		pc.publishParams(tp, d, p, ctrl.currentTier(), ctrl.effectiveFlushInterval(), ratio)
-	}
 	if fb.deliveryBps > 0 {
 		pc.deliveryBps.Store(uint64(fb.deliveryBps))
 	}
@@ -1575,22 +1711,41 @@ func (pc *PacketConn) handleFeedback(fb feedbackMsg, now time.Time) {
 	if fb.owdDeltaMs != OWDUnavailable {
 		pc.owdDeltaMs.Store(uint32(fb.owdDeltaMs))
 	}
+	// Notify CC and reorderSyncer BEFORE solving FEC so ctrl.onFeedback observes the
+	// current window's QueueExcessFrac() and linkRateBps instead of a 100ms-stale value.
 	if fnPtr := tp.feedbackFn.Load(); fnPtr != nil && *fnPtr != nil {
 		(*fnPtr)(fb.toLinkFeedback())
+	}
+	ctrl := tp.controller()
+	if d, p, ratio, changed := ctrl.onFeedback(fb, now); changed {
+		pc.publishParams(tp, d, p, ctrl.currentTier(), ctrl.effectiveFlushInterval(), ratio)
 	}
 }
 
 func (pc *PacketConn) evictRXPeerLocked(unauthOnly bool) bool {
 	var oldSID uint32
 	var oldRP *rxPeer
+	var oldTS int64
+	// For full 4096-peer authenticated eviction, sample 16 entries in O(1) instead of scanning all 4096.
+	sampleCap := 0
+	if !unauthOnly && len(pc.rxBySess) > UnauthMaxTotalPeers {
+		sampleCap = 16
+	}
+	sampled := 0
 	for s, c := range pc.rxBySess {
 		if unauthOnly && c.authenticated {
 			continue
 		}
+		ts := c.lastSeenNs.Load()
 		preferUnauth := !unauthOnly && !c.authenticated && oldRP != nil && oldRP.authenticated
-		olderSameTier := oldRP != nil && c.authenticated == oldRP.authenticated && c.lastSeen.Before(oldRP.lastSeen)
+		olderSameTier := oldRP != nil && c.authenticated == oldRP.authenticated && ts < oldTS
 		if oldRP == nil || preferUnauth || olderSameTier {
-			oldSID, oldRP = s, c
+			oldSID, oldRP, oldTS = s, c, ts
+		}
+		if sampleCap > 0 {
+			if sampled++; sampled >= sampleCap {
+				break
+			}
 		}
 	}
 	if oldRP == nil {
@@ -1615,8 +1770,10 @@ func (pc *PacketConn) getOrCreateRXPeerLocked(sessID uint32, addr net.Addr, now 
 	}
 	if rp != nil {
 		rp.lastAddr, rp.lastSeen = addr, now
+		rp.lastSeenNs.Store(now.UnixNano())
 		if !rp.authenticated && pc.isAuthAddrLocked(addr) {
 			rp.authenticated = true
+			rp.authAtom.Store(true)
 			pc.decUnauthLocked(rp)
 		}
 		pc.lastRXSess, pc.lastRXPeer = sessID, rp
@@ -1646,16 +1803,30 @@ func (pc *PacketConn) getOrCreateRXPeerLocked(sessID uint32, addr net.Addr, now 
 	return rp
 }
 
-func (pc *PacketConn) finishRXFeedbackLocked(rp *rxPeer, now time.Time) (*feedbackMsg, bool) {
+func (pc *PacketConn) finishRXFeedbackPeerLocked(rp *rxPeer, now time.Time) (*feedbackMsg, bool, int8) {
 	if fb := rp.maybeBuildFeedback(now, false, &pc.rxUnrecovered); fb != nil {
-		delete(pc.dirtyRXPeers, rp)
-		return fb, false
+		return fb, false, -1
 	}
 	needWake, _ := rp.schedulePendingFeedback(now)
-	if rp.fbDirty && pc.dirtyRXPeers != nil {
-		pc.dirtyRXPeers[rp] = struct{}{}
+	if rp.fbDirty {
+		return nil, needWake, 1
 	}
-	return nil, needWake
+	return nil, needWake, 0
+}
+
+func (pc *PacketConn) syncDirtyRXPeer(rp *rxPeer, dir int8) {
+	if dir == 0 || rp == nil {
+		return
+	}
+	pc.rxMu.Lock()
+	if pc.dirtyRXPeers != nil {
+		if dir > 0 && rp.alive.Load() && rp.dirtyAtm.Load() {
+			pc.dirtyRXPeers[rp] = struct{}{}
+		} else if dir < 0 && !rp.dirtyAtm.Load() {
+			delete(pc.dirtyRXPeers, rp)
+		}
+	}
+	pc.rxMu.Unlock()
 }
 
 func refundUnrec(rp *rxPeer, g *rxGroup, count int, counter *atomic.Uint64) {
