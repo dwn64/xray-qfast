@@ -280,7 +280,7 @@ func TestUrgent20msFeedbackPreservesRollingDeliveryBps(t *testing.T) {
 	rp := newRXPeer(77, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7700}, true, now)
 	// Simulate 10 MB/s arrival stream punctured by unrecovered loss every 22ms (triggering
 	// urgent feedbacks whose individual 22ms window is shorter than the 35ms single-window floor).
-	var lastDeliv uint32
+	var lastDeliv uint64
 	for step := 1; step <= 6; step++ {
 		for p := range 10 {
 			ts := now.Add(time.Duration((step-1)*22+p*2) * time.Millisecond)
@@ -501,5 +501,67 @@ func TestRSClosedForm1And2ErasureBitExactZeroAlloc(t *testing.T) {
 	// without -race, allocs is strictly 0.00.
 	if allocs > 2.5 {
 		t.Fatalf("2-erasure Cramer solver allocated %.2f allocs/op, want 0 (<=2.5 under -race sync.Pool drop)", allocs)
+	}
+}
+
+func TestFeedbackV264BitDeliveryBpsBackwardCompatible(t *testing.T) {
+	// 1. Rates < 34.36 Gbps must encode zero in bytes [36:40] (bit-identical to v1.5.0).
+	var wireLow [FeedbackSize]byte
+	mLow := feedbackMsg{sessionID: 0x11223344, windowMs: 100, deliveryBps: 125_000_000} // 1 Gbps
+	encodeFeedback(wireLow[:], mLow)
+	if !bytes.Equal(wireLow[36:40], []byte{0, 0, 0, 0}) {
+		t.Fatalf("rates < 34.36 Gbps must keep reserved bytes [36:40] zero for v1.5.0 compat, got %x", wireLow[36:40])
+	}
+	gotLow, ok := decodeFeedback(wireLow[:])
+	if !ok || gotLow.deliveryBps != mLow.deliveryBps {
+		t.Fatalf("1 Gbps feedback round-trip failed: ok=%v got=%d want=%d", ok, gotLow.deliveryBps, mLow.deliveryBps)
+	}
+
+	// 2. Rates > 34.36 Gbps (50 Gbps, 100 Gbps) preserve exact 64-bit deliveryBps via [36:40].
+	for _, bps := range []uint64{6_250_000_000, 12_500_000_000} {
+		var wireHi [FeedbackSize]byte
+		encodeFeedback(wireHi[:], feedbackMsg{sessionID: 0x55667788, windowMs: 100, deliveryBps: bps})
+		gotHi, ok := decodeFeedback(wireHi[:])
+		if !ok || gotHi.deliveryBps != bps {
+			t.Fatalf("64-bit deliveryBps round-trip failed: ok=%v got=%d want=%d", ok, gotHi.deliveryBps, bps)
+		}
+	}
+}
+
+func TestLowRateDeliveryBpsVisibleDownTo64Kbps(t *testing.T) {
+	// Simulate 65 Kbps (~8.1 KB/s): one 1220B packet every 150ms.
+	// Previously, 8 KiB / 160ms minimum returned DeliveryBps == 0 forever!
+	now := time.Now()
+	rp := newRXPeer(99, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9900}, true, now)
+	var lastDeliv uint64
+	for step := range 8 {
+		ts := now.Add(time.Duration(step) * 150 * time.Millisecond)
+		rp.loss.recordWireArrival(1220, ts)
+		rp.loss.rxTotal++
+		if fb := rp.maybeBuildFeedback(ts, true, nil); fb != nil && fb.deliveryBps > 0 {
+			lastDeliv = fb.deliveryBps
+		}
+	}
+	if lastDeliv < 6_000 || lastDeliv > 11_000 {
+		t.Fatalf("expected 65 Kbps link (~8133 B/s) deliveryBps in [6000..11000], got %d", lastDeliv)
+	}
+}
+
+func TestMTUScaledMediumThresholdAndNoStaticTierClipping(t *testing.T) {
+	c860 := Config{MaxPayload: 800, SmallThreshold: 256}.normalized()
+	c1280 := Config{MaxPayload: 1220, SmallThreshold: 256}.normalized()
+	c1500 := Config{MaxPayload: 1440, SmallThreshold: 256}.normalized()
+	if !(c860.mediumThreshold() < c1280.mediumThreshold() && c1280.mediumThreshold() < c1500.mediumThreshold()) {
+		t.Fatalf("expected mediumThreshold to scale with MTU: 800->%d 1220->%d 1440->%d",
+			c860.mediumThreshold(), c1280.mediumThreshold(), c1500.mediumThreshold())
+	}
+
+	ac := newAdaptiveController(Config{Mode: ModeAuto, Profile: ProfileBandwidth, MaxOverhead: 40}.normalized())
+	ac.mu.Lock()
+	ac.tier = TierMegaBulk
+	ac.storePackedLocked()
+	ac.mu.Unlock()
+	if got := ac.effectiveMaxOHPct(false); got != 40 {
+		t.Fatalf("expected continuous effectiveMaxOHPct == configured MaxOverhead (40), got %d (legacy static 12%% clip)", got)
 	}
 }

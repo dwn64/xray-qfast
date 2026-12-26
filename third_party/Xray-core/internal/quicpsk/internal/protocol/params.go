@@ -12,7 +12,7 @@ const DesiredSendBufferSize = (1 << 20) * 8 // 8 MB
 const InitialPacketSize = 1280
 
 // MaxCongestionWindowPackets is the maximum congestion window in packet.
-const MaxCongestionWindowPackets = 20000
+const MaxCongestionWindowPackets = 200000
 
 // MaxUndecryptablePackets limits the number of undecryptable packets that are queued in the connection.
 const MaxUndecryptablePackets = 32

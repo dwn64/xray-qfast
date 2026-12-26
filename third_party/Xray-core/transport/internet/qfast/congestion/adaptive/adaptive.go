@@ -32,8 +32,8 @@ const (
 	BiasZeroRetx  = 0.25
 	BiasBandwidth = 0.85
 
-	minWireBps            uint64 = 62_500
-	maxSafeWireBps        uint64 = 1_250_000_000
+	minWireBps            uint64 = 4_000           // 32 Kbps protocol sanity floor (supports 64-256 Kbps links)
+	maxSafeWireBps        uint64 = 125_000_000_000 // 1 Tbps arithmetic safety cap
 	ackFallbackStaleAfter        = 600 * time.Millisecond
 )
 
@@ -107,30 +107,30 @@ type flowState struct {
 	lossCompState
 	streakState
 
-	state                                         State
-	calibrated, hasRawQueue, lossCompSuppressed   bool
-	cruiseBps, lastDelivBps                       uint64
-	startupBestDeliv, prevStartupDel              uint64
-	delivEWMA, bwVarBps                           float64
-	owdJitterMs, extQueueFloorMs                  float64
-	preDrainDeliv, ewmaRandLoss                   float64
-	cruiseBaseLoss, probeGain                     float64
-	delivRing                                     [24]delivPoint
-	sentHist                                      [32]sentPoint
-	fbRateRing                                    [6]fbRatePoint
-	delivRingPos, sentHistPos, fbRatePos          int
-	activeFlowSamples                             int
-	qRecentCnt, qRecentPos                        int
-	mildTrimStreak                                int
-	collapseDur                                   time.Duration
-	probeSuccessStreak, probeFlatStreak           int
-	startupFlatCnt                                int
-	lastQueueMs, prevRawQueueMs, preDrainQueueMs  uint16
-	qRecent                                       [3]uint16
-	stateEnteredAt, lastSampleAt, drainCooldownAt time.Time
-	lastProbeAt, lastStartupStep, startupRaisedAt time.Time
-	lastActiveAt, lastLowQueueAt, lastDelivAt     time.Time
-	probeCooldown                                 time.Duration
+	state                                                       State
+	calibrated, hasRawQueue, lossCompSuppressed, unverifiedWarm bool
+	cruiseBps, lastDelivBps                                     uint64
+	startupBestDeliv, prevStartupDel                            uint64
+	delivEWMA, bwVarBps                                         float64
+	owdJitterMs, extQueueFloorMs                                float64
+	preDrainDeliv, ewmaRandLoss                                 float64
+	cruiseBaseLoss, probeGain                                   float64
+	delivRing                                                   [24]delivPoint
+	sentHist                                                    [32]sentPoint
+	fbRateRing                                                  [6]fbRatePoint
+	delivRingPos, sentHistPos, fbRatePos                        int
+	activeFlowSamples                                           int
+	qRecentCnt, qRecentPos                                      int
+	mildTrimStreak                                              int
+	collapseDur                                                 time.Duration
+	probeSuccessStreak, probeFlatStreak                         int
+	startupFlatCnt, startupCleanStreak                          int
+	lastQueueMs, prevRawQueueMs, preDrainQueueMs                uint16
+	qRecent                                                     [3]uint16
+	stateEnteredAt, lastSampleAt, drainCooldownAt               time.Time
+	lastProbeAt, lastStartupStep, startupRaisedAt               time.Time
+	lastActiveAt, lastLowQueueAt, lastDelivAt                   time.Time
+	probeCooldown                                               time.Duration
 }
 
 // Sender implements a delay-, delivery-, and FEC-aware adaptive congestion controller.
@@ -140,7 +140,7 @@ type Sender struct {
 	bias                                        float64
 	maxWireBps                                  uint64
 	ratioFn                                     func() uint64
-	maxColdUncal, maxColdCal                    congestion.ByteCount
+	initCwndPkts                                float64
 	baseCwndMult, stExcessMult, stMinExcessMult float64
 	stMaxQueueMs                                float64
 
@@ -186,8 +186,7 @@ func NewSenderWithBias(seedWireBps, maxWireBps uint64, isServer bool, bias float
 	}
 	s := &Sender{
 		isServer: isServer, mode: mode, bias: b, maxWireBps: maxWireBps, ratioFn: ratioFn,
-		maxColdUncal: congestion.ByteCount(lerp(96*1024, 160*1024, b)),
-		maxColdCal:   congestion.ByteCount(lerp(6*1024*1024, 12*1024*1024, b)),
+		initCwndPkts: lerp(64.0, 96.0, b),
 		baseCwndMult: lerp(2.05, 2.55, b), stExcessMult: lerp(0.75, 1.25, b),
 		stMinExcessMult: lerp(0.40, 0.72, b), stMaxQueueMs: lerp(80.0, 210.0, b),
 		flowState: flowState{lastSampleAt: now, lastLowQueueAt: now, owdJitterMs: 4.0},
@@ -197,7 +196,7 @@ func NewSenderWithBias(seedWireBps, maxWireBps uint64, isServer bool, bias float
 	s.applySeedLocked(seedWireBps, now, true)
 	s.pacer = common.NewPacer(s.effectivePayloadBps)
 	s.pacer.SetMinPacingDelay(500 * time.Microsecond)
-	s.pacer.SetMaxBurstBytes(48 * 1024)
+	s.pacer.SetBurstDuration(2*time.Millisecond, false)
 	return s
 }
 
@@ -231,15 +230,20 @@ func (s *Sender) InFastProbe() bool {
 	return st == StateStartup || st == StateProbeUp
 }
 
-func (s *Sender) coldStartBps() uint64 {
-	if s.isServer {
-		return uint64(s.lF(5_500_000, 8_500_000))
-	}
-	return uint64(s.lF(1_750_000, 2_750_000))
+func (s *Sender) initColdCwnd() congestion.ByteCount {
+	mds := max(congestion.ByteCount(s.maxDatagramSize.Load()), congestion.MinInitialPacketSize)
+	return congestion.ByteCount(math.Round(float64(mds) * s.initCwndPkts))
+}
+
+// initStartupWireBps derives a symmetric, MTU-scaled initial pacing rate from initColdCwnd
+// instead of hardcoding fixed client/server Mbps values; real capacity is discovered closed-loop.
+func (s *Sender) initStartupWireBps() uint64 {
+	paceSec := s.lF(0.048, 0.036)
+	return uint64(float64(s.initColdCwnd()) / paceSec)
 }
 
 func (s *Sender) warmProbeParamsLocked() (time.Duration, float64) {
-	if s.cruiseBps < s.coldStartBps() {
+	if s.unverifiedWarm {
 		return s.lD(300*time.Millisecond, 150*time.Millisecond), s.lF(1.28, 1.42)
 	}
 	return s.lD(550*time.Millisecond, 240*time.Millisecond), 0
@@ -248,7 +252,7 @@ func (s *Sender) warmProbeParamsLocked() (time.Duration, float64) {
 func (s *Sender) applySeedLocked(seedWireBps uint64, now time.Time, initial bool) {
 	s.probeGain = s.initProbeGain(0)
 	if seedWireBps > 0 {
-		s.cruiseBps, s.calibrated = s.capBps(s.lMul(seedWireBps, 0.95, 1.00)), true
+		s.cruiseBps, s.calibrated, s.unverifiedWarm = s.capBps(s.lMul(seedWireBps, 0.95, 1.00)), true, true
 		s.enterStateLocked(StateCruise, now)
 		warmCool, warmGain := s.warmProbeParamsLocked()
 		s.probeCooldown = warmCool
@@ -256,7 +260,7 @@ func (s *Sender) applySeedLocked(seedWireBps uint64, now time.Time, initial bool
 			s.probeGain = warmGain
 		}
 	} else {
-		s.cruiseBps, s.calibrated = s.capBps(s.coldStartBps()), false
+		s.cruiseBps, s.calibrated, s.unverifiedWarm = s.capBps(s.initStartupWireBps()), false, false
 		s.enterStateLocked(StateStartup, now)
 		if initial {
 			s.probeCooldown = s.baseProbeCool()
@@ -292,10 +296,17 @@ func (s *Sender) bwCVLocked() float64 {
 }
 
 func (s *Sender) queueThresholdsLocked(minRTT time.Duration) (qLow, qHigh, qSevere uint16) {
-	rttMs, j := clamp(float64(minRTT/time.Millisecond), 15, 600), clamp(s.owdJitterMs, 4.0, 65.0)
-	qLow = uint16(math.Round(clamp(s.lF(0.12, 0.25)*rttMs+0.70*j, s.lF(8, 16), s.lF(42, 72))))
-	qHigh = qLow + uint16(math.Round(max(2.5*j, clamp(s.lF(0.28, 0.74)*rttMs, s.lF(14, 34), s.lF(72, 165)))))
-	qSevere = qHigh + uint16(math.Round(max(4.0*j, clamp(s.lF(0.50, 0.90)*rttMs, s.lF(28, 60), s.lF(140, 225)))))
+	rttMs := clamp(float64(minRTT)/float64(time.Millisecond), 1.0, 2000.0)
+	j := clamp(s.owdJitterMs, 1.0, max(65.0, 0.25*rttMs))
+	qLowFloor := min(s.lF(8, 16), max(2.0, s.lF(0.20, 0.35)*rttMs))
+	qLowCeil := max(s.lF(42, 72), s.lF(0.12, 0.22)*rttMs)
+	qHighAddFloor := min(s.lF(14, 34), max(4.0, s.lF(0.45, 0.85)*rttMs))
+	qHighAddCeil := max(s.lF(72, 165), s.lF(0.28, 0.65)*rttMs)
+	qSevAddFloor := min(s.lF(28, 60), max(8.0, s.lF(0.80, 1.25)*rttMs))
+	qSevAddCeil := max(s.lF(140, 225), s.lF(0.45, 0.80)*rttMs)
+	qLow = uint16(math.Round(clamp(s.lF(0.12, 0.25)*rttMs+0.70*j, qLowFloor, qLowCeil)))
+	qHigh = qLow + uint16(math.Round(max(2.5*j, clamp(s.lF(0.28, 0.74)*rttMs, qHighAddFloor, qHighAddCeil))))
+	qSevere = qHigh + uint16(math.Round(max(4.0*j, clamp(s.lF(0.50, 0.90)*rttMs, qSevAddFloor, qSevAddCeil))))
 	return
 }
 
@@ -435,12 +446,16 @@ func (s *Sender) getCongestionWindow(recordStartupMin bool) congestion.ByteCount
 	inStartup := State(s.stateAtom.Load()) == StateStartup
 	rtt, minRTT, latest, hasRTT := s.readRTT()
 	if !hasRTT || rtt <= 0 {
-		maxCold := s.maxColdUncal
+		coldInit := s.initColdCwnd()
+		var cwnd congestion.ByteCount
 		if s.calibratedAtom.Load() {
-			maxCold = s.maxColdCal
+			// Warm seeded resume: size pre-RTT flight from seed rate * 100ms initial RTT
+			// without a low MiB ceiling that would starve high-BDP links.
+			const warmPreRTTCap = congestion.ByteCount(256 * 1024 * 1024)
+			cwnd = min(max(congestion.ByteCount(float64(s.effectivePayloadBps())*0.10), coldInit), warmPreRTTCap)
+		} else {
+			cwnd = coldInit
 		}
-		coldFloor := max(congestion.ByteCount(32768), 32*mds)
-		cwnd := min(max(congestion.ByteCount(float64(s.effectivePayloadBps())*0.20), coldFloor), maxCold)
 		if recordStartupMin && inStartup {
 			s.recordStartupCwndMin(cwnd)
 		}
@@ -461,15 +476,18 @@ func (s *Sender) getCongestionWindow(recordStartupMin bool) congestion.ByteCount
 			baseRTT := cwndRTT
 			pipeRTT := cwndRTT
 			if minRTT > 0 {
-				if rttMs := float64(minRTT) / float64(time.Millisecond); rttMs > 0 {
-					excessMult = min(excessMult, clamp(s.stMaxQueueMs/rttMs, s.stMinExcessMult, excessMult))
+				rttMs := float64(minRTT) / float64(time.Millisecond)
+				if rttMs > 0 {
+					effStMaxQ := min(s.stMaxQueueMs, max(12.0, rttMs*s.lF(0.85, 1.45)))
+					excessMult = min(excessMult, clamp(effStMaxQ/rttMs, s.stMinExcessMult, excessMult))
 				}
-				baseRTT = max(minRTT, min(cwndRTT, minRTT+15*time.Millisecond))
+				baseRTT = max(minRTT, min(cwndRTT, minRTT+min(15*time.Millisecond, max(2*time.Millisecond, minRTT/4))))
 				pipeRTT = baseRTT
-				// When forward queue is genuinely empty (<25ms OWD), keep enough base pipe flight
-				// for the unqueued RTT (reverse ACK delay / 5G jitter) while strictly bounding the
-				// excess probing margin to baseRTT * (excessMult + reorderBonus) so buffers never overflow.
-				if fwdQ := s.fwdQueueMsAtom.Load(); fwdQ != uint32(fec.OWDUnavailable) && fwdQ < 25 {
+				// When forward queue is genuinely empty, keep enough base pipe flight for the
+				// unqueued RTT (reverse ACK delay / 5G jitter) while strictly bounding the excess
+				// probing margin to baseRTT * (excessMult + reorderBonus).
+				qEmpty := max(uint32(5), min(uint32(25), uint32(rttMs*0.18)))
+				if fwdQ := s.fwdQueueMsAtom.Load(); fwdQ != uint32(fec.OWDUnavailable) && fwdQ < qEmpty {
 					qDur := time.Duration(fwdQ) * time.Millisecond
 					if cwndRTT > qDur {
 						unqueued := min(cwndRTT-qDur, max(minRTT*2, minRTT+200*time.Millisecond))
@@ -484,9 +502,13 @@ func (s *Sender) getCongestionWindow(recordStartupMin bool) congestion.ByteCount
 		cwnd = congestion.ByteCount(float64(cwndRate) * cwndRTT.Seconds() * cwndMult)
 	}
 	if inStartup && s.startupBestDelivAtom.Load() == 0 && !s.calibratedAtom.Load() &&
-		minRTT > 0 && latest > minRTT && latest-minRTT >= 25*time.Millisecond {
-		if fwdQ := s.fwdQueueMsAtom.Load(); fwdQ == uint32(fec.OWDUnavailable) || fwdQ >= 25 {
-			cwnd = min(cwnd, (s.maxColdUncal*3)/2)
+		minRTT > 0 && latest > minRTT {
+		rttMs := float64(minRTT) / float64(time.Millisecond)
+		qEmpty := max(uint32(5), min(uint32(25), uint32(rttMs*0.18)))
+		if latest-minRTT >= time.Duration(qEmpty)*time.Millisecond {
+			if fwdQ := s.fwdQueueMsAtom.Load(); fwdQ == uint32(fec.OWDUnavailable) || fwdQ >= qEmpty {
+				cwnd = min(cwnd, (s.initColdCwnd()*3)/2)
+			}
 		}
 	}
 	cwnd = max(cwnd, mds)
@@ -522,7 +544,7 @@ func (s *Sender) OnPacketAcked(_ congestion.PacketNumber, ackedBytes, _ congesti
 		return
 	}
 	dt := eventTime.Sub(s.ackWinAt)
-	if dt < 120*time.Millisecond || s.ackTotal < 12 {
+	if !((dt >= 120*time.Millisecond && s.ackTotal >= 12) || (dt >= 250*time.Millisecond && s.ackTotal >= 3)) {
 		return
 	}
 	now, ackBytes, ackLost, ackTotal := time.Now(), s.ackBytes, s.ackLost, s.ackTotal
@@ -530,8 +552,9 @@ func (s *Sender) OnPacketAcked(_ congestion.PacketNumber, ackedBytes, _ congesti
 	if lastFB := s.lastFBNs.Load(); lastFB > 0 && now.UnixNano()-lastFB < int64(ackFallbackStaleAfter) {
 		return
 	}
+	mds := uint64(max(s.maxDatagramSize.Load(), int64(congestion.MinInitialPacketSize)))
 	var deliv uint64
-	if ackBytes >= 12*1024 {
+	if ackBytes >= 2*mds {
 		deliv = uint64(float64((ackBytes*s.ratioMilli())/1000) / dt.Seconds())
 	}
 	var lossBps uint16
@@ -674,19 +697,21 @@ func (s *Sender) sampleMetricsLocked(
 		s.fbRatePos = (s.fbRatePos + 1) % len(s.fbRateRing)
 	}
 	if delivBps == 0 {
-		if fb.WindowMs >= 50 && fb.RxWireBytes >= 8*1024 {
+		mds := uint64(max(s.maxDatagramSize.Load(), int64(congestion.MinInitialPacketSize)))
+		minSingleBytes := max(uint64(2*mds), uint64(2048))
+		if fb.WindowMs >= 50 && (uint64(fb.RxWireBytes) >= minSingleBytes || (fb.WindowMs >= 80 && fb.RxTotal >= 2 && fb.RxWireBytes > 0)) {
 			delivBps = (uint64(fb.RxWireBytes) * 1000) / uint64(fb.WindowMs)
 		} else if fromFEC && fb.WindowMs > 0 {
-			// Synthesize sliding-window delivery rate across consecutive 20ms urgent feedbacks
-			// (e.g. from legacy peers that omit DeliveryBps on <35ms urgent windows).
+			// Synthesize sliding-window delivery rate across consecutive urgent/low-rate feedbacks
+			// (e.g. from legacy peers or ultra-weak links with sparse packet arrivals).
 			var sumMs, sumBytes uint64
 			for _, pt := range s.fbRateRing {
-				if pt.winMs > 0 && !pt.at.IsZero() && now.Sub(pt.at) <= 220*time.Millisecond {
+				if pt.winMs > 0 && !pt.at.IsZero() && now.Sub(pt.at) <= 600*time.Millisecond {
 					sumMs += uint64(pt.winMs)
 					sumBytes += uint64(pt.bytes)
 				}
 			}
-			if sumMs >= 40 && sumBytes >= 6*1024 {
+			if (sumMs >= 40 && sumBytes >= 6*1024) || (sumMs >= 120 && sumBytes >= minSingleBytes) {
 				delivBps = (sumBytes * 1000) / sumMs
 			}
 		}
@@ -710,8 +735,9 @@ func (s *Sender) sampleMetricsLocked(
 	queueMs := s.lastQueueMs
 	if hasQueue {
 		if s.hasRawQueue {
-			if diff := math.Abs(float64(rawQueueMs) - float64(s.prevRawQueueMs)); diff <= 180 {
-				s.owdJitterMs = clamp(ewmaDt(s.owdJitterMs, diff, 0.15, elapsed), 2.0, 65.0)
+			rttMsCap := clamp(float64(minRTT)/float64(time.Millisecond), 1.0, 2000.0)
+			if diff := math.Abs(float64(rawQueueMs) - float64(s.prevRawQueueMs)); diff <= max(180.0, 0.8*rttMsCap) {
+				s.owdJitterMs = clamp(ewmaDt(s.owdJitterMs, diff, 0.15, elapsed), 1.0, max(65.0, 0.25*rttMsCap))
 			}
 		}
 		s.prevRawQueueMs, s.hasRawQueue = rawQueueMs, true
@@ -738,7 +764,7 @@ func (s *Sender) sampleMetricsLocked(
 		s.lastLowQueueAt = now
 	}
 	elapsedMs := uint64(max(int64(elapsed/time.Millisecond), 15))
-	minActiveBytes := max(uint64(1200), min(uint64(6*1024), (curTarget*elapsedMs)/2000))
+	minActiveBytes := max(uint64(256), min(uint64(6*1024), (curTarget*elapsedMs)/2000))
 	effActiveTarget := curTarget
 	cwndMin := congestion.ByteCount(s.startupCwndMinAtom.Swap(0))
 	if s.state == StateStartup {
@@ -810,7 +836,7 @@ func (s *Sender) sampleMetricsLocked(
 	}
 
 	return fbContext{
-		now: now, elapsed: elapsed, minRTT: minRTT, rttMs: clamp(float64(minRTT/time.Millisecond), 15, 600),
+		now: now, elapsed: elapsed, minRTT: minRTT, rttMs: clamp(float64(minRTT)/float64(time.Millisecond), 1.0, 2000.0),
 		rawLoss: rawLoss, policerLossMin: s.lF(0.12, 0.19), initGain: s.initProbeGain(s.bwCVLocked()),
 		sentBps: sentBps, alignedSentBps: alignedSentBps, delivBps: delivBps,
 		curTarget: curTarget, anchor: s.deliveryAnchorLocked(now, delivBps),
@@ -825,7 +851,7 @@ func (s *Sender) handleIdleResumeLocked(now time.Time) {
 	if !wasIdle || s.state != StateCruise {
 		return
 	}
-	s.probeFlatStreak = 0
+	s.probeFlatStreak, s.unverifiedWarm = 0, true
 	warmCool, warmGain := s.warmProbeParamsLocked()
 	if warmGain > 0 {
 		s.probeGain = max(s.probeGain, warmGain)
@@ -958,7 +984,10 @@ func (s *Sender) stepStartupLocked(c *fbContext) uint64 {
 	if s.startupBestDeliv > 0 && (effDeliv >= (c.curTarget*65)/100 || queueRising || s.activeFlowSamples >= 2) {
 		s.startupBestDelivAtom.Store(s.startupBestDeliv)
 	}
-	gain := s.startupGain(false, !queueRising && c.rawLoss < 0.015 && c.curTarget < s.coldStartBps()/2)
+	if queueRising || c.rawLoss >= 0.015 {
+		s.startupCleanStreak = 0
+	}
+	gain := s.startupGain(false, !queueRising && c.rawLoss < 0.015 && s.startupCleanStreak >= 1)
 	if queueRising {
 		gain = s.lF(1.06, 1.16)
 	} else if c.rawLoss >= c.policerLossMin {
@@ -970,6 +999,9 @@ func (s *Sender) stepStartupLocked(c *fbContext) uint64 {
 		next := s.capBps(cand)
 		if next >= (c.curTarget*108)/100 || s.startupRaisedAt.IsZero() {
 			s.startupRaisedAt = c.now
+		}
+		if !queueRising && c.rawLoss < 0.015 {
+			s.startupCleanStreak = min(s.startupCleanStreak+1, 16)
 		}
 		s.startupFlatCnt, s.prevStartupDel, s.lastStartupStep = 0, c.delivBps, c.now
 		s.updateStartupCruiseLocked(effDeliv, next, c.rawLoss, kneeFrac)
@@ -997,7 +1029,7 @@ func (s *Sender) stepStartupLocked(c *fbContext) uint64 {
 			s.startupFlatCnt++
 		}
 		flatNeeded := s.lI(2, 3)
-		if s.isServer && (!c.hasQueue || c.effQueueMs < c.qHigh) {
+		if !c.hasQueue || c.effQueueMs < c.qHigh {
 			flatNeeded = s.lI(3, 4)
 		}
 		if !queueRising && c.rawLoss > 0.02 && c.rawLoss < 0.28 {
@@ -1031,8 +1063,9 @@ func (s *Sender) stepDrainLocked(c *fbContext) uint64 {
 	if refSent == 0 {
 		refSent = c.sentBps
 	}
+	extMinQ := min(uint16(65), max(uint16(12), c.qHigh))
 	extQueueHeld := c.hasQueue && elapsed >= max(minDrain+100*time.Millisecond, 260*time.Millisecond) &&
-		s.preDrainQueueMs >= 65 && float64(c.queueMs) >= float64(s.preDrainQueueMs)*0.82 &&
+		s.preDrainQueueMs >= extMinQ && float64(c.queueMs) >= float64(s.preDrainQueueMs)*0.82 &&
 		float64(c.rawQueueMs) >= float64(s.preDrainQueueMs)*0.80 && c.queueMs < c.qSevere+140 && c.rawLoss < 0.03 &&
 		refSent > 0 && c.delivBps > 0 && float64(c.delivBps) >= float64(refSent)*0.82 &&
 		float64(c.delivBps) <= float64(refSent)*1.12 && s.preDrainDeliv > 0 && s.delivEWMA >= s.preDrainDeliv*0.65
@@ -1041,7 +1074,8 @@ func (s *Sender) stepDrainLocked(c *fbContext) uint64 {
 		elapsed >= maxDrain || extQueueHeld || (elapsed >= minDrain && c.hasQueue && c.effQueueMs < c.qHigh)
 	if drained {
 		if extQueueHeld {
-			s.extQueueFloorMs, s.mildTrimStreak = clamp(max(s.extQueueFloorMs, float64(c.queueMs)*0.88), 0, 160), 0
+			extCap := max(160.0, float64(c.qSevere))
+			s.extQueueFloorMs, s.mildTrimStreak = clamp(max(s.extQueueFloorMs, float64(c.queueMs)*0.88), 0, extCap), 0
 		}
 		s.toCruiseLocked(c.now)
 		s.drainCooldownAt = c.now.Add(clamp(c.minRTT*2, 220*time.Millisecond, 520*time.Millisecond))
@@ -1079,7 +1113,7 @@ func (s *Sender) stepCruiseLocked(c *fbContext) uint64 {
 		highNeed := time.Duration(s.lI(3, 6)) * 100 * time.Millisecond
 		if c.anchor > 0 && s.highQDur >= highNeed {
 			s.mildTrimStreak++
-			if s.mildTrimStreak >= 2 && c.hasQueue && c.queueMs >= 65 && c.queueMs < c.qSevere && c.rawLoss < 0.03 {
+			if s.mildTrimStreak >= 2 && c.hasQueue && c.queueMs >= min(uint16(65), max(uint16(12), c.qHigh)) && c.queueMs < c.qSevere && c.rawLoss < 0.03 {
 				s.highQDur, s.mildTrimStreak = 0, 0
 				return s.drainNowLocked(c)
 			}
@@ -1165,7 +1199,7 @@ func (s *Sender) stepProbeUpLocked(c *fbContext) uint64 {
 	mildQFrac := s.lF(0.96, 0.99)
 
 	if grewDeliver && (!c.hasQueue || c.effQueueMs < c.qHigh) {
-		prevCruise := s.cruiseBps
+		wasUnverified := s.unverifiedWarm
 		s.setCruiseLocked(s.capBps(s.lMul(effBest, 0.985, 1.02)), c.rawLoss)
 		s.lossCompSuppressed, s.probeFlatStreak = false, 0
 		s.probeSuccessStreak++
@@ -1173,19 +1207,21 @@ func (s *Sender) stepProbeUpLocked(c *fbContext) uint64 {
 		s.probeCooldown = s.adaptiveProbeCoolLocked(true, false)
 
 		roomAbove, lowQ := s.maxWireBps == 0 || effBest < (s.maxWireBps*92)/100, !c.hasQueue || c.effQueueMs <= c.qLow
-		escalate := s.probeSuccessStreak >= 2 || prevCruise < s.coldStartBps() ||
+		escalate := s.probeSuccessStreak >= 2 || wasUnverified ||
 			(s.bias >= 0.5 && effBest >= (probeTarget*92)/100 && (!c.hasQueue || c.effQueueMs <= c.qLow/2))
 		if roomAbove && lowQ && c.rawLoss < 0.10 && effBest >= (probeTarget*86)/100 && escalate {
-			s.probeGain, s.startupFlatCnt = c.initGain, 0
+			s.probeGain, s.startupFlatCnt, s.startupCleanStreak, s.unverifiedWarm = c.initGain, 0, 1, false
 			s.startupBestDeliv, s.prevStartupDel = effBest, c.delivBps
 			s.startupRaisedAt, s.lastStartupStep = c.now, c.now
 			s.startupBestDelivAtom.Store(effBest)
 			s.enterStateLocked(StateStartup, c.now)
-			return s.scaleBps(effBest, s.startupGain(true, prevCruise < s.coldStartBps()/2))
+			return s.scaleBps(effBest, s.startupGain(true, wasUnverified))
 		}
+		s.unverifiedWarm = false
 		s.toCruiseLocked(c.now)
 		return s.cruiseBps
 	}
+	s.unverifiedWarm = false
 	if grewDeliver && c.hasQueue && c.effQueueMs >= c.qHigh && c.effQueueMs < c.qSevere {
 		s.setCruiseLocked(s.scaleBps(effBest, mildQFrac), c.rawLoss)
 		s.probeSuccessStreak, s.probeFlatStreak, s.probeGain, s.probeCooldown = 0, 0, c.initGain, s.baseProbeCool()
@@ -1214,9 +1250,9 @@ func (s *Sender) stepProbeUpLocked(c *fbContext) uint64 {
 	return s.cruiseBps
 }
 
-var startupGainTbl = [2][7]float64{
-	{1.95, 2.50, 2.15, 2.75, 1.22, 2.65, 3.00},
-	{1.75, 2.25, 1.90, 2.45, 1.25, 2.50, 2.90},
+var startupGainTbl = [2][5]float64{
+	{2.15, 2.75, 1.22, 2.65, 3.00},
+	{1.90, 2.45, 1.25, 2.50, 2.90},
 }
 
 func (s *Sender) startupGain(resume, boost bool) float64 {
@@ -1225,30 +1261,23 @@ func (s *Sender) startupGain(resume, boost bool) float64 {
 		row = &startupGainTbl[1]
 	}
 	g := s.lF(row[0], row[1])
-	if s.isServer {
-		g = s.lF(row[2], row[3])
-	}
 	if boost {
-		return min(g*row[4], s.lF(row[5], row[6]))
+		return min(g*row[2], s.lF(row[3], row[4]))
 	}
 	return g
 }
 
-func (s *Sender) updatePacerBurstLocked(wireBps uint64) {
+func (s *Sender) updatePacerBurstLocked(_ uint64) {
 	if s.pacer == nil {
 		return
 	}
-	mds := max(congestion.ByteCount(s.maxDatagramSize.Load()), congestion.InitialPacketSize)
-	payBps := s.wireToPayloadBps(wireBps)
 	if s.policerDur > 0 {
-		// Under shallow token-bucket policers, cap pacing bursts to ~1ms of payload rate (min 2*MDS)
-		// to prevent back-half tail drops in sendmmsg/GSO batches.
-		capB := min(max(payBps/1000, 2*mds), congestion.ByteCount(20*1024))
-		s.pacer.SetDynamicBurstCap(capB, true)
+		// Under shallow token-bucket policers, bound bursts by time (~1ms of line rate, 2*MDS floor)
+		// instead of a fixed byte cap so high-speed policers (e.g. 500M-10G) are never throttled.
+		s.pacer.SetBurstDuration(1*time.Millisecond, true)
 		return
 	}
-	capB := min(max((payBps*2)/1000, 4*mds), congestion.ByteCount(48*1024))
-	s.pacer.SetDynamicBurstCap(capB, false)
+	s.pacer.SetBurstDuration(2*time.Millisecond, false)
 }
 
 func (s *Sender) finishLocked(nextTarget uint64) {

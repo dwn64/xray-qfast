@@ -18,13 +18,6 @@ const (
 	tierMediumMinBytes     = 256 * 1024
 )
 
-var profileTierMaxOH = map[string][4]int{
-	ProfileBandwidth: {40, 25, 15, 12},
-	ProfileZeroRetx:  {100, 60, 40, 35},
-	ProfileExtreme:   {100, 100, 65, 55},
-	ProfileBalanced:  {100, 100, 100, 100},
-}
-
 // adaptiveController continuously solves for (D, P, smallP) from physical loss, burstiness,
 // PPS, and RTT/OWD congestion signals, packing hot-path parameters into a single atomic uint64.
 type adaptiveController struct {
@@ -95,7 +88,7 @@ func (ac *adaptiveController) solveDPLocked(srtt time.Duration, fixedD int) (int
 	allowIL := false
 	var tailFlushRatio float64
 	if fixedD > 0 {
-		pps = 60
+		pps = clampVal(ac.ewmaPPS*0.25, 20.0, 120.0)
 	} else {
 		txB, lrB = ac.txBytesSinceIdle.Load(), ac.linkRateBps.Load()
 		allowIL = ac.cfg.Mode == ModeAuto
@@ -109,7 +102,8 @@ func (ac *adaptiveController) solveDPLocked(srtt time.Duration, fixedD int) (int
 		bias: tendencyBiasForProfile(ac.cfg.Profile), ewmaPPS: pps, txBytesSinceIdle: txB, linkRateBps: lrB,
 		srtt: srtt, ewmaPhysLoss: ac.ewmaPhysLoss, longPhysRx: ac.longPhysRx, longPhysLost: ac.longPhysLost,
 		meanBurst: max(1.0, ac.meanBurst), owdExcessFrac: ac.owdExcessFrac, tailFlushRatio: tailFlushRatio,
-		explicitMaxOH: ac.capOH(), allowInterleave: allowIL, maxOHPct: ac.cfg.MaxOverhead, fixedD: fixedD,
+		explicitMaxOH: ac.capOH(), allowInterleave: allowIL, maxOHPct: ac.cfg.MaxOverhead,
+		fixedD: fixedD, maxPayload: ac.cfg.MaxPayload,
 	})
 	return d, p, il
 }
@@ -136,7 +130,9 @@ func (ac *adaptiveController) currentTier() int          { return int((ac.packed
 func (ac *adaptiveController) ratioMilliFast() uint64    { return max(ac.packed.Load()>>42, uint64(1000)) }
 func (ac *adaptiveController) setLinkRateBps(bps uint64) { ac.linkRateBps.Store(bps) }
 func (ac *adaptiveController) isCongested() bool         { return ac.congestedFlag.Load() }
-func (ac *adaptiveController) interleaveDepth() int      { return clampInt(int(ac.interleaveAtom.Load()), 1, maxInterleave) }
+func (ac *adaptiveController) interleaveDepth() int {
+	return clampInt(int(ac.interleaveAtom.Load()), 1, maxInterleave)
+}
 
 func (ac *adaptiveController) smallParity() (int, int) {
 	v := ac.packed.Load()
@@ -223,7 +219,8 @@ func (ac *adaptiveController) maybePromoteTX(now time.Time) (int, int, int, time
 		if srtt <= 0 {
 			srtt = 120 * time.Millisecond
 		}
-		minBytes = min(max(uint64(float64(rate)*srtt.Seconds())/12, uint64(64*1024)), minBytes)
+		floorBytes := uint64(max(ac.cfg.MaxPayload, MaxPayloadSize/2) * 8)
+		minBytes = min(max(uint64(float64(rate)*srtt.Seconds())/12, floorBytes), minBytes)
 	}
 	nowNs, prevNs := now.UnixNano(), ac.lastTXCheckNs.Load()
 	if ac.txBytesSinceIdle.Load() < minBytes ||
@@ -300,19 +297,11 @@ func (ac *adaptiveController) onIdleResume(now time.Time) (int, int, uint64, boo
 	return ac.recomputeContinuousLocked(srtt, now, false, 0, true)
 }
 
-func (ac *adaptiveController) effectiveMaxOHPct(isSmall bool) int {
+func (ac *adaptiveController) effectiveMaxOHPct(_ bool) int {
 	if ac.cfg.Mode == ModeFixed {
 		return 100
 	}
-	tier := ac.currentTier()
-	if isSmall {
-		tier = TierSmall
-	}
-	caps, ok := profileTierMaxOH[ac.cfg.Profile]
-	if !ok {
-		caps = profileTierMaxOH[ProfileZeroRetx]
-	}
-	return min(ac.cfg.MaxOverhead, caps[clampInt(tier, 0, 3)])
+	return ac.cfg.MaxOverhead
 }
 
 func (ac *adaptiveController) sampleRTTStats() (time.Duration, time.Duration, time.Duration) {
@@ -368,7 +357,11 @@ func (ac *adaptiveController) onFeedback(fb feedbackMsg, now time.Time) (int, in
 		// hardcoded 180ms raw OWD cutoff that would bypass extQueueFloorMs.
 		congested = ccQueueExcess >= 0.72 && (rawLoss >= 0.01 || fb.unrecovered > 0)
 	} else {
-		congested = fb.owdDeltaMs != OWDUnavailable && fb.owdDeltaMs >= 180 && (rawLoss >= 0.01 || fb.unrecovered > 0)
+		owdCut := uint16(180)
+		if minRTT > 0 {
+			owdCut = uint16(clampVal(int(math.Round(float64(minRTT/time.Millisecond)*1.2)), 40, 240))
+		}
+		congested = fb.owdDeltaMs != OWDUnavailable && fb.owdDeltaMs >= owdCut && (rawLoss >= 0.01 || fb.unrecovered > 0)
 	}
 	if !congested && (!hasCCQueue || ccQueueExcess >= 0.35) && minRTT > 0 && srtt > minRTT {
 		r := float64(srtt) / float64(minRTT)

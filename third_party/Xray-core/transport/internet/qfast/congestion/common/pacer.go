@@ -14,17 +14,20 @@ const (
 	minBurstPackets               = 2
 	maxBurstPackets               = 10
 	maxBurstPacingDelayMultiplier = 2
+	lowRateBurstTargetDelay       = 6 * time.Millisecond
+	maxObservedWakeup             = 6 * time.Millisecond
+	maxPacingWakeupSample         = 10 * time.Millisecond
 	nsPerSecond                   = 1_000_000_000
-	lowRateBurstRampBps           = 3_200_000 // ~25 Mbps: full 10-pkt floor above this rate
 )
 
 // Pacer implements a token-bucket packet pacer driven by a dynamic bandwidth callback.
 type Pacer struct {
 	budgetAtLastSent, maxDatagramSize congestion.ByteCount
-	maxBurstCap                       atomic.Int64
+	maxBurstCap, maxBurstDurNs        atomic.Int64
 	tightBurstCap                     atomic.Bool
 	minPacingDelay                    time.Duration
-	lastSentTime                      monotime.Time
+	lastSentTime, lastScheduledWake   monotime.Time
+	wakeupEWMA                        time.Duration
 	getBandwidth                      func() congestion.ByteCount
 }
 
@@ -45,7 +48,7 @@ func (p *Pacer) SetMinPacingDelay(d time.Duration) {
 	}
 }
 
-// SetMaxBurstBytes caps the token-bucket burst size (0 disables the cap) to limit shallow-policer microbursts.
+// SetMaxBurstBytes caps the token-bucket burst size (0 disables the fixed byte cap).
 func (p *Pacer) SetMaxBurstBytes(capBytes congestion.ByteCount) {
 	if capBytes >= 0 {
 		p.maxBurstCap.Store(int64(capBytes))
@@ -53,11 +56,21 @@ func (p *Pacer) SetMaxBurstBytes(capBytes congestion.ByteCount) {
 	}
 }
 
-// SetDynamicBurstCap atomically updates maxBurstCap and optionally lowers the packet-floor to 2*MDS
-// when smoothing microbursts across shallow token-bucket policers.
+// SetDynamicBurstCap atomically updates maxBurstCap and optionally lowers the packet-floor to 2*MDS.
 func (p *Pacer) SetDynamicBurstCap(capBytes congestion.ByteCount, tightFloor bool) {
 	if capBytes >= 0 {
 		p.maxBurstCap.Store(int64(capBytes))
+		p.tightBurstCap.Store(tightFloor)
+	}
+}
+
+// SetBurstDuration configures a rate-proportional burst window (bw * d) without imposing a
+// fixed byte ceiling, scaling smoothly across 64 Kbps to 100 Gbps+ links. When tightFloor is
+// true, the minimum packet floor drops to 2*MDS to smooth shallow token-bucket policers.
+func (p *Pacer) SetBurstDuration(d time.Duration, tightFloor bool) {
+	if d >= 0 {
+		p.maxBurstDurNs.Store(int64(d))
+		p.maxBurstCap.Store(0)
 		p.tightBurstCap.Store(tightFloor)
 	}
 }
@@ -84,12 +97,30 @@ func (p *Pacer) pacingDelay() time.Duration {
 	return congestion.MinPacingDelay
 }
 
-func (p *Pacer) maxBurstSize(bw congestion.ByteCount) congestion.ByteCount {
-	burstNs := uint64((maxBurstPacingDelayMultiplier * p.pacingDelay()).Nanoseconds())
+func (p *Pacer) effectiveBurstDuration(wakeHint time.Duration) time.Duration {
+	dur := maxBurstPacingDelayMultiplier * p.pacingDelay()
+	if dNs := p.maxBurstDurNs.Load(); dNs > 0 {
+		dur = time.Duration(dNs)
+	}
+	if wake := max(p.wakeupEWMA, wakeHint); wake > 0 {
+		// Automatically absorb OS timer coarseness (e.g. 1-2ms Windows/Android wakeups)
+		// so pacing never silently discards bandwidth tokens between wakeups.
+		wakeDur := min(wake+wake/4, maxObservedWakeup)
+		dur = max(dur, wakeDur)
+	}
+	return dur
+}
+
+func (p *Pacer) maxBurstSize(bw congestion.ByteCount, wakeHint time.Duration) congestion.ByteCount {
+	burstNs := uint64(p.effectiveBurstDuration(wakeHint).Nanoseconds())
 	pktCount := congestion.ByteCount(maxBurstPackets)
-	if bw > 0 && bw < lowRateBurstRampBps {
-		// Rate-adaptive low-bandwidth burst floor (2..10 pkts) avoids 20ms+ bursts on weak 1-10 Mbps links.
-		pktCount = min(max(congestion.ByteCount(bw/400_000)+minBurstPackets, minBurstPackets), maxBurstPackets)
+	if p.tightBurstCap.Load() {
+		pktCount = minBurstPackets
+	} else if bw > 0 && p.maxDatagramSize > 0 {
+		// Time-proportional packet floor (<= 6ms serialization, clamped [2..10] pkts):
+		// avoids fixed Mbps cutoffs while preventing long burst delays on weak links.
+		targetBytes := scaleTimeBandwidth(bw, uint64(lowRateBurstTargetDelay.Nanoseconds()))
+		pktCount = min(max(targetBytes/p.maxDatagramSize, minBurstPackets), maxBurstPackets)
 	}
 	var pktBurst congestion.ByteCount
 	if p.maxDatagramSize > 0 {
@@ -112,6 +143,20 @@ func (p *Pacer) maxBurstSize(bw congestion.ByteCount) congestion.ByteCount {
 
 // SentPacket deducts size bytes from the pacing budget at sendTime.
 func (p *Pacer) SentPacket(sendTime monotime.Time, size congestion.ByteCount) {
+	if !p.lastScheduledWake.IsZero() {
+		if !p.lastSentTime.IsZero() && sendTime.After(p.lastScheduledWake) {
+			actual := sendTime.Sub(p.lastSentTime)
+			if actual >= p.pacingDelay() && actual <= maxPacingWakeupSample {
+				sample := min(actual, maxObservedWakeup)
+				if p.wakeupEWMA == 0 {
+					p.wakeupEWMA = sample
+				} else {
+					p.wakeupEWMA = (p.wakeupEWMA*7 + sample) / 8
+				}
+			}
+		}
+		p.lastScheduledWake = 0
+	}
 	budget := p.Budget(sendTime)
 	if size <= 0 {
 		p.budgetAtLastSent = budget
@@ -128,7 +173,13 @@ func (p *Pacer) SentPacket(sendTime monotime.Time, size congestion.ByteCount) {
 // Budget returns the currently available burst bytes at now.
 func (p *Pacer) Budget(now monotime.Time) congestion.ByteCount {
 	bw := p.getBandwidth()
-	maxBurst := p.maxBurstSize(bw)
+	var wakeHint time.Duration
+	if !p.lastScheduledWake.IsZero() && !p.lastSentTime.IsZero() && now.After(p.lastScheduledWake) {
+		if actual := now.Sub(p.lastSentTime); actual <= maxPacingWakeupSample {
+			wakeHint = min(actual, maxObservedWakeup)
+		}
+	}
+	maxBurst := p.maxBurstSize(bw, wakeHint)
 	if p.lastSentTime.IsZero() {
 		return maxBurst
 	}
@@ -169,7 +220,9 @@ func (p *Pacer) TimeUntilSend() monotime.Time {
 	if p.lastSentTime > 0 && int64(delay) > math.MaxInt64-int64(p.lastSentTime) {
 		return monotime.Time(math.MaxInt64)
 	}
-	return p.lastSentTime.Add(delay)
+	wake := p.lastSentTime.Add(delay)
+	p.lastScheduledWake = wake
+	return wake
 }
 
 // SetMaxDatagramSize updates the maximum datagram size used for burst sizing.

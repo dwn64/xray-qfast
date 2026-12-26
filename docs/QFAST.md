@@ -58,7 +58,7 @@ resetToken   = HKDF-Expand(prk, "qfast-rst-v1", 16)
   - 服务端**不发**前置 `TCPResponse` 状态头，直连目标后直接双向转发（连接失败直接 `ResetStream` / `Close`），节省字节与延迟。
 - **UDP 数据报（QUIC Datagram）**：
   - `[sessionID 4B][pktID 2B][fragID 1B][fragCount 1B][addrType 1B][addr...][port 2B BE][payload...]`
-  - 接收端采用 **16 槽位按 `pktID` 索引的重组器**，避免乱序丢帧。
+  - 接收端采用 **64 槽位按 `pktID` 索引的重组器**，避免高并发大包乱序丢帧。
 
 ---
 
@@ -86,13 +86,14 @@ Bytes 8..11: GroupID (uint32 BE; Type=3 时为单调递增 32-bit 序号)
 [Header 4B][SessionID 4B][rawLossBps uint16][maxBurst uint8][flags uint8]
 [rxTotal uint16][lostTotal uint16][recovered uint16][unrecovered uint16]
 [rxWireBytes uint32][deliveryBps uint32][reorderPkts uint16][reorderAgeMs uint16]
-[owdDeltaMs uint16][lossRuns uint16][reserved 4B]
+[owdDeltaMs uint16][lossRuns uint16][deliveryBpsHi uint32]
 ```
+> `deliveryBpsHi` 复用原 4B 保留字段承载 64-bit 交付速率高 32 位：低于 `34.36 Gbps` 时恒为 `0`（与旧版逐字节兼容），新端之间无缝支持 `>34 Gbps` 至 `100 Gbps+` 闭环测速。
 
 ### 3.2 四大核心协同机制
 
 1. **三档尺寸分桶 + 零等待原包直发 + 块交错抗突发 + 超时结算 + 首包双发**
-   - `ModeAuto` 下启用三档分桶（小包桶 `<= 256B`、中包桶 `257..680B`、大包桶 `> 680B`），杜绝小 ACK 或中等包与满 MTU 大包混桶引起的 `maxLen` 校验膨胀（`ModeFixed` 保持双桶确定性分组）。
+   - `ModeAuto` 下启用三档分桶（小包桶 `<= smallThreshold`、中包桶按当前 MTU 载荷 `56%` 动态定界、大包桶为满载荷包），杜绝小 ACK 或中等包与满 MTU 大包混桶引起的 `maxLen` 校验膨胀（`ModeFixed` 保持双桶确定性分组）。
    - 当实测突发长度 `meanBurst >= 1.6` 且高 PPS 满足低延迟约束时，发送端大包桶自动启用 `2` 或 `4` 路并行块交错（Block Interleaving，零线协议变更），将连续突发丢包均摊到多个独立 FEC 分组。
    - 原包收到即刻 `WriteTo`（0ms 等待）；满 `D` 或触发 `flushMs`（默认 `8ms`）时以 `actualD` 结算生成校验包。
    - **极速编码快路径 & 批量收发**：`D == 1` 直接拷贝（零矩阵运算）；`P == 1` 纯 XOR（接收端就地复用校验缓冲零分配）；`P >= 2` 复用无锁 `atomic.Pointer` 缓存的 `[33][33]rsEntry`（含预提取生成子矩阵）+ `WritePacketGSO` 锁外零池化延迟分片折叠（`P <= 3` 通过单栈缓冲流式 `EncodeIdx` 免分片池拷贝，接收端 `1/2` 包丢包走闭合 $\text{GF}(2^8)$ Cramer 法则零堆分配恢复并配合每对端热分片缓存），接收端采用 per-`rxPeer` 细粒度锁将 RS 解码移出全局 `rxMu`，并用单调环指针 `unsettledOff` 将未结算组扫描降至均摊 $O(1)$。Linux（含 Android）下启用 `recvmmsg`（32 包批量收）；零丢包（`P == 0` / `mode=off`）启用 `UDP_SEGMENT` GSO 单次系统调用发送，开启 FEC 丢包保护（`P > 0`）时切换 **`sendmmsg`（`WriteBatch`）** 独立 `sk_buff` 批量发送，并将周期性 OWD 时间戳探针（`Startup`/`ProbeUp` 探测期自动加密至 `25ms`，巡航期 `100ms`）同批附着在 `sendmmsg` 尾部，避免独立小包在 `fq_codel`/`CAKE` 中插队失真。
@@ -105,19 +106,19 @@ Bytes 8..11: GroupID (uint32 BE; Type=3 时为单调递增 32-bit 序号)
      - **`bandwidth`（`bias = 0.85`）**：尽可能拉满可用带宽，仅在边际有效吞吐划算时注入少量冗余。
    - **实时求解模型（`fec/dynamic.go`）**：
      - **同窗物理丢包与拥塞丢包分离**：反馈处理严格先更新 CC 再求解 FEC，使 `QueueExcessFrac()` 与当前窗口完全同步，并直接信任 CC 扣除外部共享队列底噪后的拥塞度（避免硬编码原始 OWD 门限绕过 `extQueueFloorMs`）。
-     - **贝叶斯物理丢包后验 + 精确线序 Markov MLE + 单次 `(I, D, P)` 联合零分配 DP**：接收端优先以抗交错打散的物理线序 `dataSeq` 统计精确丢包段数 `lossRuns`（兼容旧端 `maxBurst` 退回），并将 `120ms` 交付速率采样环与 `20ms` 紧急丢包重置解耦；发送端按 $\hat{\mu}_B = \text{lostTotal} / \text{lossRuns}$ 无偏估计平均突发长度，单次栈上 Gilbert-Elliott DP 跨可行交错步长 $I \in \{1, 2, 4\}$ 代入子抽样特征值衰减 $\rho^I$ 联合优化 $(I, D, P)$ 最大化 $U(I, D, P) = \ln(\text{eff}) - \lambda \cdot E_{\text{retx}} - \text{delayPen}$，消除交错与校验双重冗余及小 `D` 量化悬崖；持续干净大流自然衰减至 **`P = 0`（0% 冗余 + `UDP_SEGMENT` GSO）**；小包桶（`≤256B`）复用同一求解器（`pps = 60, D ≤ 6`）。
+     - **贝叶斯物理丢包后验 + 精确线序 Markov MLE + 单次 `(I, D, P)` 联合零分配 DP**：接收端优先以抗交错打散的物理线序 `dataSeq` 统计精确丢包段数 `lossRuns`（兼容旧端 `maxBurst` 退回），并将 `160ms`（高速快窗）/`800ms`（极弱网长窗，覆盖低至 `64 Kbps` 链路）双尺度交付速率采样环与 `20ms` 紧急丢包重置解耦；发送端按 $\hat{\mu}_B = \text{lostTotal} / \text{lossRuns}$ 无偏估计平均突发长度，单次栈上 Gilbert-Elliott DP 以无量纲 BDP 包数与刷新周期上界替代固定 PPS/档位硬截断，跨可行交错步长 $I \in \{1, 2, 4\}$ 代入子抽样特征值衰减 $\rho^I$ 联合优化 $(I, D, P)$ 最大化 $U(I, D, P) = \ln(\text{eff}) - \lambda \cdot E_{\text{retx}} - \text{delayPen}$，消除交错与校验双重冗余及小 `D` 量化悬崖；持续干净大流自然衰减至 **`P = 0`（0% 冗余 + `UDP_SEGMENT` GSO）**；小包桶（`≤256B`）复用同一求解器（动态跟随流速、`D ≤ 6`）。
      - **RTT 比例动态结算间隔**：`flushMs = 0` 时连续计算 `clamp(srtt · lerp(0.045, 0.065, bias), 3ms, 12ms)`。
    - **旧版静态 profile（仅高级配置兼容保留）**：`balanced`（别名 `eco`，默认上限 `50%`）、`extreme`（全档位强保护）、`fixed`（`D:P`）与 `off`。
-   - **接收端隔离与安全**：服务端按 peer 彻底隔离 RTT 采样、乱序阈值、`RawLossBps`、`txPeer` / `rxPeer` 细粒度锁与 $O(1)$ 抽样 LRU 淘汰（支持 NAT 端口重绑定原地迁移）；未认证 RX 状态受独立配额限制（默认 `2 MiB`，通过 PSK AEAD 后晋升至 `64 MiB`）；多用户 0-RTT PSK 探测通过 `ConnID` 盲化 4B AES 标签前置 `~2ns/user` 定位（回退路径共享同包 `cid` HMAC midstate + Header Protection 保留位 75% 剪枝）+ 按源网段 `/24`（IPv6 `/48`）独立令牌桶抗扫描隔离 + $O(1)$ 哈希索引 MRU；`quicpsk` 在 `pskMode` 下启用连续包号（关闭随机跳号）与自适应 `ACK` 聚合频率（`2..16` 包动态合并，`6ms` 上界）；Stateless Reset 绕过 FEC 包装并令牌桶限速。
+   - **接收端隔离与安全**：服务端按 peer 彻底隔离 RTT 采样、乱序阈值、`RawLossBps`、`txPeer` / `rxPeer` 细粒度锁与 $O(1)$ 抽样 LRU 淘汰（支持 NAT 端口重绑定原地迁移）；未认证 RX 状态受独立配额限制（默认 `2 MiB`，通过 PSK AEAD 后晋升至按需池化配额：客户端 `64 MiB` / 服务端 `256 MiB`）；多用户 0-RTT PSK 探测通过 `ConnID` 盲化 4B AES 标签前置 `~2ns/user` 定位（回退路径共享同包 `cid` HMAC midstate + Header Protection 保留位 75% 剪枝）+ 按源网段 `/24`（IPv6 `/48`）独立令牌桶抗扫描隔离 + $O(1)$ 哈希索引 MRU；`quicpsk` 在 `pskMode` 下启用连续包号（关闭随机跳号）与自适应 `ACK` 聚合频率（`2..16` 包动态合并，`6ms` 上界）；Stateless Reset 绕过 FEC 包装并令牌桶限速。
 
 3. **交错单次 `sendmmsg` 与动态 QUIC 包/时间双维度乱序容忍**
    - `P > 0` 时 `WritePacketGSO`（批缓冲 `48 KiB`）通过 scatter-gather `sendmmsg` 在每个满组后立刻交错插入校验片（零中间拷贝，`P == 1` 走零 `shardPool` 单缓冲 XOR）；实时结合块交错深度与 `ReorderPkts`/`ReorderAgeMs` 设置 QUIC 包乱序阈值与时间乱序偏移（BBR `pktRing` 保留窗口同步动态放宽，且即便 `P == 0`，QUIC `sentPacketHandler` 也会根据已验证虚假丢包自适应放宽 `adaptiveReorderPkt` 与 `adaptiveReorderTime`）。
 
 4. **彻底无状态化：闭环连续动态 Brutal、硬性外层 IP MTU 与动态 BDP 窗口**
    - **彻底无状态设计**：不分配/不使用 `deviceId`，不落盘或内存缓存任何客户端配置或历史链路状态；每次建连仅依赖 0-RTT 首包携带的 20 字节控制帧与实时反馈闭环。
-   - **连续动态 Brutal（默认 `auto` / `auto-bandwidth`）**：单一控制器由连续权重 `bias`（`0.25` / `0.85`）与实测信道量驱动（无静态参数表）：接收端 OWD 追踪内置有界线性时钟频偏（`<= 500 ppm` OLS）补偿且发送端跳过对已滤波 OWD 的二次中值以削减相位滞后，所有 EWMA、短窗紧急反馈交付速率合成与拥塞 streak 均按连续时间/RTT 归一化（抵御 20ms 紧急反馈引发的漂移与 Policer 盲区），并维护 RTT 对齐的 `sentBps` 历史环以消除 1-RTT 发送/交付相移；Startup 遇到 `effQueueMs >= qHigh` 立即回撤至交付速率避免二次过冲，超过 20s 未见低队列时触发一次轻量诊断 Drain 防 OWD 基线漂移；Pacer 采用速率自适应低速突发下限（`2..10` 包）、`500µs` 细粒度 pacing 与按速率/Policer 状态动态收缩的 `maxBurstCap`（`2*MDS..48 KiB`）抑制浅队列 Policer 微突发；同时保留 `extQueueFloorMs` 外部共享队列识别、带时间窗交付增量自校验的物理丢包补偿及乱序 `cwndMultiplier` 放大。
+   - **连续动态 Brutal（默认 `auto` / `auto-bandwidth`）**：单一控制器由连续权重 `bias`（`0.25` / `0.85`）与实测信道量驱动（无静态参数表与绝对带宽硬编码，全尺度连续覆盖 `32 Kbps` 极弱网至 `100 Gbps+`、客户端/服务端对称冷启动与 `1ms` 机房至 `2000ms` 卫星 RTT）：接收端 OWD 追踪内置有界线性时钟频偏（`<= 500 ppm` OLS）补偿且发送端跳过对已滤波 OWD 的二次中值以削减相位滞后，所有 EWMA、短窗紧急反馈交付速率合成与拥塞 streak 均按连续时间/RTT 归一化（抵御 20ms 紧急反馈引发的漂移与 Policer 盲区），并维护 RTT 对齐的 `sentBps` 历史环以消除 1-RTT 发送/交付相移；Startup 遇到 `effQueueMs >= qHigh` 立即回撤至交付速率避免二次过冲，超过 20s 未见低队列时触发一次轻量诊断 Drain 防 OWD 基线漂移；Pacer 采用按时间自定标的突发窗（常规 `2ms`、Policer 下 `1ms` + `2*MDS` 紧缩下限，取消固定字节上限）与 `500µs` 细粒度 pacing，并自动吸收 OS 定时器唤醒抖动（如 Windows/Android 1~2ms 粒度），彻底消除微突发字节硬顶导致的吞吐锁死；同时保留 `extQueueFloorMs` 外部共享队列识别、带时间窗交付增量自校验的物理丢包补偿及乱序 `cwndMultiplier` 放大。
    - **硬性外层 IP MTU（`mtu = 0` 默认 `1280`）**：完全移除主动 MTU 探测（PMTUD）、带宽 chirp 探测与黑洞回退。外层 IP 包 MTU 默认 `1280`（RFC 8200 IPv6 最小保证路径 MTU，扣除最坏 60B 外层开销 `40B IPv6 + 8B UDP + 12B FEC` 后内层 QUIC 载荷固定 `1220B`），支持显式配置 `860..1500`（对应 QUIC 载荷 `800..1440B`）。两端解析后的 MTU 必须**严格一致**，否则服务端在首包校验时直接以 `0x4d54` (`mtu mismatch`) 断开连接。
-   - **动态 BDP 接收窗口（`streamReceiveWindow = 0` / `connReceiveWindow = 0`，默认）**：启用 `quicpsk` 内置 RTT/吞吐自动扩容：初始保持 `8 / 20 MiB`（零空闲内存浪费，与 0-RTT 静态参数对齐），高 BDP 大流自动翻倍至客户端 **`64 / 160 MiB`**（服务端 **`48 / 128 MiB`**）；高级配置显式填写时固定为 `Initial == Max`。
+   - **动态 BDP 接收窗口（`streamReceiveWindow = 0` / `connReceiveWindow = 0`，默认）**：启用 `quicpsk` 内置 RTT/吞吐自动扩容：初始保持 `8 / 20 MiB`（零空闲内存浪费，与 0-RTT 静态参数对齐），高 BDP 大流自动翻倍至客户端 **`256 / 512 MiB`**（服务端 **`128 / 256 MiB`**），并同步放宽 `quicpsk` 按需在途包跟踪上限以释放多 Gbps 长肥管道；高级配置显式填写时固定为 `Initial == Max`。
    - **静态 Brutal / BBR（高级配置兼容保留）**：静态 Brutal（`upMbps`/`downMbps > 0`）按 `max(计划比, 实测发出字节比)` 折算线速；BBR 保留 `aggressive`/`standard`/`conservative`；可选环境变量 `QFAST_STATS_FILE=/path/to/stats.json` 输出聚合调试统计。
 
 ---
@@ -200,7 +201,7 @@ Bytes 8..11: GroupID (uint32 BE; Type=3 时为单调递增 32-bit 序号)
 | `idleTimeoutSec` | `30` | 本端 QUIC 空闲超时秒（静态 PSK v1 不截断 `>30` 的配置，双端各自按本端值执行；非对称场景下先超时一端清理后会通过 Stateless Reset 1-RTT 恢复） |
 | `keepAliveSec` | `10` | QUIC 心跳秒（`0` 关闭） |
 | `udpIdleTimeoutSec` | `60` | UDP 会话空闲超时秒（服务端默认 60s 清理；客户端显式 `>0` 时同步启用本地清理） |
-| `streamReceiveWindow` / `connReceiveWindow` | `0`（动态 BDP 自动） | `0` 或省略时启用 `quicpsk` 自动扩容：初始 `8 / 20 MiB`，客户端最高 `64 / 160 MiB`（服务端 `48 / 128 MiB`）；显式填写时固定 |
+| `streamReceiveWindow` / `connReceiveWindow` | `0`（动态 BDP 自动） | `0` 或省略时启用 `quicpsk` 自动扩容：初始 `8 / 20 MiB`，客户端最高 `256 / 512 MiB`（服务端 `128 / 256 MiB`）；显式填写时固定 |
 
 ---
 
@@ -237,7 +238,7 @@ qfast://<urlenc-psk>@<host>:<port>?cipher=aes-128-gcm&cc=brutal&up=50&down=200&f
 | `keepalive` | 心跳秒 | `10` |
 | `idle` | 连接空闲超时秒（`5–3600`，默认 `30` 可省） | `60` |
 | `udp_idle` | UDP 会话空闲超时秒（`5–3600`，默认 `60` 可省） | `120` |
-| `swin` | 单流接收窗口 MiB（`0` = 动态 BDP `8→64M`，默认可省；手动 `8–256`） | `32` |
-| `cwin` | 连接接收窗口 MiB（`0` = 动态 BDP `20→160M`，默认可省；手动 `20–512` 且 `≥swin`） | `64` |
+| `swin` | 单流接收窗口 MiB（`0` = 动态 BDP `8→256M`，默认可省；手动 `8–256`） | `32` |
+| `cwin` | 连接接收窗口 MiB（`0` = 动态 BDP `20→512M`，默认可省；手动 `20–512` 且 `≥swin`） | `64` |
 
 客户端枚举统一使用保留值 **`EConfigType = 901`**（`v2rayNG`：`EConfigType.QFAST(901, "qfast://")`；`v2rayN`：`EConfigType.QFast = 901`，强制 `ECoreType.Xray`）。

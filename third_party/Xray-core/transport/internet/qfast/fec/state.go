@@ -306,7 +306,7 @@ func (tp *txPeer) effectiveRatioMilli() uint64 {
 }
 
 func (tp *txPeer) shouldBypassTinyACKLocked(pktLen int, now time.Time) bool {
-	if pktLen > tinyACKMaxBytes {
+	if pktLen > tp.cfg.tinyACKMaxBytes() {
 		return false
 	}
 	switch {
@@ -338,7 +338,7 @@ func newTXPeer(sessionID uint32, addr net.Addr, cfg Config) *txPeer {
 	}
 	tp := &txPeer{
 		sessionID: sessionID, nextLargeGID: 1, addr: addr, cfg: cfg,
-		small: txBucket{groupID: smallBucketBit | 1},
+		small:          txBucket{groupID: smallBucketBit | 1},
 		burstRemaining: burst, lastTX: now, wireRatioWindow: wireRatioWindow{winStart: now},
 	}
 	tp.lastTXNs.Store(now.UnixNano())
@@ -998,7 +998,7 @@ func (rp *rxPeer) maybeBuildFeedback(now time.Time, force bool, unrecCounter *at
 		rxTotal: uint16(min(rx, 0xFFFF)), lostTotal: uint16(min(lost, 0xFFFF)),
 		recovered: uint16(min(rp.loss.recovered, 0xFFFF)), unrecovered: uint16(min(rp.loss.unrecovered, 0xFFFF)),
 		rxWireBytes:  uint32(min(wireBytes, uint64(0xFFFFFFFF))),
-		deliveryBps:  uint32(min(rp.loss.computeDeliveryBps(winDur), uint64(0xFFFFFFFF))),
+		deliveryBps:  rp.loss.computeDeliveryBps(winDur),
 		reorderPkts:  uint16(min(rp.loss.observedReorderPkts, 0xFFFF)),
 		reorderAgeMs: uint16(min(int(rp.loss.observedReorderAge/time.Millisecond), 0xFFFF)),
 		owdDeltaMs:   rp.owd.current(now), lossRuns: uint16(min(lossRuns, 0xFFFF)),
@@ -1156,10 +1156,11 @@ type lossWindow struct {
 }
 
 const (
-	delivRateRingSlots   = 6
-	delivRateSliceDur    = 20 * time.Millisecond
-	delivRateMaxAge      = 160 * time.Millisecond
-	delivRateIdleResetAge = 250 * time.Millisecond
+	delivRateRingSlots    = 16
+	delivRateSliceDur     = 50 * time.Millisecond
+	delivRateFastAge      = 160 * time.Millisecond
+	delivRateSlowAge      = 800 * time.Millisecond
+	delivRateIdleResetAge = 1000 * time.Millisecond
 )
 
 type rxRateBucket struct {
@@ -1235,9 +1236,8 @@ func (l *lossTracker) computeDeliveryBps(winDur time.Duration) uint64 {
 		}
 		return uint64(max(0.0, rate))
 	}
-	// Urgent 20ms feedback windows (<35ms) reset lossWindow before a single window reaches 35ms;
-	// aggregate across the decoupled 120ms rolling delivery ring so CC never loses rate visibility
-	// during sustained policer drops or queue collapse.
+	// Aggregate across the decoupled rolling delivery ring so urgent 20ms feedback bursts
+	// AND low-bandwidth links (<600 Kbps, down to ~32 Kbps) both maintain continuous rate visibility.
 	refLast := l.rxSpanLast
 	if refLast.IsZero() {
 		refLast = l.delivRing[l.delivPos].last
@@ -1245,29 +1245,40 @@ func (l *lossTracker) computeDeliveryBps(winDur time.Duration) uint64 {
 	if refLast.IsZero() {
 		return 0
 	}
-	var earliest, latest time.Time
-	var earliestFirstBytes, aggBytes uint64
-	var aggPkts int
-	for i := range l.delivRing {
-		b := &l.delivRing[i]
-		if b.pkts == 0 || refLast.Sub(b.last) > delivRateMaxAge {
-			continue
+	aggWindow := func(maxAge time.Duration) (uint64, time.Duration, int) {
+		var earliest, latest time.Time
+		var earliestFirstBytes, aggBytes uint64
+		var aggPkts int
+		for i := range l.delivRing {
+			b := &l.delivRing[i]
+			if b.pkts == 0 || refLast.Sub(b.last) > maxAge {
+				continue
+			}
+			if earliest.IsZero() || b.first.Before(earliest) {
+				earliest, earliestFirstBytes = b.first, b.firstBytes
+			}
+			if latest.IsZero() || b.last.After(latest) {
+				latest = b.last
+			}
+			aggBytes += b.bytes
+			aggPkts += b.pkts
 		}
-		if earliest.IsZero() || b.first.Before(earliest) {
-			earliest, earliestFirstBytes = b.first, b.firstBytes
+		if aggBytes <= earliestFirstBytes {
+			return 0, 0, aggPkts
 		}
-		if latest.IsZero() || b.last.After(latest) {
-			latest = b.last
-		}
-		aggBytes += b.bytes
-		aggPkts += b.pkts
+		return aggBytes - earliestFirstBytes, latest.Sub(earliest), aggPkts
 	}
-	aggSpan := latest.Sub(earliest)
-	if aggPkts < 8 || aggBytes <= earliestFirstBytes || aggBytes < 8*1024 ||
-		aggSpan < 35*time.Millisecond || (aggSpan < 70*time.Millisecond && aggPkts < 14) {
-		return 0
+	// Fast sub-window (<=160ms): crisp response for normal & high-speed flows under 20ms urgent feedbacks.
+	if bytesDelta, aggSpan, aggPkts := aggWindow(delivRateFastAge); aggPkts >= 8 && bytesDelta >= 6*1024 &&
+		(aggSpan >= 70*time.Millisecond || (aggSpan >= 35*time.Millisecond && aggPkts >= 14)) {
+		return uint64(max(0.0, float64(bytesDelta)/aggSpan.Seconds()))
 	}
-	return uint64(max(0.0, float64(aggBytes-earliestFirstBytes)/aggSpan.Seconds()))
+	// Extended low-rate window (<=800ms): removes the ~600 Kbps delivery blind spot on weak links.
+	if bytesDelta, aggSpan, aggPkts := aggWindow(delivRateSlowAge); aggPkts >= 3 && bytesDelta > 0 &&
+		aggSpan >= 120*time.Millisecond {
+		return uint64(max(0.0, float64(bytesDelta)/aggSpan.Seconds()))
+	}
+	return 0
 }
 
 func (l *lossTracker) resetWindow() {

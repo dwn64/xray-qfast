@@ -17,14 +17,14 @@ type AdaptiveSnapshot struct {
 }
 
 type dynamicFECInput struct {
-	bias, ewmaPPS, ewmaPhysLoss   float64
-	longPhysRx, longPhysLost      float64
-	meanBurst, owdExcessFrac      float64
-	tailFlushRatio                float64
-	txBytesSinceIdle, linkRateBps uint64
-	srtt                          time.Duration
+	bias, ewmaPPS, ewmaPhysLoss    float64
+	longPhysRx, longPhysLost       float64
+	meanBurst, owdExcessFrac       float64
+	tailFlushRatio                 float64
+	txBytesSinceIdle, linkRateBps  uint64
+	srtt                           time.Duration
 	explicitMaxOH, allowInterleave bool
-	maxOHPct, fixedD              int
+	maxOHPct, fixedD, maxPayload   int
 }
 
 var profileBias = map[string]float64{
@@ -59,6 +59,11 @@ func solveDynamicDPJoint(in dynamicFECInput) (d, p, interleave int, expRetx floa
 		srtt = 120 * time.Millisecond
 	}
 	srttSec, pps, longN := srtt.Seconds(), max(0.0, in.ewmaPPS), in.longPhysRx+in.longPhysLost
+	bdpPkts := pps * srttSec
+	maxPay := in.maxPayload
+	if maxPay <= 0 {
+		maxPay = MaxPayloadSize
+	}
 	pHat := clampVal(in.ewmaPhysLoss, 0, 0.90)
 	if longN > 0 {
 		pHat = max(pHat, clampVal(in.longPhysLost/longN, 0, 0.90)*lerpFloat(0.95, 0.55, bias))
@@ -72,23 +77,24 @@ func solveDynamicDPJoint(in dynamicFECInput) (d, p, interleave int, expRetx floa
 		dTarget = clampInt(in.fixedD, 1, MaxDataShards)
 		dLo, dHi = dTarget, dTarget
 	} else {
-		gDelay := clampVal(srttSec*lerpFloat(0.05, 0.08, bias)*(1.0+2.1*(1.0-math.Exp(-pps/700.0))), 0.004, 0.022)
+		gDelay := clampVal(srttSec*lerpFloat(0.05, 0.08, bias)*(1.0+2.1*(1.0-math.Exp(-bdpPkts/84.0))), 0.004, 0.022)
 		dRate := pps * gDelay
-		if pHat >= 0.015 && pps >= 400 {
+		if pHat >= 0.015 && bdpPkts >= 48 {
 			dRate = max(dRate, min(pps*0.022, 32))
 		}
 		dCap := MaxDataShards
 		dTarget = clampInt(int(math.Round(dRate)), 4, MaxDataShards)
 		coldEscort := false
 		if in.txBytesSinceIdle > 0 {
-			bdp := float64(256 * 1024)
+			bdpMin := float64(16 * maxPay)
+			bdp := max(bdpMin, float64(256*1024))
 			if in.linkRateBps > 0 {
-				bdp = clampVal(float64(in.linkRateBps)*srttSec*0.25, 128*1024, 1536*1024)
+				bdp = clampVal(float64(in.linkRateBps)*srttSec*0.25, bdpMin, 64*1024*1024)
 			}
 			rampD := clampInt(int(math.Round(6.0+26.0*(1.0-math.Exp(-float64(in.txBytesSinceIdle)/bdp)))), 6, MaxDataShards)
 			dCap = rampD
 			dTarget = min(dTarget, rampD)
-		} else if longN < 16 && pps < 200 {
+		} else if longN < 16 && bdpPkts < 24 {
 			dTarget = max(dTarget, 6)
 			coldEscort = true
 		}
@@ -111,9 +117,9 @@ func solveDynamicDPJoint(in dynamicFECInput) (d, p, interleave int, expRetx floa
 
 	burst := clampVal(in.meanBurst, 1.0, 12.0)
 	baseLam := 1.0 + math.Exp(lerpFloat(math.Log(55.0), math.Log(0.95), bias))
-	holScale := 1.0 + clampVal((burst-1.0)*0.82, 0, lerpFloat(1.90, 1.65, bias))*clampVal((pps*srttSec)/400.0, 0, 1.0)
+	holScale := 1.0 + clampVal((burst-1.0)*0.82, 0, lerpFloat(1.90, 1.65, bias))*clampVal(bdpPkts/400.0, 0, 1.0)
 	congDamp := clampVal(1.0-0.82*clampVal(in.owdExcessFrac, 0, 1), 0.15, 1.0)
-	lambda := baseLam * clampVal(srttSec/0.14, 0.65, 1.85) * (1.0 + 3.2*math.Exp(-pps/350.0)) * holScale * congDamp
+	lambda := baseLam * clampVal(srttSec/0.14, 0.65, 1.85) * (1.0 + 3.2*math.Exp(-bdpPkts/42.0)) * holScale * congDamp
 	gsoCost := 0.0
 	if in.fixedD == 0 {
 		gsoCost = 0.010 * (1.0 - math.Exp(-pps/600.0))
@@ -167,7 +173,7 @@ func solveDynamicDPJoint(in dynamicFECInput) (d, p, interleave int, expRetx floa
 	// Baseline P=0 utility at dTarget.
 	bestD, bestP, bestIL, bestU, bestER := dTarget, 0, 1, -lambda*pHat, pHat
 	delayWeight := lerpFloat(0.28, 0.12, bias)
-	effPPS := max(pps, 150.0)
+	flushCapSec := continuousFlushInterval(srtt, bias).Seconds()
 
 	for si := range strideCnt {
 		il := strides[si]
@@ -224,11 +230,15 @@ func solveDynamicDPJoint(in dynamicFECInput) (d, p, interleave int, expRetx floa
 				eff := (float64(cd) / float64(n)) * (1.0 - gsoCost) * tailScale
 				var delayPen float64
 				if in.fixedD == 0 {
-					// Account for expected FEC block/interleave recovery HoL wait on repaired packets.
-					recWaitSec := float64(il*cd) * 0.5 / effPPS
+					// Account for expected FEC block/interleave recovery HoL wait on repaired packets,
+					// naturally bounded by the active flush timer rather than a fixed PPS floor.
+					var recWaitSec float64
+					if pps > 0 {
+						recWaitSec = min(float64(il*cd)*0.5/pps, flushCapSec*float64(il))
+					}
 					delayPen = delayWeight * pHat * (recWaitSec / srttSec)
-					if cd > dTarget {
-						extraSec := float64(cd-dTarget) / effPPS
+					if cd > dTarget && pps > 0 {
+						extraSec := min(float64(cd-dTarget)/pps, flushCapSec)
 						delayPen += delayWeight * (extraSec / srttSec)
 					}
 					delayPen += 0.0005 * math.Abs(float64(cd-dTarget)) / float64(max(dTarget, 4))

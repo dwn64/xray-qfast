@@ -66,7 +66,7 @@ func UseBrutalWithFEC(conn *quic.Conn, wireBps uint64, enableLossComp bool, rati
 
 const (
 	sentRatioRingSize = 4096
-	maxOverflowPkts   = 65536
+	maxOverflowPkts   = 524288
 )
 
 type sentRatioSlot struct {
@@ -195,10 +195,10 @@ func (w *wireBudgetSender) SetReorderWindow(pkts int) {
 		rw.SetReorderWindow(pkts)
 	}
 }
-func (w *wireBudgetSender) InSlowStart() bool                         { return w.inner.InSlowStart() }
-func (w *wireBudgetSender) InRecovery() bool                          { return w.inner.InRecovery() }
-func (w *wireBudgetSender) MaybeExitSlowStart()                       { w.inner.MaybeExitSlowStart() }
-func (w *wireBudgetSender) OnRetransmissionTimeout(b bool)            { w.inner.OnRetransmissionTimeout(b) }
+func (w *wireBudgetSender) InSlowStart() bool              { return w.inner.InSlowStart() }
+func (w *wireBudgetSender) InRecovery() bool               { return w.inner.InRecovery() }
+func (w *wireBudgetSender) MaybeExitSlowStart()            { w.inner.MaybeExitSlowStart() }
+func (w *wireBudgetSender) OnRetransmissionTimeout(b bool) { w.inner.OnRetransmissionTimeout(b) }
 
 func (w *wireBudgetSender) GetCongestionWindow() congestion.ByteCount {
 	if b := w.inner.GetCongestionWindow(); b > 0 {

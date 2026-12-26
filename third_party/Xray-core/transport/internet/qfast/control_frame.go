@@ -16,7 +16,7 @@ const (
 	ctrlStreamLen                 = 20
 	ctrlFlagBrutalLossComp byte   = 1 << 0
 	ctrlFlagFirstPktDup    byte   = 1 << 1
-	maxClientDownBps       uint64 = 12_500_000_000
+	maxClientDownBps       uint64 = 125_000_000_000
 	ctrlReadTimeout               = 5 * time.Second
 )
 

@@ -137,3 +137,61 @@ func TestPacerRateAdaptiveLowBurstAndCap(t *testing.T) {
 		t.Fatalf("expected 500µs min pacing delay, got %v", ts.Sub(t0))
 	}
 }
+
+func TestPacerTimeProportionalBurstNo160MbpsPolicerLockAndCoarseTimer(t *testing.T) {
+	// Simulate real QUIC pacing loops at 500 Mbps, 1 Gbps, and 10 Gbps under both
+	// normal (2ms) and policer (1ms tightFloor) modes with coarse 1.5ms OS timer wakeups.
+	// Previously, hardcoded 20 KiB / 48 KiB byte caps locked throughput at ~160 / ~390 Mbps!
+	const mds congestion.ByteCount = 1220
+	for _, tc := range []struct {
+		name      string
+		rateBps   congestion.ByteCount
+		burstDur  time.Duration
+		tight     bool
+		wakeEvery time.Duration
+	}{
+		{"500M-policer-coarse1.5ms", 62_500_000, time.Millisecond, true, 1500 * time.Microsecond},
+		{"1G-policer-coarse1.5ms", 125_000_000, time.Millisecond, true, 1500 * time.Microsecond},
+		{"1G-normal-coarse1.5ms", 125_000_000, 2 * time.Millisecond, false, 1500 * time.Microsecond},
+		{"10G-normal-500us", 1_250_000_000, 2 * time.Millisecond, false, 500 * time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewPacer(func() congestion.ByteCount { return tc.rateBps })
+			p.SetMaxDatagramSize(mds)
+			p.SetMinPacingDelay(500 * time.Microsecond)
+			p.SetBurstDuration(tc.burstDur, tc.tight)
+
+			now := monotime.Time(time.Second)
+			end := now.Add(200 * time.Millisecond)
+			var totalSent congestion.ByteCount
+			for now < end {
+				for p.Budget(now) >= mds {
+					p.SentPacket(now, mds)
+					totalSent += mds
+				}
+				wake := p.TimeUntilSend()
+				if wake == 0 {
+					now = now.Add(tc.wakeEvery)
+					continue
+				}
+				// Quantize wakeup to coarse OS timer ticks (at least wakeEvery after last send).
+				step := max(wake.Sub(now), tc.wakeEvery)
+				now = now.Add(step)
+			}
+			gotBps := float64(totalSent) / 0.200
+			wantMin := float64(tc.rateBps) * 0.92
+			if gotBps < wantMin {
+				t.Fatalf("%s throttled by pacer burst cap: got %.1f Mbps, want >= %.1f Mbps (target %.1f Mbps)",
+					tc.name, gotBps*8/1e6, wantMin*8/1e6, float64(tc.rateBps)*8/1e6)
+			}
+		})
+	}
+
+	// Ultra-weak 64 Kbps link must stay compact at 2*MDS (no 10-packet 1.5s burst).
+	weak := NewPacer(func() congestion.ByteCount { return 8_000 })
+	weak.SetMaxDatagramSize(mds)
+	weak.SetBurstDuration(2*time.Millisecond, false)
+	if got := weak.Budget(monotime.Time(time.Second)); got != 2*mds {
+		t.Fatalf("expected 64 Kbps burst == 2*MDS (%d), got %d", 2*mds, got)
+	}
+}

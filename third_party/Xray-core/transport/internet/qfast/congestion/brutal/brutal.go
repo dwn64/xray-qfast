@@ -13,7 +13,7 @@ const (
 	minSampleCount             = 50
 	minAckRate                 = 0.8
 	congestionWindowMultiplier = 2
-	maxSafeWireBps             = 12_500_000_000
+	maxSafeWireBps             = 125_000_000_000 // 1 Tbps arithmetic safety cap
 )
 
 var _ congestion.CongestionControlEx = (*BrutalSender)(nil)
@@ -106,7 +106,8 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
 	}
 	if rtt <= 0 {
 		coldFloor := max(congestion.ByteCount(32768), 32*b.maxDatagramSize)
-		return min(max(congestion.ByteCount(float64(b.effectivePayloadBps())*0.20), coldFloor), congestion.ByteCount(6<<20))
+		const preRTTCap = congestion.ByteCount(256 * 1024 * 1024)
+		return min(max(congestion.ByteCount(float64(b.effectivePayloadBps())*0.10), coldFloor), preRTTCap)
 	}
 	cwndRTT := rtt
 	if minRTT := b.rttStats.MinRTT(); minRTT > 0 {

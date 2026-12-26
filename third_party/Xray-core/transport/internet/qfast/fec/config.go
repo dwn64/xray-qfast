@@ -23,41 +23,42 @@ const (
 	fbFlagHeavilyReordered               = uint8(1 << 0)
 	OWDUnavailable                uint16 = 0xFFFF
 
-	HeaderSize, FeedbackSize                 = 12, 40
-	owdFrameSize, owdBucketCount             = 16, 8
-	owdMaxJumpUs                             = 10_000_000
-	owdSendSpacing, owdFastSendSpacing       = 100 * time.Millisecond, 25 * time.Millisecond
-	owdBucketDuration                        = 2500 * time.Millisecond
-	owdMaxSkewPpm, owdMaxSkewFitPpm          = 500.0, 550.0
-	owdMaxSkewResidualUs                     = 1500.0
-	MaxDataShards, MaxParityShards           = 32, 32
-	MaxTotalShards                           = 48
-	MaxPayloadSize, MaxShardBufSize          = 1452, 1454
-	MaxPeerStates, MaxGroupsPerPeer          = 4096, 512
-	UnauthMaxGroupsPerPeer                   = 2
-	DefaultMaxRXShardBytes                   = 64 * 1024 * 1024
-	UnauthMaxRXShardBytes                    = 2 * 1024 * 1024
-	UnauthMaxPeersPerIP                      = 4
-	UnauthMaxTotalPeers                      = 64
-	DefaultMaxOverhead                       = 50
-	DefaultBandwidthMaxOH                    = 40
-	DefaultZeroRetxMaxOH                     = 100
-	DefaultSmallThreshold                    = 256
-	MediumThreshold                          = 680
-	maxInterleave                            = 4
-	DefaultDataShards                        = 8
-	DefaultParityShards                      = 2
-	DefaultFlushInterval                     = 8 * time.Millisecond
-	DefaultSocketBufBytes                    = 7 * 1024 * 1024
-	smallBucketBit                    uint32 = 1 << 31
-	peerIdleTimeout                          = 90 * time.Second
-	unauthPeerIdleTimeout                    = 5 * time.Second
-	groupIdleTimeout                         = 1500 * time.Millisecond
-	tierIdleResetWindow                      = 800 * time.Millisecond
-	feedbackInterval                         = 100 * time.Millisecond
-	feedbackUrgentMinGap                     = 20 * time.Millisecond
-	firstPktDupIdleWindow                    = 2 * time.Second
-	firstPktDupBurstCount                    = 3
+	HeaderSize, FeedbackSize                  = 12, 40
+	owdFrameSize, owdBucketCount              = 16, 8
+	owdMaxJumpUs                              = 10_000_000
+	owdSendSpacing, owdFastSendSpacing        = 100 * time.Millisecond, 25 * time.Millisecond
+	owdBucketDuration                         = 2500 * time.Millisecond
+	owdMaxSkewPpm, owdMaxSkewFitPpm           = 500.0, 550.0
+	owdMaxSkewResidualUs                      = 1500.0
+	MaxDataShards, MaxParityShards            = 32, 32
+	MaxTotalShards                            = 48
+	MaxPayloadSize, MaxShardBufSize           = 1452, 1454
+	MaxPeerStates, MaxGroupsPerPeer           = 4096, 512
+	UnauthMaxGroupsPerPeer                    = 2
+	DefaultMaxRXShardBytes                    = 64 * 1024 * 1024
+	DefaultServerMaxRXShardBytes              = 256 * 1024 * 1024
+	UnauthMaxRXShardBytes                     = 2 * 1024 * 1024
+	UnauthMaxPeersPerIP                       = 4
+	UnauthMaxTotalPeers                       = 64
+	DefaultMaxOverhead                        = 50
+	DefaultBandwidthMaxOH                     = 40
+	DefaultZeroRetxMaxOH                      = 100
+	DefaultSmallThreshold                     = 256
+	MediumThreshold                           = 680
+	maxInterleave                             = 4
+	DefaultDataShards                         = 8
+	DefaultParityShards                       = 2
+	DefaultFlushInterval                      = 8 * time.Millisecond
+	DefaultSocketBufBytes                     = 8 * 1024 * 1024
+	smallBucketBit                     uint32 = 1 << 31
+	peerIdleTimeout                           = 90 * time.Second
+	unauthPeerIdleTimeout                     = 5 * time.Second
+	groupIdleTimeout                          = 1500 * time.Millisecond
+	tierIdleResetWindow                       = 800 * time.Millisecond
+	feedbackInterval                          = 100 * time.Millisecond
+	feedbackUrgentMinGap                      = 20 * time.Millisecond
+	firstPktDupIdleWindow                     = 2 * time.Second
+	firstPktDupBurstCount                     = 3
 )
 
 var (
@@ -105,7 +106,11 @@ func (c Config) normalized() Config {
 	} else if c.Mode == ModeAuto {
 		c.MaxOverhead = defInt(defaultAutoMaxOH[c.Profile], DefaultZeroRetxMaxOH)
 	}
-	c.MaxRXShardBytes = defInt(c.MaxRXShardBytes, int64(DefaultMaxRXShardBytes))
+	defRXMax := int64(DefaultMaxRXShardBytes)
+	if c.IsServer {
+		defRXMax = int64(DefaultServerMaxRXShardBytes)
+	}
+	c.MaxRXShardBytes = defInt(c.MaxRXShardBytes, defRXMax)
 	c.UnauthRXShardBytes = defInt(c.UnauthRXShardBytes, int64(UnauthMaxRXShardBytes))
 	c.DataShards = clampInt(defInt(c.DataShards, DefaultDataShards), 1, MaxDataShards)
 	c.ParityShards = clampInt(c.ParityShards, 0, min(MaxParityShards, MaxTotalShards-c.DataShards))
@@ -116,6 +121,21 @@ func (c Config) normalized() Config {
 		c.MaxPayload = MaxPayloadSize
 	}
 	return c
+}
+
+// mediumThreshold computes the medium-bucket payload cutoff proportionally to the active MTU
+// so three-tier bucketing remains balanced across 860..1500 outer MTUs.
+func (c Config) mediumThreshold() int {
+	maxPay := c.MaxPayload
+	if maxPay <= 0 {
+		maxPay = MaxPayloadSize
+	}
+	hi := max(c.SmallThreshold+64, maxPay-64)
+	return clampInt((maxPay*56)/100, c.SmallThreshold+64, hi)
+}
+
+func (c Config) tinyACKMaxBytes() int {
+	return clampInt(c.SmallThreshold/2, 80, tinyACKMaxBytes)
 }
 
 // Stats exposes cumulative packet counters and live adaptive FEC telemetry.
@@ -140,7 +160,8 @@ type LinkFeedback struct {
 }
 
 type feedbackMsg struct {
-	sessionID, rxWireBytes, deliveryBps, rxBytesKB    uint32
+	sessionID, rxWireBytes, rxBytesKB                 uint32
+	deliveryBps                                       uint64
 	windowMs, rawLossBps, rxTotal, lostTotal          uint16
 	recovered, unrecovered, reorderPkts, reorderAgeMs uint16
 	owdDeltaMs, lossRuns                              uint16
@@ -152,7 +173,7 @@ func (m feedbackMsg) toLinkFeedback() LinkFeedback {
 		WindowMs: m.windowMs, RawLossBps: m.rawLossBps, MaxBurst: m.maxBurst,
 		HeavilyReorder: m.flags&fbFlagHeavilyReordered != 0,
 		RxTotal:        m.rxTotal, LostTotal: m.lostTotal, Recovered: m.recovered, Unrecovered: m.unrecovered,
-		RxWireBytes: m.rxWireBytes, DeliveryBps: uint64(m.deliveryBps),
+		RxWireBytes: m.rxWireBytes, DeliveryBps: m.deliveryBps,
 		ReorderPkts: m.reorderPkts, ReorderAgeMs: m.reorderAgeMs, OWDDeltaMs: m.owdDeltaMs, LossRuns: m.lossRuns,
 	}
 }
@@ -177,12 +198,14 @@ func encodeFeedback(dst []byte, m feedbackMsg) {
 	be.PutUint16(dst[16:18], m.recovered)
 	be.PutUint16(dst[18:20], m.unrecovered)
 	be.PutUint32(dst[20:24], m.rxWireBytes)
-	be.PutUint32(dst[24:28], m.deliveryBps)
+	be.PutUint32(dst[24:28], uint32(m.deliveryBps))
 	be.PutUint16(dst[28:30], m.reorderPkts)
 	be.PutUint16(dst[30:32], m.reorderAgeMs)
 	be.PutUint16(dst[32:34], m.owdDeltaMs)
 	be.PutUint16(dst[34:36], m.lossRuns)
-	clear(dst[36:40])
+	// Store upper 32 bits of 64-bit deliveryBps in formerly reserved bytes [36:40]:
+	// bit-identical (0) to v1.5.0 for all rates < 34.36 Gbps, seamless >34 Gbps between upgraded peers.
+	be.PutUint32(dst[36:40], uint32(m.deliveryBps>>32))
 }
 
 func decodeFeedback(src []byte) (feedbackMsg, bool) {
@@ -191,11 +214,12 @@ func decodeFeedback(src []byte) (feedbackMsg, bool) {
 	}
 	be := binary.BigEndian
 	wb := be.Uint32(src[20:24])
+	delivBps := (uint64(be.Uint32(src[36:40])) << 32) | uint64(be.Uint32(src[24:28]))
 	return feedbackMsg{
 		windowMs: be.Uint16(src[2:4]), sessionID: be.Uint32(src[4:8]), rawLossBps: be.Uint16(src[8:10]),
 		maxBurst: src[10], flags: src[11], rxTotal: be.Uint16(src[12:14]), lostTotal: be.Uint16(src[14:16]),
 		recovered: be.Uint16(src[16:18]), unrecovered: be.Uint16(src[18:20]), rxWireBytes: wb,
-		deliveryBps: be.Uint32(src[24:28]), reorderPkts: be.Uint16(src[28:30]),
+		deliveryBps: delivBps, reorderPkts: be.Uint16(src[28:30]),
 		reorderAgeMs: be.Uint16(src[30:32]), owdDeltaMs: be.Uint16(src[32:34]),
 		lossRuns: be.Uint16(src[34:36]), rxBytesKB: wb / 1024,
 	}, true

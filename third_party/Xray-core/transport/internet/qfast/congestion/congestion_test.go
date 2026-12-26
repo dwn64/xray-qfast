@@ -26,14 +26,14 @@ func newStubRTTStats() *stubRTTStats {
 	return &stubRTTStats{minRTT: initRTT, latest: initRTT, srtt: initRTT}
 }
 
-func (r *stubRTTStats) MinRTT() time.Duration                  { return r.minRTT }
-func (r *stubRTTStats) LatestRTT() time.Duration               { return r.latest }
-func (r *stubRTTStats) SmoothedRTT() time.Duration             { return r.srtt }
-func (r *stubRTTStats) MeanDeviation() time.Duration           { return r.meanDev }
-func (r *stubRTTStats) MaxAckDelay() time.Duration             { return r.maxAck }
-func (r *stubRTTStats) PTO(bool) time.Duration                 { return 2 * r.srtt }
-func (r *stubRTTStats) HasMeasurement() bool                   { return r.hasMeas }
-func (r *stubRTTStats) SetMaxAckDelay(d time.Duration)         { r.maxAck = d }
+func (r *stubRTTStats) MinRTT() time.Duration          { return r.minRTT }
+func (r *stubRTTStats) LatestRTT() time.Duration       { return r.latest }
+func (r *stubRTTStats) SmoothedRTT() time.Duration     { return r.srtt }
+func (r *stubRTTStats) MeanDeviation() time.Duration   { return r.meanDev }
+func (r *stubRTTStats) MaxAckDelay() time.Duration     { return r.maxAck }
+func (r *stubRTTStats) PTO(bool) time.Duration         { return 2 * r.srtt }
+func (r *stubRTTStats) HasMeasurement() bool           { return r.hasMeas }
+func (r *stubRTTStats) SetMaxAckDelay(d time.Duration) { r.maxAck = d }
 func (r *stubRTTStats) SetInitialRTT(d time.Duration) {
 	if !r.hasMeas {
 		r.srtt = d
@@ -109,17 +109,24 @@ func TestIssue13And14_CarefulResumePacingCapAndLossOnlyRetreat(t *testing.T) {
 
 func TestIssue16AndLossComp_BrutalColdStartReachableWithRealRTTStats(t *testing.T) {
 	rtt := newStubRTTStats() // mirrors NewRTTStats(): SmoothedRTT=100ms, HasMeasurement()==false
-	// 300 Mbps wire = 37.5 MB/s; old unreachable branch gave 2 * 37.5M * 0.1s = 7.5 MB!
+	// 300 Mbps wire = 37.5 MB/s; before first real ACK, cold-start uses 1x 100ms BDP (3.75 MB),
+	// distinct from warm 2 * 37.5M * 0.1s = 7.5 MB!
 	bs := brutal.NewBrutalSenderWithFEC(37_500_000, true, nil)
 	bs.SetRTTStatsProvider(rtt)
 	cwndCold := bs.GetCongestionWindow()
-	if cwndCold != 6*1024*1024 {
-		t.Fatalf("expected reachable cold-start cwnd clamped to 6 MiB before first ACK (Issue #16), got %d", cwndCold)
+	if cwndCold != 3_750_000 {
+		t.Fatalf("expected reachable cold-start cwnd 3,750,000 before first ACK (Issue #16), got %d", cwndCold)
 	}
 	// After real RTT measurement of 100ms, transitions cleanly to warm 2*bps*rtt formula.
 	rtt.UpdateRTT(100*time.Millisecond, 0)
 	cwndWarm := bs.GetCongestionWindow()
 	if cwndWarm != 7_500_000 {
 		t.Fatalf("expected warm cwnd 7,500,000 after first real ACK, got %d", cwndWarm)
+	}
+	// High-speed 10 Gbps Brutal must NOT be capped to legacy 6 MiB before first ACK.
+	bs10G := brutal.NewBrutalSenderWithFEC(1_250_000_000, true, nil)
+	bs10G.SetRTTStatsProvider(newStubRTTStats())
+	if cwnd10G := bs10G.GetCongestionWindow(); cwnd10G < 100*1024*1024 {
+		t.Fatalf("expected 10 Gbps Brutal cold-start cwnd >= 100 MiB (no 6 MiB cap), got %d", cwnd10G)
 	}
 }

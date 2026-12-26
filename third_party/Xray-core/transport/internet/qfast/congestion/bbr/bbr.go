@@ -22,14 +22,14 @@ const (
 	infBandwidth     = Bandwidth(math.MaxUint64)
 	BitsPerSecond    = Bandwidth(1)
 	BytesPerSecond   = 8 * BitsPerSecond
-	minBps           = 65536
+	minBps           = 4096 // ~32.7 Kbps protocol sanity floor
 	minCwndPackets   = 4
 	bwWindowSize     = 10
 	startupLossCount = 8
 	invalidPN        = congestion.PacketNumber(-1)
 	startupGrowth    = 1.25
 	lossThreshold    = 0.02
-	maxTrackedPNSpan = 32768
+	maxTrackedPNSpan = 262144
 
 	ProfileConservative Profile = "conservative"
 	ProfileStandard     Profile = "standard"
@@ -339,7 +339,7 @@ func (b *bbrSender) SeedBDP(wireBps uint64, minRTT time.Duration) {
 	}
 	b.maxBW.update(seedBW, uint64(seedBW), 0)
 	b.minRtt, b.minRttAt = minRTT, b.clock.Now()
-	b.cwnd = max(b.initCWND, min(bdpFromRttAndBW(minRTT, seedBW), congestion.ByteCount(4<<20)))
+	b.cwnd = max(b.initCWND, min(bdpFromRttAndBW(minRTT, seedBW), b.maxCWND))
 	b.pacingRate = scaleBandwidth(bwBits, 0.85)
 	b.carefulResumeState = carefulResumeState{carefulResume: true, seedPacingCap: b.pacingRate, seedMinRTT: minRTT}
 }

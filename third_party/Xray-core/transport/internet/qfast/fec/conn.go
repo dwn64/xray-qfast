@@ -823,7 +823,7 @@ func (pc *PacketConn) writeGSOFECLocked(
 	var slotsArr [48]paritySlot
 	slots := slotsArr[:0]
 	enforceCap, maxOHPct := tpCfg.Mode == ModeAuto, ctrl.effectiveMaxOHPct(false)
-	useMedium := tpCfg.Mode == ModeAuto && segSz <= MediumThreshold
+	useMedium := tpCfg.Mode == ModeAuto && segSz <= tpCfg.mediumThreshold()
 	interleave := 1
 	if tpCfg.Mode == ModeAuto && !useMedium {
 		interleave = ctrl.interleaveDepth()
@@ -1120,7 +1120,7 @@ func (pc *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	baseFlags := flagDataSeq
 	if isSmall {
 		bkt, baseFlags = &tp.small, flagDataSeq|flagSmallBucket
-	} else if tpCfg.Mode == ModeAuto && len(p) <= MediumThreshold {
+	} else if tpCfg.Mode == ModeAuto && len(p) <= tpCfg.mediumThreshold() {
 		bkt = &tp.medium
 	} else {
 		interleave := 1

@@ -16,7 +16,7 @@ const (
 	addrTypeIPv6   byte = 0x03
 
 	maxDomainLen         = 255
-	defragSlots          = 16
+	defragSlots          = 64
 	maxUDPFragments      = 64
 	maxUDPAssembledBytes = 65535
 	maxRetainedDefragCap = 16384

@@ -21,8 +21,8 @@ const (
 	OuterHeaderOverhead, MinMTU, DefaultMTU, MaxMTU = 60, 860, 1280, 1500
 
 	DefaultInitStreamWindow, DefaultInitConnWindow           = 8 * 1024 * 1024, 20 * 1024 * 1024
-	DefaultMaxStreamWindowServer, DefaultMaxConnWindowServer = 48 * 1024 * 1024, 128 * 1024 * 1024
-	DefaultMaxStreamWindowClient, DefaultMaxConnWindowClient = 64 * 1024 * 1024, 160 * 1024 * 1024
+	DefaultMaxStreamWindowServer, DefaultMaxConnWindowServer = 128 * 1024 * 1024, 256 * 1024 * 1024
+	DefaultMaxStreamWindowClient, DefaultMaxConnWindowClient = 256 * 1024 * 1024, 512 * 1024 * 1024
 
 	DefaultMaxIncomingStream, DefaultIdleTimeoutSec, DefaultKeepAliveSec = 2048, 30, 10
 	DefaultUDPIdleTimeoutSec, DefaultReplayWindowSec, udpMessageChanSize = 60, 300, 1024
@@ -93,7 +93,7 @@ func UserFromContext(ctx context.Context) *protocol.MemoryUser {
 	return v
 }
 
-func mbpsToBytesPerSec(mbps uint64) uint64 { return min(mbps, 100_000) * 1_000_000 / 8 }
+func mbpsToBytesPerSec(mbps uint64) uint64 { return min(mbps, 1_000_000) * 1_000_000 / 8 }
 
 // EffectiveMTU returns the clamped outer-IP MTU (defaulting to 1280).
 func (c *Config) EffectiveMTU() uint16 {
