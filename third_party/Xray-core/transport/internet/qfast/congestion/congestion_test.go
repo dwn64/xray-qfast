@@ -123,10 +123,10 @@ func TestIssue16AndLossComp_BrutalColdStartReachableWithRealRTTStats(t *testing.
 	if cwndWarm != 7_500_000 {
 		t.Fatalf("expected warm cwnd 7,500,000 after first real ACK, got %d", cwndWarm)
 	}
-	// High-speed 10 Gbps Brutal must NOT be capped to legacy 6 MiB before first ACK.
+	// High-speed 10 Gbps Brutal must NOT be capped to legacy 6 MiB before first ACK (capped at safe 64 MiB).
 	bs10G := brutal.NewBrutalSenderWithFEC(1_250_000_000, true, nil)
 	bs10G.SetRTTStatsProvider(newStubRTTStats())
-	if cwnd10G := bs10G.GetCongestionWindow(); cwnd10G < 100*1024*1024 {
-		t.Fatalf("expected 10 Gbps Brutal cold-start cwnd >= 100 MiB (no 6 MiB cap), got %d", cwnd10G)
+	if cwnd10G := bs10G.GetCongestionWindow(); cwnd10G != 64*1024*1024 {
+		t.Fatalf("expected 10 Gbps Brutal cold-start cwnd == 64 MiB (no 6 MiB cap), got %d", cwnd10G)
 	}
 }

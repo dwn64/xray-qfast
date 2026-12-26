@@ -236,6 +236,13 @@ func (m *outgoingStreamsMap[T]) maybeUnblockOpenSync() {
 	}
 }
 
+func (m *outgoingStreamsMap[T]) hasOpenStreams() bool {
+	m.mutex.RLock()
+	n := len(m.streams)
+	m.mutex.RUnlock()
+	return n > 0
+}
+
 func (m *outgoingStreamsMap[T]) CloseWithError(err error) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()

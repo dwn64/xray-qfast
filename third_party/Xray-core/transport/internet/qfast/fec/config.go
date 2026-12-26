@@ -36,13 +36,16 @@ const (
 	MaxPeerStates, MaxGroupsPerPeer           = 4096, 512
 	UnauthMaxGroupsPerPeer                    = 2
 	DefaultMaxRXShardBytes                    = 64 * 1024 * 1024
-	DefaultServerMaxRXShardBytes              = 256 * 1024 * 1024
+	DefaultServerMaxRXShardBytes              = 128 * 1024 * 1024
 	UnauthMaxRXShardBytes                     = 2 * 1024 * 1024
 	UnauthMaxPeersPerIP                       = 4
 	UnauthMaxTotalPeers                       = 64
 	DefaultMaxOverhead                        = 50
 	DefaultBandwidthMaxOH                     = 40
 	DefaultZeroRetxMaxOH                      = 100
+	DefaultZeroRetxBulkMaxOH                  = 50
+	DefaultBandwidthBulkMaxOH                 = 30
+	DefaultBalancedBulkMaxOH                  = 40
 	DefaultSmallThreshold                     = 256
 	MediumThreshold                           = 680
 	maxInterleave                             = 4
@@ -198,14 +201,13 @@ func encodeFeedback(dst []byte, m feedbackMsg) {
 	be.PutUint16(dst[16:18], m.recovered)
 	be.PutUint16(dst[18:20], m.unrecovered)
 	be.PutUint32(dst[20:24], m.rxWireBytes)
-	be.PutUint32(dst[24:28], uint32(m.deliveryBps))
+	be.PutUint32(dst[24:28], uint32(min(m.deliveryBps, uint64(^uint32(0)))))
 	be.PutUint16(dst[28:30], m.reorderPkts)
 	be.PutUint16(dst[30:32], m.reorderAgeMs)
 	be.PutUint16(dst[32:34], m.owdDeltaMs)
 	be.PutUint16(dst[34:36], m.lossRuns)
-	// Store upper 32 bits of 64-bit deliveryBps in formerly reserved bytes [36:40]:
-	// bit-identical (0) to v1.5.0 for all rates < 34.36 Gbps, seamless >34 Gbps between upgraded peers.
-	be.PutUint32(dst[36:40], uint32(m.deliveryBps>>32))
+	// Bytes [36:40] stay reserved (0) for future protocol extensions; uint32 bytes/s already covers 34.36 Gbps.
+	be.PutUint32(dst[36:40], 0)
 }
 
 func decodeFeedback(src []byte) (feedbackMsg, bool) {
@@ -214,7 +216,7 @@ func decodeFeedback(src []byte) (feedbackMsg, bool) {
 	}
 	be := binary.BigEndian
 	wb := be.Uint32(src[20:24])
-	delivBps := (uint64(be.Uint32(src[36:40])) << 32) | uint64(be.Uint32(src[24:28]))
+	delivBps := uint64(be.Uint32(src[24:28]))
 	return feedbackMsg{
 		windowMs: be.Uint16(src[2:4]), sessionID: be.Uint32(src[4:8]), rawLossBps: be.Uint16(src[8:10]),
 		maxBurst: src[10], flags: src[11], rxTotal: be.Uint16(src[12:14]), lostTotal: be.Uint16(src[14:16]),

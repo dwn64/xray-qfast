@@ -105,6 +105,29 @@ func TestOWDBaselineDriftPeriodicMicroDrain(t *testing.T) {
 	if st := s.Snapshot().State; st != "drain" {
 		t.Fatalf("expected 20s OWD baseline-drift guard to trigger diagnostic drain, got state=%s", st)
 	}
+
+	// External shared queue already captured in extQueueFloorMs (so effQueueMs <= qLow)
+	// must NOT trigger spurious 20-second periodic Drain sawtooth dips.
+	sExt := NewSenderWithMode(20_000_000, 0, true, ModeBandwidth, nil)
+	sExt.SetRTTStatsProvider(&stubRTT{min: 100 * time.Millisecond, smoothed: 120 * time.Millisecond, latest: 120 * time.Millisecond, has: true})
+	nowExt := time.Now()
+	sExt.lastSampleAt = nowExt
+	sExt.lastLowQueueAt = nowExt.Add(-25 * time.Second)
+	sExt.extQueueFloorMs = 55.0
+	sExt.probeCooldown = time.Hour
+
+	nowExt = nowExt.Add(100 * time.Millisecond)
+	sExt.sentWireBytes.Add(2_000_000)
+	sExt.onFeedbackAt(fec.LinkFeedback{
+		WindowMs:    100,
+		RxTotal:     120,
+		RxWireBytes: 2_000_000,
+		DeliveryBps: 20_000_000,
+		OWDDeltaMs:  55,
+	}, nowExt, true)
+	if st := sExt.Snapshot().State; st == "drain" {
+		t.Fatalf("external shared queue triggered spurious 20s periodic Drain sawtooth")
+	}
 }
 
 func TestUrgentShortWindowLegacyZeroDeliverySynthesizesRateAndDetectsPolicer(t *testing.T) {
@@ -138,18 +161,17 @@ func TestUrgentShortWindowLegacyZeroDeliverySynthesizesRateAndDetectsPolicer(t *
 	}
 }
 
-func TestAdaptiveFullScale64KbpsTo40GbpsSymmetricAndNoPolicerPacerLock(t *testing.T) {
+func TestAdaptiveTerrestrialScale256KbpsTo10GbpsAndNoPolicerPacerLock(t *testing.T) {
 	dt := 100 * time.Millisecond
 
-	// 1. Ultra-weak links (64 Kbps, 128 Kbps, 256 Kbps) below legacy 500 Kbps minWireBps floor.
+	// 1. Weak terrestrial/cellular links (256 Kbps, 512 Kbps) below legacy 500 Kbps floor.
 	for _, tc := range []struct {
 		name    string
 		capKbps float64
 		rttMs   int
 	}{
-		{"64Kbps-edge", 64, 180},
-		{"128Kbps-roam", 128, 160},
 		{"256Kbps-cell", 256, 140},
+		{"512Kbps-weak", 512, 120},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			capBps := uint64(tc.capKbps * 1000 / 8)
@@ -168,21 +190,27 @@ func TestAdaptiveFullScale64KbpsTo40GbpsSymmetricAndNoPolicerPacerLock(t *testin
 			}
 			gotKbps := float64(s.Snapshot().CruiseWireBps) * 8 / 1000
 			if gotKbps < tc.capKbps*0.65 || gotKbps > tc.capKbps*1.25 {
-				t.Fatalf("%s failed to converge below 500 Kbps floor: got %.1f Kbps (want [%.1f..%.1f])",
+				t.Fatalf("%s failed to converge: got %.1f Kbps (want [%.1f..%.1f])",
 					tc.name, gotKbps, tc.capKbps*0.65, tc.capKbps*1.25)
 			}
 		})
 	}
 
-	// 2. Symmetric high-speed client upload (2.5 Gbps, isServer=false) and 40 Gbps DC link (> legacy 10G cap).
+	// 2. High-speed client upload (2.5 Gbps) and server downlink (10 Gbps), plus faster server cold-start.
+	srvCold := NewSenderWithMode(0, 0, true, ModeZeroRetx, nil)
+	cliCold := NewSenderWithMode(0, 0, false, ModeZeroRetx, nil)
+	if srvCold.TargetWireBps() <= cliCold.TargetWireBps() {
+		t.Fatalf("expected server downlink cold-start (%d) > client uplink cold-start (%d)",
+			srvCold.TargetWireBps(), cliCold.TargetWireBps())
+	}
 	for _, tc := range []struct {
 		name    string
 		capMbps float64
 		rttMs   int
 		server  bool
 	}{
-		{"2.5G-symmetric-client-ul", 2500, 30, false},
-		{"40G-dc-dl", 40000, 5, true},
+		{"2.5G-client-ul", 2500, 30, false},
+		{"10G-server-dl", 10000, 5, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			capBps := uint64(tc.capMbps * 1e6 / 8)
@@ -201,7 +229,7 @@ func TestAdaptiveFullScale64KbpsTo40GbpsSymmetricAndNoPolicerPacerLock(t *testin
 			}
 			gotMbps := float64(s.Snapshot().CruiseWireBps) * 8 / 1e6
 			if gotMbps < tc.capMbps*0.85 || gotMbps > tc.capMbps*1.12 {
-				t.Fatalf("%s failed scale-invariant convergence: got %.1f Mbps (want [%.1f..%.1f])",
+				t.Fatalf("%s failed convergence: got %.1f Mbps (want [%.1f..%.1f])",
 					tc.name, gotMbps, tc.capMbps*0.85, tc.capMbps*1.12)
 			}
 		})
@@ -240,19 +268,21 @@ func TestAdaptiveFullScale64KbpsTo40GbpsSymmetricAndNoPolicerPacerLock(t *testin
 		}
 	})
 
-	// 4. Low-RTT DC/LAN (2ms) and GEO satellite (800ms) queue threshold scaling.
-	t.Run("QueueThresholdsScaleFor2msLANAnd800msSatellite", func(t *testing.T) {
+	// 4. Terrestrial RTT bounds: crisp 2ms LAN scaling, capped strictly at 500ms (no >500ms satellite bloat).
+	t.Run("QueueThresholdsScale2msTo500msCap", func(t *testing.T) {
 		s := NewSenderWithMode(0, 0, true, ModeZeroRetx, nil)
 		s.mu.Lock()
 		s.owdJitterMs = 1.0
 		qLowLAN, qHighLAN, _ := s.queueThresholdsLocked(2 * time.Millisecond)
-		qLowSat, qHighSat, _ := s.queueThresholdsLocked(800 * time.Millisecond)
+		qLow500, qHigh500, qSev500 := s.queueThresholdsLocked(500 * time.Millisecond)
+		qLowPolluted, qHighPolluted, qSevPolluted := s.queueThresholdsLocked(1500 * time.Millisecond)
 		s.mu.Unlock()
 		if qLowLAN > 4 || qHighLAN > 12 {
-			t.Fatalf("2ms LAN queue thresholds too loose (legacy 15ms RTT floor): qLow=%d qHigh=%d", qLowLAN, qHighLAN)
+			t.Fatalf("2ms LAN queue thresholds too loose: qLow=%d qHigh=%d", qLowLAN, qHighLAN)
 		}
-		if qLowSat < 90 || qHighSat < 300 {
-			t.Fatalf("800ms satellite queue thresholds clipped at legacy 600ms ceiling: qLow=%d qHigh=%d", qLowSat, qHighSat)
+		if qLowPolluted != qLow500 || qHighPolluted != qHigh500 || qSevPolluted != qSev500 {
+			t.Fatalf("RTT >500ms must clamp to 500ms terrestrial ceiling: 500ms=(%d,%d,%d) 1500ms=(%d,%d,%d)",
+				qLow500, qHigh500, qSev500, qLowPolluted, qHighPolluted, qSevPolluted)
 		}
 	})
 }

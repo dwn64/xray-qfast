@@ -192,3 +192,177 @@ func TestDialerProactivelyReconnectsStaleWallClockConn(t *testing.T) {
 		t.Fatalf("echo 2 over fresh 0-RTT conn failed: buf=%q err=%v", buf, err)
 	}
 }
+
+type countingPacketConn struct {
+	net.PacketConn
+	rxPkts atomic.Int64
+	txPkts atomic.Int64
+}
+
+func (c *countingPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err == nil && n > 0 {
+		c.rxPkts.Add(1)
+	}
+	return n, addr, err
+}
+
+func (c *countingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if err == nil && n > 0 {
+		c.txPkts.Add(1)
+	}
+	return n, err
+}
+
+// TestOnDemandKeepAliveSilencesIdleConnAndProtectsActiveFlows verifies:
+//  1. With zero open TCP streams and zero active UDP sessions, KeepAlive PINGs are suppressed
+//     so mobile radios can sleep, the QUIC connection silently closes on MaxIdleTimeout, and
+//     watchConn releases client resources automatically (0-RTT reconnects on next dial).
+//  2. While an open TCP stream or active UDP session exists, KeepAlive PINGs keep the
+//     connection alive past MaxIdleTimeout.
+func TestOnDemandKeepAliveSilencesIdleConnAndProtectsActiveFlows(t *testing.T) {
+	srvRaw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvRaw.Close()
+
+	srvCount := &countingPacketConn{PacketConn: srvRaw}
+	psk := "on-demand-keepalive-psk"
+	srvTr := &quic.Transport{Conn: srvCount}
+	defer srvTr.Close()
+	ln, err := srvTr.ListenPSK(&quic.PSKConfig{Key: []byte(psk)}, &quic.Config{
+		MaxIdleTimeout:  2 * time.Second,
+		EnableDatagrams: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, aerr := ln.Accept(context.Background())
+			if aerr != nil {
+				return
+			}
+			go func(conn *quic.Conn) {
+				for {
+					st, serr := conn.AcceptStream(conn.Context())
+					if serr != nil {
+						return
+					}
+					go func(s *quic.Stream) {
+						buf := make([]byte, 64)
+						for {
+							n, rerr := s.Read(buf)
+							if n > 0 {
+								_, _ = s.Write(buf[:n])
+							}
+							if rerr != nil {
+								_ = s.Close()
+								return
+							}
+						}
+					}(st)
+				}
+			}(c)
+		}
+	}()
+
+	srvAddr := srvRaw.LocalAddr().(*net.UDPAddr)
+	cli := &client{
+		dest: xnet.UDPDestination(xnet.IPAddress(srvAddr.IP.To4()), xnet.Port(srvAddr.Port)),
+		psk:  psk,
+		config: &Config{
+			IdleTimeoutSec: 2,
+			KeepAliveSec:   1,
+			Fec:            &FECConfig{Mode: "off"},
+		},
+	}
+	defer cli.clean(true)
+
+	// Part 1: Active TCP stream MUST stay alive beyond IdleTimeoutSec=2s via KeepAliveSec=1s.
+	scActive, err := cli.openTCP(context.Background())
+	if err != nil {
+		t.Fatalf("openTCP active: %v", err)
+	}
+	if _, err := scActive.Write([]byte("ping")); err != nil {
+		t.Fatalf("write active 1: %v", err)
+	}
+	_ = scActive.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(scActive, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("echo active 1 failed: buf=%q err=%v", buf, err)
+	}
+
+	// Keep the stream open and quiet for 2.4s (> 2s IdleTimeoutSec): KeepAlive must preserve it.
+	time.Sleep(2400 * time.Millisecond)
+	if _, err := scActive.Write([]byte("pong")); err != nil {
+		t.Fatalf("active stream died despite KeepAliveSec=1s: %v", err)
+	}
+	_ = scActive.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(scActive, buf); err != nil || string(buf) != "pong" {
+		t.Fatalf("echo active 2 failed: buf=%q err=%v", buf, err)
+	}
+
+	// Part 2: Close the last stream -> Wait for FIN/ACK deletion, then verify ZERO idle packets
+	// are sent and the connection silently closes and cleans up via watchConn.
+	_ = scActive.Close()
+	time.Sleep(250 * time.Millisecond)
+
+	cli.mu.Lock()
+	origConn := cli.conn
+	cli.mu.Unlock()
+	if origConn == nil {
+		t.Fatal("expected origConn still open immediately after stream close")
+	}
+
+	srvCount.rxPkts.Store(0)
+	time.Sleep(2400 * time.Millisecond)
+
+	if idleRx := srvCount.rxPkts.Load(); idleRx != 0 {
+		t.Fatalf("idle 0-stream connection sent %d wire packet(s) instead of staying silent (battery drain!)", idleRx)
+	}
+	if origConn.Context().Err() == nil {
+		t.Fatal("expected idle 0-stream QUIC connection to close on MaxIdleTimeout")
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		cli.mu.Lock()
+		cleaned := cli.conn == nil
+		cli.mu.Unlock()
+		if cleaned {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cli.mu.Lock()
+	cleaned := cli.conn == nil
+	cli.mu.Unlock()
+	if !cleaned {
+		t.Fatal("expected event-driven watchConn to clean up idle client connection")
+	}
+
+	// Part 3: Next Dial transparently reconnects in 0-RTT, and an active UDP session also retains KeepAlive.
+	uc, err := cli.openUDP(context.Background())
+	if err != nil {
+		t.Fatalf("openUDP after idle close: %v", err)
+	}
+	if _, err := uc.Write(make([]byte, 16)); err != nil {
+		t.Fatalf("udp write: %v", err)
+	}
+	cli.mu.Lock()
+	udpConn := cli.conn
+	cli.mu.Unlock()
+	time.Sleep(2400 * time.Millisecond)
+	if udpConn.Context().Err() != nil {
+		t.Fatal("expected active UDP session to retain KeepAlive beyond 2s IdleTimeoutSec")
+	}
+	_ = uc.Close()
+	time.Sleep(2400 * time.Millisecond)
+	if udpConn.Context().Err() == nil {
+		t.Fatal("expected connection to idle-close once UDP session closed")
+	}
+}

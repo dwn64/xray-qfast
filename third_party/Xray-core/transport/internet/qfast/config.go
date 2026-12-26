@@ -21,8 +21,8 @@ const (
 	OuterHeaderOverhead, MinMTU, DefaultMTU, MaxMTU = 60, 860, 1280, 1500
 
 	DefaultInitStreamWindow, DefaultInitConnWindow           = 8 * 1024 * 1024, 20 * 1024 * 1024
-	DefaultMaxStreamWindowServer, DefaultMaxConnWindowServer = 128 * 1024 * 1024, 256 * 1024 * 1024
-	DefaultMaxStreamWindowClient, DefaultMaxConnWindowClient = 256 * 1024 * 1024, 512 * 1024 * 1024
+	DefaultMaxStreamWindowServer, DefaultMaxConnWindowServer = 48 * 1024 * 1024, 128 * 1024 * 1024
+	DefaultMaxStreamWindowClient, DefaultMaxConnWindowClient = 64 * 1024 * 1024, 160 * 1024 * 1024
 
 	DefaultMaxIncomingStream, DefaultIdleTimeoutSec, DefaultKeepAliveSec = 2048, 30, 10
 	DefaultUDPIdleTimeoutSec, DefaultReplayWindowSec, udpMessageChanSize = 60, 300, 1024
@@ -33,7 +33,6 @@ const (
 	closeErrMTUMismatch    quic.ApplicationErrorCode = 0x4d54
 	closeErrInvalidControl quic.ApplicationErrorCode = 0x4943
 	closeErrAuthRevoked    quic.ApplicationErrorCode = 0x4152
-	idleCleanupInterval                              = time.Second
 )
 
 // UserValidator supplies the active multi-user PSK keyring and resolves authenticated user identities.
@@ -189,7 +188,8 @@ func (c *Config) BuildQUICConfig(isServer bool) *quic.Config {
 		InitialStreamReceiveWindow: initSW, MaxStreamReceiveWindow: maxSW,
 		InitialConnectionReceiveWindow: initCW, MaxConnectionReceiveWindow: maxCW,
 		MaxIdleTimeout: time.Duration(idleSec) * time.Second, KeepAlivePeriod: time.Duration(keepSec) * time.Second,
-		MaxIncomingStreams: maxStreams, MaxIncomingUniStreams: 16,
+		KeepAliveOnlyWhenActive: !isServer && keepSec > 0,
+		MaxIncomingStreams:      maxStreams, MaxIncomingUniStreams: 16,
 	}
 }
 

@@ -15,8 +15,9 @@ const (
 	maxBurstPackets               = 10
 	maxBurstPacingDelayMultiplier = 2
 	lowRateBurstTargetDelay       = 6 * time.Millisecond
-	maxObservedWakeup             = 6 * time.Millisecond
-	maxPacingWakeupSample         = 10 * time.Millisecond
+	maxObservedWakeup             = 3 * time.Millisecond
+	maxWakeupOvershoot            = 3 * time.Millisecond
+	minTrackedWakeup              = 100 * time.Microsecond
 	nsPerSecond                   = 1_000_000_000
 )
 
@@ -97,22 +98,22 @@ func (p *Pacer) pacingDelay() time.Duration {
 	return congestion.MinPacingDelay
 }
 
-func (p *Pacer) effectiveBurstDuration(wakeHint time.Duration) time.Duration {
+func (p *Pacer) effectiveBurstDuration() time.Duration {
 	dur := maxBurstPacingDelayMultiplier * p.pacingDelay()
 	if dNs := p.maxBurstDurNs.Load(); dNs > 0 {
 		dur = time.Duration(dNs)
 	}
-	if wake := max(p.wakeupEWMA, wakeHint); wake > 0 {
-		// Automatically absorb OS timer coarseness (e.g. 1-2ms Windows/Android wakeups)
-		// so pacing never silently discards bandwidth tokens between wakeups.
-		wakeDur := min(wake+wake/4, maxObservedWakeup)
+	if p.wakeupEWMA > 0 {
+		// Smoothly absorb sustained OS timer coarseness (e.g. 1-2ms Windows/Android wakeups)
+		// without letting isolated app pauses inflate policer bursts.
+		wakeDur := min(p.wakeupEWMA+p.wakeupEWMA/8, maxObservedWakeup)
 		dur = max(dur, wakeDur)
 	}
 	return dur
 }
 
-func (p *Pacer) maxBurstSize(bw congestion.ByteCount, wakeHint time.Duration) congestion.ByteCount {
-	burstNs := uint64(p.effectiveBurstDuration(wakeHint).Nanoseconds())
+func (p *Pacer) maxBurstSize(bw congestion.ByteCount) congestion.ByteCount {
+	burstNs := uint64(p.effectiveBurstDuration().Nanoseconds())
 	pktCount := congestion.ByteCount(maxBurstPackets)
 	if p.tightBurstCap.Load() {
 		pktCount = minBurstPackets
@@ -144,13 +145,20 @@ func (p *Pacer) maxBurstSize(bw congestion.ByteCount, wakeHint time.Duration) co
 // SentPacket deducts size bytes from the pacing budget at sendTime.
 func (p *Pacer) SentPacket(sendTime monotime.Time, size congestion.ByteCount) {
 	if !p.lastScheduledWake.IsZero() {
-		if !p.lastSentTime.IsZero() && sendTime.After(p.lastScheduledWake) {
-			actual := sendTime.Sub(p.lastSentTime)
-			if actual >= p.pacingDelay() && actual <= maxPacingWakeupSample {
-				sample := min(actual, maxObservedWakeup)
-				if p.wakeupEWMA == 0 {
-					p.wakeupEWMA = sample
-				} else {
+		if !p.lastSentTime.IsZero() {
+			overshoot := sendTime.Sub(p.lastScheduledWake)
+			if overshoot <= 0 {
+				// Timely wakeup: decay any previous coarse-timer estimate back toward zero
+				// so policer burst smoothing recovers as soon as timer jitter clears.
+				p.wakeupEWMA = (p.wakeupEWMA * 7) / 8
+				if p.wakeupEWMA < minTrackedWakeup {
+					p.wakeupEWMA = 0
+				}
+			} else if overshoot <= maxWakeupOvershoot {
+				// Small bounded overshoot matches OS timer quantization; ignore larger gaps
+				// which represent app-level pauses or CWND stalls rather than timer lag.
+				if actual := sendTime.Sub(p.lastSentTime); actual >= p.pacingDelay() {
+					sample := min(actual, maxObservedWakeup)
 					p.wakeupEWMA = (p.wakeupEWMA*7 + sample) / 8
 				}
 			}
@@ -173,13 +181,7 @@ func (p *Pacer) SentPacket(sendTime monotime.Time, size congestion.ByteCount) {
 // Budget returns the currently available burst bytes at now.
 func (p *Pacer) Budget(now monotime.Time) congestion.ByteCount {
 	bw := p.getBandwidth()
-	var wakeHint time.Duration
-	if !p.lastScheduledWake.IsZero() && !p.lastSentTime.IsZero() && now.After(p.lastScheduledWake) {
-		if actual := now.Sub(p.lastSentTime); actual <= maxPacingWakeupSample {
-			wakeHint = min(actual, maxObservedWakeup)
-		}
-	}
-	maxBurst := p.maxBurstSize(bw, wakeHint)
+	maxBurst := p.maxBurstSize(bw)
 	if p.lastSentTime.IsZero() {
 		return maxBurst
 	}

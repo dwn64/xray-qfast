@@ -1255,10 +1255,25 @@ type rxSnapItem struct {
 }
 
 func (pc *PacketConn) flushLoop() {
-	timer, gcTicker := time.NewTimer(time.Hour), time.NewTicker(15*time.Second)
+	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
-	defer gcTicker.Stop()
+
+	var gcCh <-chan time.Time
+	var gcTicker *time.Ticker
+	var gcTimer *time.Timer
+	var gcArmed bool
+	if pc.cfg.IsServer {
+		gcTicker = time.NewTicker(15 * time.Second)
+		defer gcTicker.Stop()
+		gcCh = gcTicker.C
+	} else {
+		// Client connections only ever talk to one server: avoid unconditional 15s CPU wakeups
+		// when idle, and only arm a one-shot GC timer while buffered RX shards exist.
+		gcTimer = time.NewTimer(time.Hour)
+		gcTimer.Stop()
+		defer gcTimer.Stop()
+	}
 
 	var txSnap []*txPeer
 	var pending []pendingParity
@@ -1266,12 +1281,22 @@ func (pc *PacketConn) flushLoop() {
 	var rxSnap []rxSnapItem
 	var rxClean []*rxPeer
 	for {
+		if !pc.cfg.IsServer {
+			if gcArmed {
+				gcCh = gcTimer.C
+			} else {
+				gcCh = nil
+			}
+		}
 		select {
 		case <-pc.closed:
 			return
 		case <-pc.flushWake:
 		case <-timer.C:
-		case <-gcTicker.C:
+		case <-gcCh:
+			if !pc.cfg.IsServer {
+				gcArmed = false
+			}
 			pc.gcIdlePeers(time.Now())
 		}
 		now := time.Now()
@@ -1296,6 +1321,16 @@ func (pc *PacketConn) flushLoop() {
 		clear(pendingFBs)
 		if nextDue > 0 {
 			timer.Reset(nextDue)
+		}
+		if !pc.cfg.IsServer {
+			hasShards := pc.rxBudget.authUsed.Load()+pc.rxBudget.unauthUsed.Load() > 0
+			if hasShards && !gcArmed {
+				gcTimer.Reset(15 * time.Second)
+				gcArmed = true
+			} else if !hasShards && gcArmed {
+				gcTimer.Stop()
+				gcArmed = false
+			}
 		}
 	}
 }

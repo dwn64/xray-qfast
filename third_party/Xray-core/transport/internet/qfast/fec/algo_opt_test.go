@@ -504,50 +504,65 @@ func TestRSClosedForm1And2ErasureBitExactZeroAlloc(t *testing.T) {
 	}
 }
 
-func TestFeedbackV264BitDeliveryBpsBackwardCompatible(t *testing.T) {
-	// 1. Rates < 34.36 Gbps must encode zero in bytes [36:40] (bit-identical to v1.5.0).
-	var wireLow [FeedbackSize]byte
-	mLow := feedbackMsg{sessionID: 0x11223344, windowMs: 100, deliveryBps: 125_000_000} // 1 Gbps
-	encodeFeedback(wireLow[:], mLow)
-	if !bytes.Equal(wireLow[36:40], []byte{0, 0, 0, 0}) {
-		t.Fatalf("rates < 34.36 Gbps must keep reserved bytes [36:40] zero for v1.5.0 compat, got %x", wireLow[36:40])
-	}
-	gotLow, ok := decodeFeedback(wireLow[:])
-	if !ok || gotLow.deliveryBps != mLow.deliveryBps {
-		t.Fatalf("1 Gbps feedback round-trip failed: ok=%v got=%d want=%d", ok, gotLow.deliveryBps, mLow.deliveryBps)
+func TestFeedbackV2ReservedBytesZeroAndUint32Saturation(t *testing.T) {
+	// 1. Normal rates (1 Gbps, 10 Gbps) round-trip accurately while keeping reserved bytes [36:40] zero.
+	for _, bps := range []uint64{125_000_000, 1_250_000_000} {
+		var wire [FeedbackSize]byte
+		encodeFeedback(wire[:], feedbackMsg{sessionID: 0x11223344, windowMs: 100, deliveryBps: bps})
+		if !bytes.Equal(wire[36:40], []byte{0, 0, 0, 0}) {
+			t.Fatalf("reserved bytes [36:40] must remain zero, got %x", wire[36:40])
+		}
+		got, ok := decodeFeedback(wire[:])
+		if !ok || got.deliveryBps != bps {
+			t.Fatalf("feedback round-trip failed: ok=%v got=%d want=%d", ok, got.deliveryBps, bps)
+		}
 	}
 
-	// 2. Rates > 34.36 Gbps (50 Gbps, 100 Gbps) preserve exact 64-bit deliveryBps via [36:40].
-	for _, bps := range []uint64{6_250_000_000, 12_500_000_000} {
-		var wireHi [FeedbackSize]byte
-		encodeFeedback(wireHi[:], feedbackMsg{sessionID: 0x55667788, windowMs: 100, deliveryBps: bps})
-		gotHi, ok := decodeFeedback(wireHi[:])
-		if !ok || gotHi.deliveryBps != bps {
-			t.Fatalf("64-bit deliveryBps round-trip failed: ok=%v got=%d want=%d", ok, gotHi.deliveryBps, bps)
-		}
+	// 2. Rates above uint32 ceiling (>34.36 Gbps) saturate cleanly to MaxUint32 without consuming [36:40].
+	var wireSat [FeedbackSize]byte
+	encodeFeedback(wireSat[:], feedbackMsg{sessionID: 0x55667788, windowMs: 100, deliveryBps: 10_000_000_000})
+	if !bytes.Equal(wireSat[36:40], []byte{0, 0, 0, 0}) {
+		t.Fatalf("saturated deliveryBps must still keep reserved bytes [36:40] zero, got %x", wireSat[36:40])
+	}
+	gotSat, ok := decodeFeedback(wireSat[:])
+	if !ok || gotSat.deliveryBps != uint64(^uint32(0)) {
+		t.Fatalf("expected uint32 saturation %d, got ok=%v val=%d", uint64(^uint32(0)), ok, gotSat.deliveryBps)
 	}
 }
 
-func TestLowRateDeliveryBpsVisibleDownTo64Kbps(t *testing.T) {
-	// Simulate 65 Kbps (~8.1 KB/s): one 1220B packet every 150ms.
-	// Previously, 8 KiB / 160ms minimum returned DeliveryBps == 0 forever!
+func TestDeliveryBpsHandles256KbpsAndIgnoresSparseAppPauses(t *testing.T) {
+	// 1. Continuous 256 Kbps (~32 KB/s, one 1220B packet every 38ms) is measured accurately.
 	now := time.Now()
 	rp := newRXPeer(99, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9900}, true, now)
 	var lastDeliv uint64
-	for step := range 8 {
-		ts := now.Add(time.Duration(step) * 150 * time.Millisecond)
+	for step := range 10 {
+		ts := now.Add(time.Duration(step) * 38 * time.Millisecond)
 		rp.loss.recordWireArrival(1220, ts)
 		rp.loss.rxTotal++
 		if fb := rp.maybeBuildFeedback(ts, true, nil); fb != nil && fb.deliveryBps > 0 {
 			lastDeliv = fb.deliveryBps
 		}
 	}
-	if lastDeliv < 6_000 || lastDeliv > 11_000 {
-		t.Fatalf("expected 65 Kbps link (~8133 B/s) deliveryBps in [6000..11000], got %d", lastDeliv)
+	if lastDeliv < 26_000 || lastDeliv > 38_000 {
+		t.Fatalf("expected 256 Kbps link (~32100 B/s) deliveryBps in [26000..38000], got %d", lastDeliv)
+	}
+
+	// 2. Sparse web/chat traffic (2 packets, 400ms app pause, 2 packets) MUST reset at >=250ms
+	//    and return DeliveryBps == 0 instead of synthesizing a bogus ~40-60 Kbps rate.
+	rpSparse := newRXPeer(100, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9901}, true, now)
+	rpSparse.loss.recordWireArrival(1220, now)
+	rpSparse.loss.recordWireArrival(1220, now.Add(10*time.Millisecond))
+	rpSparse.loss.rxTotal += 2
+	// 400ms natural app pause between bursts:
+	rpSparse.loss.recordWireArrival(1220, now.Add(410*time.Millisecond))
+	rpSparse.loss.recordWireArrival(1220, now.Add(420*time.Millisecond))
+	rpSparse.loss.rxTotal += 2
+	if got := rpSparse.loss.computeDeliveryBps(420 * time.Millisecond); got != 0 {
+		t.Fatalf("sparse traffic across 400ms pause synthesized bogus DeliveryBps=%d (want 0)", got)
 	}
 }
 
-func TestMTUScaledMediumThresholdAndNoStaticTierClipping(t *testing.T) {
+func TestMTUScaledMediumThresholdAndPracticalBulkOverheadCaps(t *testing.T) {
 	c860 := Config{MaxPayload: 800, SmallThreshold: 256}.normalized()
 	c1280 := Config{MaxPayload: 1220, SmallThreshold: 256}.normalized()
 	c1500 := Config{MaxPayload: 1440, SmallThreshold: 256}.normalized()
@@ -556,12 +571,23 @@ func TestMTUScaledMediumThresholdAndNoStaticTierClipping(t *testing.T) {
 			c860.mediumThreshold(), c1280.mediumThreshold(), c1500.mediumThreshold())
 	}
 
-	ac := newAdaptiveController(Config{Mode: ModeAuto, Profile: ProfileBandwidth, MaxOverhead: 40}.normalized())
-	ac.mu.Lock()
-	ac.tier = TierMegaBulk
-	ac.storePackedLocked()
-	ac.mu.Unlock()
-	if got := ac.effectiveMaxOHPct(false); got != 40 {
-		t.Fatalf("expected continuous effectiveMaxOHPct == configured MaxOverhead (40), got %d (legacy static 12%% clip)", got)
+	// Auto bulk flows have practical safety caps (zero-retx 50%, bandwidth 30%) instead of 100% blowup,
+	// while small packets retain full protection and explicit user MaxOverhead overrides are honored.
+	acZR := newAdaptiveController(Config{Mode: ModeAuto, Profile: ProfileZeroRetx}.normalized())
+	if got := acZR.effectiveMaxOHPct(false); got != DefaultZeroRetxBulkMaxOH {
+		t.Fatalf("zero-retx bulk cap = %d%%, want %d%%", got, DefaultZeroRetxBulkMaxOH)
+	}
+	if got := acZR.effectiveMaxOHPct(true); got != DefaultZeroRetxMaxOH {
+		t.Fatalf("zero-retx small cap = %d%%, want %d%%", got, DefaultZeroRetxMaxOH)
+	}
+
+	acBW := newAdaptiveController(Config{Mode: ModeAuto, Profile: ProfileBandwidth}.normalized())
+	if got := acBW.effectiveMaxOHPct(false); got != DefaultBandwidthBulkMaxOH {
+		t.Fatalf("bandwidth bulk cap = %d%%, want %d%%", got, DefaultBandwidthBulkMaxOH)
+	}
+
+	acExplicit := newAdaptiveController(Config{Mode: ModeAuto, Profile: ProfileBandwidth, MaxOverhead: 40}.normalized())
+	if got := acExplicit.effectiveMaxOHPct(false); got != 40 {
+		t.Fatalf("explicit MaxOverhead override = %d%%, want 40%%", got)
 	}
 }

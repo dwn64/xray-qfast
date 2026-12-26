@@ -340,6 +340,13 @@ func (m *streamsMap) HandleTransportParameters(p *wire.TransportParameters) {
 	m.outgoingUniStreams.SetMaxStream(p.MaxUniStreamNum.StreamID(protocol.StreamTypeUni, m.perspective))
 }
 
+func (m *streamsMap) HasOpenStreams() bool {
+	m.mutex.Lock()
+	ob, ou, ib, iu := m.outgoingBidiStreams, m.outgoingUniStreams, m.incomingBidiStreams, m.incomingUniStreams
+	m.mutex.Unlock()
+	return ob.hasOpenStreams() || ou.hasOpenStreams() || ib.hasOpenStreams() || iu.hasOpenStreams()
+}
+
 func (m *streamsMap) CloseWithError(err error) {
 	m.outgoingBidiStreams.CloseWithError(err)
 	m.outgoingUniStreams.CloseWithError(err)

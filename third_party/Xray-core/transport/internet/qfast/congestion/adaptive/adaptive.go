@@ -32,8 +32,8 @@ const (
 	BiasZeroRetx  = 0.25
 	BiasBandwidth = 0.85
 
-	minWireBps            uint64 = 4_000           // 32 Kbps protocol sanity floor (supports 64-256 Kbps links)
-	maxSafeWireBps        uint64 = 125_000_000_000 // 1 Tbps arithmetic safety cap
+	minWireBps            uint64 = 25_000        // 200 Kbps terrestrial floor
+	maxSafeWireBps        uint64 = 4_000_000_000 // 32 Gbps single-connection safety cap (fits uint32 wire bytes/s)
 	ackFallbackStaleAfter        = 600 * time.Millisecond
 )
 
@@ -235,10 +235,14 @@ func (s *Sender) initColdCwnd() congestion.ByteCount {
 	return congestion.ByteCount(math.Round(float64(mds) * s.initCwndPkts))
 }
 
-// initStartupWireBps derives a symmetric, MTU-scaled initial pacing rate from initColdCwnd
-// instead of hardcoding fixed client/server Mbps values; real capacity is discovered closed-loop.
+// initStartupWireBps derives an MTU-scaled initial pacing rate from initColdCwnd without
+// hardcoded Mbps constants; server downlinks start faster for high-BDP downloads while
+// client uplinks start gentler for asymmetric broadband/cellular paths.
 func (s *Sender) initStartupWireBps() uint64 {
-	paceSec := s.lF(0.048, 0.036)
+	paceSec := s.lF(0.044, 0.032)
+	if s.isServer {
+		paceSec = s.lF(0.022, 0.016)
+	}
 	return uint64(float64(s.initColdCwnd()) / paceSec)
 }
 
@@ -296,14 +300,16 @@ func (s *Sender) bwCVLocked() float64 {
 }
 
 func (s *Sender) queueThresholdsLocked(minRTT time.Duration) (qLow, qHigh, qSevere uint16) {
-	rttMs := clamp(float64(minRTT)/float64(time.Millisecond), 1.0, 2000.0)
-	j := clamp(s.owdJitterMs, 1.0, max(65.0, 0.25*rttMs))
+	// Cap terrestrial/mobile base RTT at 500ms so bufferbloat or sleep-polluted minRTT
+	// samples can never relax congestion thresholds into satellite-scale delays.
+	rttMs := clamp(float64(minRTT)/float64(time.Millisecond), 1.0, 500.0)
+	j := clamp(s.owdJitterMs, 1.0, 65.0)
 	qLowFloor := min(s.lF(8, 16), max(2.0, s.lF(0.20, 0.35)*rttMs))
-	qLowCeil := max(s.lF(42, 72), s.lF(0.12, 0.22)*rttMs)
+	qLowCeil := s.lF(42, 72)
 	qHighAddFloor := min(s.lF(14, 34), max(4.0, s.lF(0.45, 0.85)*rttMs))
-	qHighAddCeil := max(s.lF(72, 165), s.lF(0.28, 0.65)*rttMs)
+	qHighAddCeil := s.lF(72, 165)
 	qSevAddFloor := min(s.lF(28, 60), max(8.0, s.lF(0.80, 1.25)*rttMs))
-	qSevAddCeil := max(s.lF(140, 225), s.lF(0.45, 0.80)*rttMs)
+	qSevAddCeil := s.lF(140, 225)
 	qLow = uint16(math.Round(clamp(s.lF(0.12, 0.25)*rttMs+0.70*j, qLowFloor, qLowCeil)))
 	qHigh = qLow + uint16(math.Round(max(2.5*j, clamp(s.lF(0.28, 0.74)*rttMs, qHighAddFloor, qHighAddCeil))))
 	qSevere = qHigh + uint16(math.Round(max(4.0*j, clamp(s.lF(0.50, 0.90)*rttMs, qSevAddFloor, qSevAddCeil))))
@@ -698,20 +704,20 @@ func (s *Sender) sampleMetricsLocked(
 	}
 	if delivBps == 0 {
 		mds := uint64(max(s.maxDatagramSize.Load(), int64(congestion.MinInitialPacketSize)))
-		minSingleBytes := max(uint64(2*mds), uint64(2048))
-		if fb.WindowMs >= 50 && (uint64(fb.RxWireBytes) >= minSingleBytes || (fb.WindowMs >= 80 && fb.RxTotal >= 2 && fb.RxWireBytes > 0)) {
+		minSingleBytes := max(uint64(4*mds), uint64(4096))
+		if fb.WindowMs >= 50 && uint64(fb.RxWireBytes) >= minSingleBytes {
 			delivBps = (uint64(fb.RxWireBytes) * 1000) / uint64(fb.WindowMs)
 		} else if fromFEC && fb.WindowMs > 0 {
-			// Synthesize sliding-window delivery rate across consecutive urgent/low-rate feedbacks
-			// (e.g. from legacy peers or ultra-weak links with sparse packet arrivals).
+			// Synthesize sliding-window delivery rate across consecutive urgent feedbacks
+			// (e.g. from legacy peers) without stitching across >=250ms sparse app pauses.
 			var sumMs, sumBytes uint64
 			for _, pt := range s.fbRateRing {
-				if pt.winMs > 0 && !pt.at.IsZero() && now.Sub(pt.at) <= 600*time.Millisecond {
+				if pt.winMs > 0 && !pt.at.IsZero() && now.Sub(pt.at) <= 250*time.Millisecond {
 					sumMs += uint64(pt.winMs)
 					sumBytes += uint64(pt.bytes)
 				}
 			}
-			if (sumMs >= 40 && sumBytes >= 6*1024) || (sumMs >= 120 && sumBytes >= minSingleBytes) {
+			if sumMs >= 40 && sumBytes >= 6*1024 {
 				delivBps = (sumBytes * 1000) / sumMs
 			}
 		}
@@ -735,9 +741,8 @@ func (s *Sender) sampleMetricsLocked(
 	queueMs := s.lastQueueMs
 	if hasQueue {
 		if s.hasRawQueue {
-			rttMsCap := clamp(float64(minRTT)/float64(time.Millisecond), 1.0, 2000.0)
-			if diff := math.Abs(float64(rawQueueMs) - float64(s.prevRawQueueMs)); diff <= max(180.0, 0.8*rttMsCap) {
-				s.owdJitterMs = clamp(ewmaDt(s.owdJitterMs, diff, 0.15, elapsed), 1.0, max(65.0, 0.25*rttMsCap))
+			if diff := math.Abs(float64(rawQueueMs) - float64(s.prevRawQueueMs)); diff <= 180.0 {
+				s.owdJitterMs = clamp(ewmaDt(s.owdJitterMs, diff, 0.15, elapsed), 1.0, 65.0)
 			}
 		}
 		s.prevRawQueueMs, s.hasRawQueue = rawQueueMs, true
@@ -760,9 +765,6 @@ func (s *Sender) sampleMetricsLocked(
 
 	rawLoss := float64(fb.RawLossBps) / 10000.0
 	qLow, qHigh, qSevere := s.queueThresholdsLocked(minRTT)
-	if hasQueue && queueMs <= qLow {
-		s.lastLowQueueAt = now
-	}
 	elapsedMs := uint64(max(int64(elapsed/time.Millisecond), 15))
 	minActiveBytes := max(uint64(256), min(uint64(6*1024), (curTarget*elapsedMs)/2000))
 	effActiveTarget := curTarget
@@ -830,6 +832,9 @@ func (s *Sender) sampleMetricsLocked(
 		}
 		if s.extQueueFloorMs > 5 {
 			effQueueMs = uint16(math.Round(max(0.0, float64(queueMs)-s.extQueueFloorMs*0.72)))
+		}
+		if effQueueMs <= qLow {
+			s.lastLowQueueAt = now
 		}
 		excess := clamp((float64(effQueueMs)-float64(qLow))/max(25.0, float64(qSevere-qLow)), 0, 1)
 		s.queueExcessBits.Store(math.Float32bits(float32(excess)))
@@ -1128,8 +1133,10 @@ func (s *Sender) stepCruiseLocked(c *fbContext) uint64 {
 			return s.cruiseBackoffLocked(c.now, c.minRTT, s.lMul(c.anchor, 0.95, 1.00), c.initGain, true)
 		}
 		// Guard against 20s OWD min-offset baseline drift (LEDBAT late-comer effect):
-		// if queue never dipped below qLow for >=20s, run one brief diagnostic drain to verify baseline.
-		if c.hasQueue && c.queueMs > c.qLow && !s.lastLowQueueAt.IsZero() &&
+		// only drain when effective (self-induced) queue stays meaningfully above qLow for >=20s,
+		// avoiding periodic 20s sawtooth dips on clean or external-shared-queue links.
+		driftThresh := c.qLow + max(uint16(10), c.qLow/2)
+		if c.hasQueue && c.effQueueMs >= driftThresh && !s.lastLowQueueAt.IsZero() &&
 			c.now.Sub(s.lastLowQueueAt) >= 20*time.Second && c.rawLoss < 0.05 {
 			s.lastLowQueueAt = c.now
 			return s.drainNowLocked(c)

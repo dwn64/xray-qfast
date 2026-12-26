@@ -22,14 +22,14 @@ const (
 	infBandwidth     = Bandwidth(math.MaxUint64)
 	BitsPerSecond    = Bandwidth(1)
 	BytesPerSecond   = 8 * BitsPerSecond
-	minBps           = 4096 // ~32.7 Kbps protocol sanity floor
+	minBps           = 25000 // 200 Kbps terrestrial floor
 	minCwndPackets   = 4
 	bwWindowSize     = 10
 	startupLossCount = 8
 	invalidPN        = congestion.PacketNumber(-1)
 	startupGrowth    = 1.25
 	lossThreshold    = 0.02
-	maxTrackedPNSpan = 262144
+	maxTrackedPNSpan = 131072
 
 	ProfileConservative Profile = "conservative"
 	ProfileStandard     Profile = "standard"

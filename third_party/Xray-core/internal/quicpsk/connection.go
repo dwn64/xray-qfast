@@ -915,10 +915,31 @@ func (c *Conn) nextIdleTimeoutTime() monotime.Time {
 	return c.idleTimeoutStartTime().Add(idleTimeout)
 }
 
+// HasOpenStreams reports whether the connection currently has at least one open stream.
+func (c *Conn) HasOpenStreams() bool {
+	if c.streamsMap == nil {
+		return false
+	}
+	return c.streamsMap.HasOpenStreams()
+}
+
+func (c *Conn) hasKeepAliveActivity() bool {
+	if c.streamsMap != nil && c.streamsMap.HasOpenStreams() {
+		return true
+	}
+	if c.config.KeepAliveShouldSend != nil && c.config.KeepAliveShouldSend() {
+		return true
+	}
+	return false
+}
+
 // Time when the next keep-alive packet should be sent.
 // It returns a zero time if no keep-alive should be sent.
 func (c *Conn) nextKeepAliveTime() monotime.Time {
 	if c.config.KeepAlivePeriod == 0 || c.keepAlivePingSent {
+		return 0
+	}
+	if c.config.KeepAliveOnlyWhenActive && !c.hasKeepAliveActivity() {
 		return 0
 	}
 	keepAliveInterval := max(c.keepAliveInterval, c.rttStats.PTO(true)*3/2)

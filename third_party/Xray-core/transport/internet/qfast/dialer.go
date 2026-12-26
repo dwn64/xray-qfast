@@ -5,6 +5,7 @@ import (
 	goerrors "errors"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -102,6 +103,16 @@ type client struct {
 	statsDone    <-chan struct{}
 }
 
+func (c *client) idleStaleAfter() time.Duration {
+	idleSec := uint32(DefaultIdleTimeoutSec)
+	if c.config != nil {
+		idleSec = defPos(c.config.IdleTimeoutSec, idleSec)
+	}
+	idle := time.Duration(idleSec) * time.Second
+	margin := min(5*time.Second, idle/4)
+	return idle - margin
+}
+
 func (c *client) staleAfter() time.Duration {
 	idleSec, keepSec := uint32(DefaultIdleTimeoutSec), uint32(DefaultKeepAliveSec)
 	disableKA := false
@@ -125,17 +136,39 @@ func (c *client) staleAfter() time.Duration {
 	return stale
 }
 
+func (c *client) hasActiveFlowsLocked() bool {
+	if c.conn != nil && c.conn.HasOpenStreams() {
+		return true
+	}
+	return c.udpSM != nil && c.udpSM.hasActiveSessions(time.Now())
+}
+
 func (c *client) activeLocked() bool {
 	if c.conn == nil || c.conn.Context().Err() != nil {
 		return false
 	}
-	if stale := c.staleAfter(); stale > 0 {
+	// Keep-alive PINGs are only sent while active streams or UDP sessions exist; when idle,
+	// evaluate staleness against the full idle timeout margin instead of keep-alive intervals.
+	stale := c.idleStaleAfter()
+	if c.hasActiveFlowsLocked() {
+		stale = c.staleAfter()
+	}
+	if stale > 0 {
 		wallElapsed := time.Duration(time.Now().UnixNano() - c.conn.LastPacketReceivedWallTime().UnixNano())
 		if wallElapsed >= stale {
 			return false
 		}
 	}
 	return true
+}
+
+func (c *client) watchConn(qc *quic.Conn) {
+	<-qc.Context().Done()
+	c.mu.Lock()
+	if c.conn == qc {
+		c.closeLocked()
+	}
+	c.mu.Unlock()
 }
 
 func (c *client) closeLocked() {
@@ -177,7 +210,14 @@ func (c *client) ensureConnLocked(ctx context.Context) error {
 	}
 
 	fc, pskCfg, tr := openQUICStack(rawPkt, c.config, c.psk, nil, false)
-	qc, err := tr.DialPSK(ctx, udpAddr, pskCfg, c.config.BuildQUICConfig(false))
+	var udpSMPtr atomic.Pointer[udpSessionManager]
+	qcfg := c.config.BuildQUICConfig(false)
+	if qcfg.KeepAliveOnlyWhenActive {
+		qcfg.KeepAliveShouldSend = func() bool {
+			return udpSMPtr.Load().hasActiveSessions(time.Now())
+		}
+	}
+	qc, err := tr.DialPSK(ctx, udpAddr, pskCfg, qcfg)
 	if err != nil {
 		_ = tr.Close()
 		_ = fc.Close()
@@ -213,6 +253,8 @@ func (c *client) ensureConnLocked(ctx context.Context) error {
 
 	c.rawConn, c.fecConn, c.tr, c.conn = rawPkt, fc, tr, qc
 	c.udpSM = startUDPSessions(qc, nil, clientUDPIdle, false)
+	udpSMPtr.Store(c.udpSM)
+	go c.watchConn(qc)
 	c.stopStats = make(chan struct{})
 	var ccSnapFn func() (adaptive.Stats, bool)
 	if as != nil {
@@ -315,29 +357,7 @@ func NewDialer(ctx context.Context, streamSettings *internet.MemoryStreamConfig)
 		settings: streamSettings,
 		clients:  make(map[dialerKey]*client),
 	}
-	go d.cleanLoop()
 	return d, nil
-}
-
-func (d *dialer) cleanLoop() {
-	ticker := time.NewTicker(idleCleanupInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-d.ctx.Done():
-			return
-		case <-ticker.C:
-			d.mu.RLock()
-			clients := make([]*client, 0, len(d.clients))
-			for _, c := range d.clients {
-				clients = append(clients, c)
-			}
-			d.mu.RUnlock()
-			for _, c := range clients {
-				c.clean(false)
-			}
-		}
-	}
 }
 
 func (d *dialer) Close() error {
@@ -404,20 +424,6 @@ var (
 	mgrMap  map[dialerKey]*client
 )
 
-func cleanClientsLoop() {
-	for range time.NewTicker(idleCleanupInterval).C {
-		mgrMu.RLock()
-		clients := make([]*client, 0, len(mgrMap))
-		for _, c := range mgrMap {
-			clients = append(clients, c)
-		}
-		mgrMu.RUnlock()
-		for _, c := range clients {
-			c.clean(false)
-		}
-	}
-}
-
 // Dial opens or reuses a multiplexed QFast QUIC connection and returns a stream or datagram conn.
 func Dial(
 	ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig,
@@ -429,7 +435,6 @@ func Dial(
 	dest.Network = net.Network_UDP
 	mgrOnce.Do(func() {
 		mgrMap = make(map[dialerKey]*client)
-		go cleanClientsLoop()
 	})
 	key := dialerKey{dest: dest, stream: streamSettings, psk: psk}
 	mgrMu.RLock()

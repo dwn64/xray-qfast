@@ -198,6 +198,17 @@ func (m *incomingStreamsMap[T]) deleteStream(id protocol.StreamID) error {
 	return nil
 }
 
+func (m *incomingStreamsMap[T]) hasOpenStreams() bool {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	for _, entry := range m.streams {
+		if !entry.shouldDelete {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *incomingStreamsMap[T]) CloseWithError(err error) {
 	m.mutex.Lock()
 	m.closeErr = err

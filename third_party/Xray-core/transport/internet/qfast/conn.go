@@ -263,6 +263,7 @@ type udpSessionManager struct {
 	nextID      uint32
 	addConn     func(stat.Connection)
 	idleTimeout time.Duration
+	wake        chan struct{}
 }
 
 func startUDPSessions(
@@ -274,13 +275,35 @@ func startUDPSessions(
 	}
 	sm := &udpSessionManager{
 		conn: conn, sessions: make(map[uint32]*DatagramConn), nextID: 1,
-		addConn: addConn, idleTimeout: effIdle,
+		addConn: addConn, idleTimeout: effIdle, wake: make(chan struct{}, 1),
 	}
 	if alwaysClean || idleTimeout > 0 {
 		go sm.cleanLoop()
 	}
 	go sm.run()
 	return sm
+}
+
+func (m *udpSessionManager) signalClean() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *udpSessionManager) hasActiveSessions(now time.Time) bool {
+	if m == nil {
+		return false
+	}
+	cutoff := now.Add(-m.idleTimeout).UnixNano()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, dc := range m.sessions {
+		if dc.lastActive.Load() >= cutoff {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *udpSessionManager) remove(id uint32) {
@@ -298,6 +321,7 @@ func (m *udpSessionManager) openClientSession() *DatagramConn {
 	dc := newDatagramConn(id, m.conn, m.remove)
 	m.sessions[id] = dc
 	m.mu.Unlock()
+	m.signalClean()
 	return dc
 }
 
@@ -338,6 +362,7 @@ func (m *udpSessionManager) run() {
 		if dc != nil {
 			dc.enqueue(pkt)
 			if created {
+				m.signalClean()
 				m.addConn(dc)
 			}
 		}
@@ -345,13 +370,25 @@ func (m *udpSessionManager) run() {
 }
 
 func (m *udpSessionManager) cleanLoop() {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	armed := false
 	for ctx := m.conn.Context(); ; {
+		var timerC <-chan time.Time
+		if armed {
+			timerC = timer.C
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
+		case <-m.wake:
+			if !armed {
+				timer.Reset(5 * time.Second)
+				armed = true
+			}
+		case now := <-timerC:
+			armed = false
 			cutoff := now.Add(-m.idleTimeout).UnixNano()
 			var stale []*DatagramConn
 			m.mu.RLock()
@@ -360,9 +397,14 @@ func (m *udpSessionManager) cleanLoop() {
 					stale = append(stale, dc)
 				}
 			}
+			remaining := len(m.sessions) - len(stale)
 			m.mu.RUnlock()
 			for _, dc := range stale {
 				_ = dc.Close()
+			}
+			if remaining > 0 {
+				timer.Reset(5 * time.Second)
+				armed = true
 			}
 		}
 	}

@@ -98,11 +98,12 @@ func (ac *adaptiveController) solveDPLocked(srtt time.Duration, fixedD int) (int
 			}
 		}
 	}
+	maxOH := ac.effectiveMaxOHPct(fixedD > 0)
 	d, p, il, _ := solveDynamicDPJoint(dynamicFECInput{
 		bias: tendencyBiasForProfile(ac.cfg.Profile), ewmaPPS: pps, txBytesSinceIdle: txB, linkRateBps: lrB,
 		srtt: srtt, ewmaPhysLoss: ac.ewmaPhysLoss, longPhysRx: ac.longPhysRx, longPhysLost: ac.longPhysLost,
 		meanBurst: max(1.0, ac.meanBurst), owdExcessFrac: ac.owdExcessFrac, tailFlushRatio: tailFlushRatio,
-		explicitMaxOH: ac.capOH(), allowInterleave: allowIL, maxOHPct: ac.cfg.MaxOverhead,
+		explicitMaxOH: ac.capOH() || fixedD == 0, allowInterleave: allowIL, maxOHPct: maxOH,
 		fixedD: fixedD, maxPayload: ac.cfg.MaxPayload,
 	})
 	return d, p, il
@@ -297,11 +298,23 @@ func (ac *adaptiveController) onIdleResume(now time.Time) (int, int, uint64, boo
 	return ac.recomputeContinuousLocked(srtt, now, false, 0, true)
 }
 
-func (ac *adaptiveController) effectiveMaxOHPct(_ bool) int {
+func (ac *adaptiveController) effectiveMaxOHPct(isSmall bool) int {
 	if ac.cfg.Mode == ModeFixed {
 		return 100
 	}
-	return ac.cfg.MaxOverhead
+	if ac.cfg.explicitMaxOverhead || isSmall {
+		return ac.cfg.MaxOverhead
+	}
+	switch ac.cfg.Profile {
+	case ProfileExtreme:
+		return ac.cfg.MaxOverhead
+	case ProfileBandwidth:
+		return min(ac.cfg.MaxOverhead, DefaultBandwidthBulkMaxOH)
+	case ProfileBalanced:
+		return min(ac.cfg.MaxOverhead, DefaultBalancedBulkMaxOH)
+	default:
+		return min(ac.cfg.MaxOverhead, DefaultZeroRetxBulkMaxOH)
+	}
 }
 
 func (ac *adaptiveController) sampleRTTStats() (time.Duration, time.Duration, time.Duration) {
@@ -502,8 +515,8 @@ func (ac *adaptiveController) recomputeContinuousLocked(
 		newD = oldD
 	}
 	maxP := min(MaxParityShards, MaxTotalShards-newD, newD)
-	if ac.capOH() {
-		maxP = min(maxP, maxParityFor(newD, ac.cfg.MaxOverhead))
+	if capOH := ac.effectiveMaxOHPct(false); capOH < 100 || ac.capOH() {
+		maxP = min(maxP, maxParityFor(newD, capOH))
 	}
 	sd := clampInt(min(newD, 6), 1, 6)
 	_, newSmallP, _ := ac.solveDPLocked(srtt, sd)

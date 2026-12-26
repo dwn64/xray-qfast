@@ -187,11 +187,64 @@ func TestPacerTimeProportionalBurstNo160MbpsPolicerLockAndCoarseTimer(t *testing
 		})
 	}
 
-	// Ultra-weak 64 Kbps link must stay compact at 2*MDS (no 10-packet 1.5s burst).
-	weak := NewPacer(func() congestion.ByteCount { return 8_000 })
+	// Weak 200 Kbps link must stay compact at 2*MDS (no 10-packet burst).
+	weak := NewPacer(func() congestion.ByteCount { return 25_000 })
 	weak.SetMaxDatagramSize(mds)
 	weak.SetBurstDuration(2*time.Millisecond, false)
 	if got := weak.Budget(monotime.Time(time.Second)); got != 2*mds {
-		t.Fatalf("expected 64 Kbps burst == 2*MDS (%d), got %d", 2*mds, got)
+		t.Fatalf("expected 200 Kbps burst == 2*MDS (%d), got %d", 2*mds, got)
+	}
+}
+
+func TestPacerWakeupEWMADecaysAndIgnoresAppPauses(t *testing.T) {
+	const (
+		mds     congestion.ByteCount = 1220
+		rateBps congestion.ByteCount = 125_000_000 // 1 Gbps
+	)
+	p := NewPacer(func() congestion.ByteCount { return rateBps })
+	p.SetMaxDatagramSize(mds)
+	p.SetMinPacingDelay(500 * time.Microsecond)
+	p.SetBurstDuration(time.Millisecond, true) // 1ms policer smoothing = 125 KiB
+
+	now := monotime.Time(time.Second)
+
+	// 1. Isolated 6ms and 10ms application pauses after draining MUST NOT ratchet wakeupEWMA
+	//    or blow up the 1ms policer burst budget.
+	for _, pause := range []time.Duration{6 * time.Millisecond, 10 * time.Millisecond} {
+		p.SentPacket(now, p.Budget(now))
+		_ = p.TimeUntilSend()
+		now = now.Add(pause)
+		p.SentPacket(now, mds)
+		if p.wakeupEWMA != 0 {
+			t.Fatalf("app pause %v polluted wakeupEWMA to %v (want 0)", pause, p.wakeupEWMA)
+		}
+		if b := p.Budget(now.Add(10 * time.Millisecond)); b != 125_000 {
+			t.Fatalf("app pause %v inflated 1ms policer maxBurst to %d (want 125000)", pause, b)
+		}
+	}
+
+	// 2. Sustained 1.5ms coarse OS wakeups adapt wakeupEWMA smoothly (bounded <= 3ms).
+	for range 30 {
+		p.SentPacket(now, p.Budget(now))
+		_ = p.TimeUntilSend()
+		now = now.Add(1500 * time.Microsecond)
+		p.SentPacket(now, mds)
+	}
+	if p.wakeupEWMA < 1200*time.Microsecond || p.wakeupEWMA > maxObservedWakeup {
+		t.Fatalf("expected wakeupEWMA ~1.5ms under sustained coarse ticks, got %v", p.wakeupEWMA)
+	}
+
+	// 3. Once timely 500µs wakeups resume, wakeupEWMA MUST decay back to 0 and restore 1ms policer bursts.
+	for range 40 {
+		p.SentPacket(now, p.Budget(now))
+		wake := p.TimeUntilSend()
+		now = wake
+		p.SentPacket(now, mds)
+	}
+	if p.wakeupEWMA != 0 {
+		t.Fatalf("wakeupEWMA failed to decay back to 0 on timely wakeups: got %v", p.wakeupEWMA)
+	}
+	if got := p.Budget(now.Add(10 * time.Millisecond)); got != 125_000 {
+		t.Fatalf("policer maxBurst failed to recover to 125000 after timely wakeups: got %d", got)
 	}
 }

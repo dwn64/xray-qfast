@@ -163,6 +163,14 @@ type Config struct {
 	// If set to 0, then no keep alive is sent. Otherwise, the keep alive is sent on that period (or at most
 	// every half of MaxIdleTimeout, whichever is smaller).
 	KeepAlivePeriod time.Duration
+	// KeepAliveOnlyWhenActive suppresses keep-alive PING frames whenever the connection has no
+	// open streams (and KeepAliveShouldSend, if set, returns false), allowing completely idle
+	// connections to close on MaxIdleTimeout instead of waking mobile radios indefinitely.
+	KeepAliveOnlyWhenActive bool
+	// KeepAliveShouldSend optionally reports whether external application activity (such as
+	// active QUIC datagram sessions) requires keep-alive PINGs even when no streams are open.
+	// Only consulted when KeepAliveOnlyWhenActive is true.
+	KeepAliveShouldSend func() bool
 	// InitialPacketSize is the initial size (and the lower limit) for packets sent.
 	// Under most circumstances, it is not necessary to manually set this value,
 	// since path MTU discovery quickly finds the path's MTU.

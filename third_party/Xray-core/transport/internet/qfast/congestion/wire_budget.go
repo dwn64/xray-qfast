@@ -66,7 +66,7 @@ func UseBrutalWithFEC(conn *quic.Conn, wireBps uint64, enableLossComp bool, rati
 
 const (
 	sentRatioRingSize = 4096
-	maxOverflowPkts   = 524288
+	maxOverflowPkts   = 131072
 )
 
 type sentRatioSlot struct {

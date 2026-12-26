@@ -1156,11 +1156,11 @@ type lossWindow struct {
 }
 
 const (
-	delivRateRingSlots    = 16
-	delivRateSliceDur     = 50 * time.Millisecond
+	delivRateRingSlots    = 8
+	delivRateSliceDur     = 40 * time.Millisecond
 	delivRateFastAge      = 160 * time.Millisecond
-	delivRateSlowAge      = 800 * time.Millisecond
-	delivRateIdleResetAge = 1000 * time.Millisecond
+	delivRateSlowAge      = 300 * time.Millisecond
+	delivRateIdleResetAge = 250 * time.Millisecond
 )
 
 type rxRateBucket struct {
@@ -1273,9 +1273,10 @@ func (l *lossTracker) computeDeliveryBps(winDur time.Duration) uint64 {
 		(aggSpan >= 70*time.Millisecond || (aggSpan >= 35*time.Millisecond && aggPkts >= 14)) {
 		return uint64(max(0.0, float64(bytesDelta)/aggSpan.Seconds()))
 	}
-	// Extended low-rate window (<=800ms): removes the ~600 Kbps delivery blind spot on weak links.
-	if bytesDelta, aggSpan, aggPkts := aggWindow(delivRateSlowAge); aggPkts >= 3 && bytesDelta > 0 &&
-		aggSpan >= 120*time.Millisecond {
+	// Continuous weak-link fallback (<=300ms, ~200-600 Kbps): requires >=5 packets and >=4 KiB
+	// with <250ms inter-packet gaps so sparse web/chat pauses never synthesize bogus low rates.
+	if bytesDelta, aggSpan, aggPkts := aggWindow(delivRateSlowAge); aggPkts >= 5 && bytesDelta >= 4*1024 &&
+		aggSpan >= 140*time.Millisecond {
 		return uint64(max(0.0, float64(bytesDelta)/aggSpan.Seconds()))
 	}
 	return 0
