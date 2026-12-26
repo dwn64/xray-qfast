@@ -7,6 +7,7 @@
   .nodes-page,
   .groups-page,
   .hosts-page,
+  .nft-forward-page,
   .api-docs-page,
   .sponsors-page
 ) {
@@ -39,7 +40,8 @@
 .settings-page .content-area,
 .nodes-page .content-area,
 .groups-page .content-area,
-.hosts-page .content-area {
+.hosts-page .content-area,
+.nft-forward-page .content-area {
   padding: 24px;
 }
 
@@ -49,7 +51,8 @@
   .inbounds-page .content-area,
   .nodes-page .content-area,
   .groups-page .content-area,
-  .hosts-page .content-area {
+  .hosts-page .content-area,
+  .nft-forward-page .content-area {
     padding: 60px 8px 8px;
   }
 
@@ -138,7 +141,8 @@ body.dark .ant-dropdown-menu-item-divider {
 .inbounds-page .summary-card,
 .nodes-page .summary-card,
 .groups-page .summary-card,
-.hosts-page .summary-card {
+.hosts-page .summary-card,
+.nft-forward-page .summary-card {
   padding: 16px;
 }
 
@@ -147,7 +151,8 @@ body.dark .ant-dropdown-menu-item-divider {
   .inbounds-page .summary-card,
   .nodes-page .summary-card,
   .groups-page .summary-card,
-  .hosts-page .summary-card {
+  .hosts-page .summary-card,
+  .nft-forward-page .summary-card {
     padding: 8px;
   }
 }

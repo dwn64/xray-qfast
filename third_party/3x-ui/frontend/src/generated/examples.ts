@@ -978,6 +978,24 @@ export const EXAMPLES: Record<string, unknown> = {
     "onlineCount": 1,
     "total": 2000
   },
+  "ConntrackEntry": {
+    "clientAddr": "198.51.100.42",
+    "clientPort": 53412,
+    "downBytes": 49152,
+    "downPackets": 24,
+    "family": "ipv4",
+    "listenAddr": "192.0.2.10",
+    "listenPort": 10001,
+    "protocol": "tcp",
+    "ruleId": 1,
+    "ruleName": "HK-BGP-Relay",
+    "state": "ESTABLISHED",
+    "targetAddr": "203.0.113.20",
+    "targetPort": 443,
+    "timeoutSec": 431995,
+    "upBytes": 3240,
+    "upPackets": 18
+  },
   "DetachCandidate": {
     "comment": "",
     "email": "",
@@ -1014,6 +1032,46 @@ export const EXAMPLES: Record<string, unknown> = {
     "errors": 0,
     "nodePending": false,
     "skipped": 0
+  },
+  "DiagnosticCheck": {
+    "detail": "nftables v1.1.6",
+    "key": "nft_binary",
+    "status": "ok",
+    "suggestion": "",
+    "title": "nftables CLI"
+  },
+  "DiagnosticReport": {
+    "checks": [
+      {
+        "detail": "nftables v1.1.6",
+        "key": "nft_binary",
+        "status": "ok",
+        "suggestion": "",
+        "title": "nftables CLI"
+      }
+    ],
+    "flowtableSupported": false,
+    "healthy": true,
+    "netlinkPermitted": true,
+    "nftAvailable": true,
+    "nftVersion": "nftables v1.1.6",
+    "otherTables": [
+      {
+        "family": "inet",
+        "managed": true,
+        "name": "xui_nft_forward"
+      }
+    ],
+    "sysctl": {
+      "conntrackCount": 128,
+      "conntrackMax": 262144,
+      "ipv4Forward": true,
+      "ipv6Forward": true,
+      "kernelRelease": "6.8.0",
+      "sysctlWritableV4": true,
+      "sysctlWritableV6": true
+    },
+    "tableActive": true
   },
   "ExternalLinkInput": {
     "enable": true,
@@ -1532,6 +1590,413 @@ export const EXAMPLES: Record<string, unknown> = {
   "NewUUIDResponse": {
     "uuid": "550e8400-e29b-41d4-a716-446655440000"
   },
+  "NftBatchResult": {
+    "affected": 3
+  },
+  "NftEngineStatus": {
+    "activeRuleCount": 4,
+    "healthyCount": 4,
+    "lastAppliedAt": 1700000000000,
+    "lastApplyError": "",
+    "nftAvailable": true,
+    "nftVersion": "nftables v1.1.6",
+    "panelPort": 2053,
+    "pausedCount": 1,
+    "sysctl": {
+      "conntrackCount": 128,
+      "conntrackMax": 262144,
+      "ipv4Forward": true,
+      "ipv6Forward": true,
+      "kernelRelease": "6.8.0",
+      "sysctlWritableV4": true,
+      "sysctlWritableV6": true
+    },
+    "tableActive": true,
+    "totalDownBytes": 1073741824,
+    "totalDownSpeedBps": 2097152,
+    "totalRuleCount": 5,
+    "totalUpBytes": 104857600,
+    "totalUpSpeedBps": 262144,
+    "unhealthyCount": 0
+  },
+  "NftForwardBackup": {
+    "config": {
+      "acceptForward": true,
+      "allowPanelPort": false,
+      "autoApplyOnBoot": true,
+      "autoReconcile": true,
+      "autoSysctl": true,
+      "ddnsIntervalSec": 60,
+      "enabled": true,
+      "flowtableDevices": "eth0",
+      "flowtableEnabled": false,
+      "globalAllowlist": "198.51.100.1",
+      "globalBlocklist": "203.0.113.0/24",
+      "globalMssClamp": true,
+      "healthIntervalSec": 30,
+      "healthTimeoutMs": 3000,
+      "id": 1,
+      "nftTableName": "xui_nft_forward",
+      "updatedAt": 1700000000000
+    },
+    "exportedAt": 1700000000000,
+    "rules": [
+      {
+        "addressFamily": "auto",
+        "allowedSources": "",
+        "blockedSources": "",
+        "createdAt": 1700000000000,
+        "downBytes": 10485760,
+        "downPackets": 8400,
+        "downRateKBps": 0,
+        "dscp": 0,
+        "enabled": true,
+        "expiryTime": 0,
+        "groupName": "HK-Relay",
+        "hairpinNat": false,
+        "healthCheckEnabled": true,
+        "healthError": "",
+        "healthStatus": "healthy",
+        "id": 1,
+        "lastCheckedAt": 1700000000000,
+        "lastResetAt": 0,
+        "lastResolvedAt": 1700000000000,
+        "latencyMs": 15,
+        "lbStrategy": "round_robin",
+        "listenAddr": "",
+        "listenInterface": "eth0",
+        "listenPort": "10001",
+        "maxConn": 0,
+        "mode": "dnat",
+        "mssClamp": true,
+        "name": "HK-BGP-Relay-01",
+        "note": "Primary Hong Kong transit node",
+        "outInterface": "",
+        "pausedReason": "",
+        "protocol": "both",
+        "quotaBytes": 0,
+        "quotaDirection": "both",
+        "resolveError": "",
+        "resolvedIpv4": "203.0.113.20",
+        "resolvedIpv6": "",
+        "snatAddr": "",
+        "snatAddrV6": "",
+        "snatMode": "masquerade",
+        "sortOrder": 1,
+        "targetAddr": "203.0.113.20",
+        "targetPort": 443,
+        "targetPortEnd": 0,
+        "targetsJson": "[]",
+        "trafficReset": "never",
+        "trafficResetDay": 1,
+        "upBytes": 1048576,
+        "upPackets": 1200,
+        "upRateKBps": 0,
+        "updatedAt": 1700000000000
+      }
+    ],
+    "version": 1
+  },
+  "NftForwardConfig": {
+    "acceptForward": true,
+    "allowPanelPort": false,
+    "autoApplyOnBoot": true,
+    "autoReconcile": true,
+    "autoSysctl": true,
+    "ddnsIntervalSec": 60,
+    "enabled": true,
+    "flowtableDevices": "eth0",
+    "flowtableEnabled": false,
+    "globalAllowlist": "198.51.100.1",
+    "globalBlocklist": "203.0.113.0/24",
+    "globalMssClamp": true,
+    "healthIntervalSec": 30,
+    "healthTimeoutMs": 3000,
+    "id": 1,
+    "nftTableName": "xui_nft_forward",
+    "updatedAt": 1700000000000
+  },
+  "NftForwardOverview": {
+    "config": {
+      "acceptForward": true,
+      "allowPanelPort": false,
+      "autoApplyOnBoot": true,
+      "autoReconcile": true,
+      "autoSysctl": true,
+      "ddnsIntervalSec": 60,
+      "enabled": true,
+      "flowtableDevices": "eth0",
+      "flowtableEnabled": false,
+      "globalAllowlist": "198.51.100.1",
+      "globalBlocklist": "203.0.113.0/24",
+      "globalMssClamp": true,
+      "healthIntervalSec": 30,
+      "healthTimeoutMs": 3000,
+      "id": 1,
+      "nftTableName": "xui_nft_forward",
+      "updatedAt": 1700000000000
+    },
+    "engine": {
+      "activeRuleCount": 4,
+      "healthyCount": 4,
+      "lastAppliedAt": 1700000000000,
+      "lastApplyError": "",
+      "nftAvailable": true,
+      "nftVersion": "nftables v1.1.6",
+      "panelPort": 2053,
+      "pausedCount": 1,
+      "sysctl": {
+        "conntrackCount": 128,
+        "conntrackMax": 262144,
+        "ipv4Forward": true,
+        "ipv6Forward": true,
+        "kernelRelease": "6.8.0",
+        "sysctlWritableV4": true,
+        "sysctlWritableV6": true
+      },
+      "tableActive": true,
+      "totalDownBytes": 1073741824,
+      "totalDownSpeedBps": 2097152,
+      "totalRuleCount": 5,
+      "totalUpBytes": 104857600,
+      "totalUpSpeedBps": 262144,
+      "unhealthyCount": 0
+    },
+    "groups": [
+      "HK-Relay"
+    ],
+    "interfaces": [
+      {
+        "ipv4": [
+          "192.0.2.10"
+        ],
+        "ipv6": [
+          "2001:db8::10"
+        ],
+        "name": "eth0",
+        "up": true
+      }
+    ],
+    "rules": [
+      {
+        "activeConns": 12,
+        "addressFamily": "auto",
+        "allowedSources": "",
+        "blockedSources": "",
+        "createdAt": 1700000000000,
+        "downBytes": 10485760,
+        "downPackets": 8400,
+        "downRateKBps": 0,
+        "downSpeedBps": 1048576,
+        "dscp": 0,
+        "enabled": true,
+        "expiryTime": 0,
+        "groupName": "HK-Relay",
+        "hairpinNat": false,
+        "healthCheckEnabled": true,
+        "healthError": "",
+        "healthStatus": "healthy",
+        "id": 1,
+        "lastCheckedAt": 1700000000000,
+        "lastResetAt": 0,
+        "lastResolvedAt": 1700000000000,
+        "latencyMs": 15,
+        "lbStrategy": "round_robin",
+        "listenAddr": "",
+        "listenInterface": "eth0",
+        "listenPort": "10001",
+        "maxConn": 0,
+        "mode": "dnat",
+        "mssClamp": true,
+        "name": "HK-BGP-Relay-01",
+        "nftSnippet": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+        "note": "Primary Hong Kong transit node",
+        "outInterface": "",
+        "pausedReason": "",
+        "protocol": "both",
+        "quotaBytes": 0,
+        "quotaDirection": "both",
+        "resolveError": "",
+        "resolvedIpv4": "203.0.113.20",
+        "resolvedIpv6": "",
+        "snatAddr": "",
+        "snatAddrV6": "",
+        "snatMode": "masquerade",
+        "sortOrder": 1,
+        "targetAddr": "203.0.113.20",
+        "targetPort": 443,
+        "targetPortEnd": 0,
+        "targetsJson": "[]",
+        "trafficReset": "never",
+        "trafficResetDay": 1,
+        "upBytes": 1048576,
+        "upPackets": 1200,
+        "upRateKBps": 0,
+        "upSpeedBps": 131072,
+        "updatedAt": 1700000000000
+      }
+    ]
+  },
+  "NftForwardRule": {
+    "addressFamily": "auto",
+    "allowedSources": "",
+    "blockedSources": "",
+    "createdAt": 1700000000000,
+    "downBytes": 10485760,
+    "downPackets": 8400,
+    "downRateKBps": 0,
+    "dscp": 0,
+    "enabled": true,
+    "expiryTime": 0,
+    "groupName": "HK-Relay",
+    "hairpinNat": false,
+    "healthCheckEnabled": true,
+    "healthError": "",
+    "healthStatus": "healthy",
+    "id": 1,
+    "lastCheckedAt": 1700000000000,
+    "lastResetAt": 0,
+    "lastResolvedAt": 1700000000000,
+    "latencyMs": 15,
+    "lbStrategy": "round_robin",
+    "listenAddr": "",
+    "listenInterface": "eth0",
+    "listenPort": "10001",
+    "maxConn": 0,
+    "mode": "dnat",
+    "mssClamp": true,
+    "name": "HK-BGP-Relay-01",
+    "note": "Primary Hong Kong transit node",
+    "outInterface": "",
+    "pausedReason": "",
+    "protocol": "both",
+    "quotaBytes": 0,
+    "quotaDirection": "both",
+    "resolveError": "",
+    "resolvedIpv4": "203.0.113.20",
+    "resolvedIpv6": "",
+    "snatAddr": "",
+    "snatAddrV6": "",
+    "snatMode": "masquerade",
+    "sortOrder": 1,
+    "targetAddr": "203.0.113.20",
+    "targetPort": 443,
+    "targetPortEnd": 0,
+    "targetsJson": "[]",
+    "trafficReset": "never",
+    "trafficResetDay": 1,
+    "upBytes": 1048576,
+    "upPackets": 1200,
+    "upRateKBps": 0,
+    "updatedAt": 1700000000000
+  },
+  "NftForwardRuleView": {
+    "activeConns": 12,
+    "addressFamily": "auto",
+    "allowedSources": "",
+    "blockedSources": "",
+    "createdAt": 1700000000000,
+    "downBytes": 10485760,
+    "downPackets": 8400,
+    "downRateKBps": 0,
+    "downSpeedBps": 1048576,
+    "dscp": 0,
+    "enabled": true,
+    "expiryTime": 0,
+    "groupName": "HK-Relay",
+    "hairpinNat": false,
+    "healthCheckEnabled": true,
+    "healthError": "",
+    "healthStatus": "healthy",
+    "id": 1,
+    "lastCheckedAt": 1700000000000,
+    "lastResetAt": 0,
+    "lastResolvedAt": 1700000000000,
+    "latencyMs": 15,
+    "lbStrategy": "round_robin",
+    "listenAddr": "",
+    "listenInterface": "eth0",
+    "listenPort": "10001",
+    "maxConn": 0,
+    "mode": "dnat",
+    "mssClamp": true,
+    "name": "HK-BGP-Relay-01",
+    "nftSnippet": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+    "note": "Primary Hong Kong transit node",
+    "outInterface": "",
+    "pausedReason": "",
+    "protocol": "both",
+    "quotaBytes": 0,
+    "quotaDirection": "both",
+    "resolveError": "",
+    "resolvedIpv4": "203.0.113.20",
+    "resolvedIpv6": "",
+    "snatAddr": "",
+    "snatAddrV6": "",
+    "snatMode": "masquerade",
+    "sortOrder": 1,
+    "targetAddr": "203.0.113.20",
+    "targetPort": 443,
+    "targetPortEnd": 0,
+    "targetsJson": "[]",
+    "trafficReset": "never",
+    "trafficResetDay": 1,
+    "upBytes": 1048576,
+    "upPackets": 1200,
+    "upRateKBps": 0,
+    "upSpeedBps": 131072,
+    "updatedAt": 1700000000000
+  },
+  "NftHostInterface": {
+    "ipv4": [
+      "192.0.2.10"
+    ],
+    "ipv6": [
+      "2001:db8::10"
+    ],
+    "name": "eth0",
+    "up": true
+  },
+  "NftKernelInspect": {
+    "checkError": "",
+    "checkOk": true,
+    "compiledScript": "table inet xui_nft_forward { ... }",
+    "liveKernelRuleset": "table inet xui_nft_forward { ... }",
+    "tables": [
+      {
+        "family": "inet",
+        "managed": true,
+        "name": "xui_nft_forward"
+      }
+    ],
+    "warnings": [
+      ""
+    ]
+  },
+  "NftRuleProbeReport": {
+    "healthError": "",
+    "healthStatus": "healthy",
+    "latencyMs": 14,
+    "resolvedIpv4": "203.0.113.20",
+    "resolvedIpv6": "",
+    "ruleId": 1,
+    "targets": [
+      {
+        "address": "203.0.113.20",
+        "error": "",
+        "latencyMs": 15,
+        "port": 443,
+        "reachable": true,
+        "resolvedIpv4": "203.0.113.20",
+        "resolvedIpv6": ""
+      }
+    ]
+  },
+  "NftTableSummary": {
+    "family": "inet",
+    "managed": true,
+    "name": "xui_nft_forward"
+  },
   "Node": {
     "activeCount": 23,
     "address": "node1.example.com",
@@ -1887,6 +2352,14 @@ export const EXAMPLES: Record<string, unknown> = {
     "xrayState": "",
     "xrayVersion": "25.10.31"
   },
+  "QuickRuleDraft": {
+    "listenPort": "10001",
+    "mode": "dnat",
+    "name": "HK-Node-1",
+    "protocol": "both",
+    "targetAddr": "203.0.113.20",
+    "targetPort": 443
+  },
   "Readiness": {
     "blockers": [
       {
@@ -1965,6 +2438,12 @@ export const EXAMPLES: Record<string, unknown> = {
     "protocol": "vless",
     "remark": "VLESS-443",
     "tag": "in-443"
+  },
+  "RuleCounterSnapshot": {
+    "downBytes": 524288,
+    "downPackets": 240,
+    "upBytes": 65536,
+    "upPackets": 120
   },
   "ServerSettings": {
     "clientAllowedIPs": "",
@@ -2153,6 +2632,36 @@ export const EXAMPLES: Record<string, unknown> = {
     "sortOrder": 1,
     "strategy": "random",
     "updatedAt": 1710000000000
+  },
+  "SysctlStatus": {
+    "conntrackCount": 128,
+    "conntrackMax": 262144,
+    "ipv4Forward": true,
+    "ipv6Forward": true,
+    "kernelRelease": "6.8.0",
+    "sysctlWritableV4": true,
+    "sysctlWritableV6": true
+  },
+  "TargetEndpoint": {
+    "address": "203.0.113.20",
+    "backup": false,
+    "enabled": true,
+    "healthy": null,
+    "lastError": "",
+    "latencyMs": 14,
+    "port": 443,
+    "resolvedIpv4": "203.0.113.20",
+    "resolvedIpv6": "",
+    "weight": 1
+  },
+  "TargetProbeResult": {
+    "address": "203.0.113.20",
+    "error": "",
+    "latencyMs": 15,
+    "port": 443,
+    "reachable": true,
+    "resolvedIpv4": "203.0.113.20",
+    "resolvedIpv6": ""
   },
   "TgBotCapabilities": {
     "groupPrivacy": false,

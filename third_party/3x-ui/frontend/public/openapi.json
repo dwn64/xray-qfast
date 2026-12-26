@@ -3574,6 +3574,97 @@
         ],
         "type": "object"
       },
+      "ConntrackEntry": {
+        "properties": {
+          "clientAddr": {
+            "example": "198.51.100.42",
+            "type": "string"
+          },
+          "clientPort": {
+            "example": 53412,
+            "type": "integer"
+          },
+          "downBytes": {
+            "example": 49152,
+            "format": "int64",
+            "type": "integer"
+          },
+          "downPackets": {
+            "example": 24,
+            "format": "int64",
+            "type": "integer"
+          },
+          "family": {
+            "example": "ipv4",
+            "type": "string"
+          },
+          "listenAddr": {
+            "example": "192.0.2.10",
+            "type": "string"
+          },
+          "listenPort": {
+            "example": 10001,
+            "type": "integer"
+          },
+          "protocol": {
+            "example": "tcp",
+            "type": "string"
+          },
+          "ruleId": {
+            "example": 1,
+            "type": "integer"
+          },
+          "ruleName": {
+            "example": "HK-BGP-Relay",
+            "type": "string"
+          },
+          "state": {
+            "example": "ESTABLISHED",
+            "type": "string"
+          },
+          "targetAddr": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "targetPort": {
+            "example": 443,
+            "type": "integer"
+          },
+          "timeoutSec": {
+            "example": 431995,
+            "type": "integer"
+          },
+          "upBytes": {
+            "example": 3240,
+            "format": "int64",
+            "type": "integer"
+          },
+          "upPackets": {
+            "example": 18,
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "clientAddr",
+          "clientPort",
+          "downBytes",
+          "downPackets",
+          "family",
+          "listenAddr",
+          "listenPort",
+          "protocol",
+          "ruleId",
+          "ruleName",
+          "state",
+          "targetAddr",
+          "targetPort",
+          "timeoutSec",
+          "upBytes",
+          "upPackets"
+        ],
+        "type": "object"
+      },
       "DetachCandidate": {
         "properties": {
           "comment": {
@@ -3695,6 +3786,92 @@
           "detached",
           "errors",
           "skipped"
+        ],
+        "type": "object"
+      },
+      "DiagnosticCheck": {
+        "properties": {
+          "detail": {
+            "example": "nftables v1.1.6",
+            "type": "string"
+          },
+          "key": {
+            "example": "nft_binary",
+            "type": "string"
+          },
+          "status": {
+            "example": "ok",
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          },
+          "title": {
+            "example": "nftables CLI",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail",
+          "key",
+          "status",
+          "suggestion",
+          "title"
+        ],
+        "type": "object"
+      },
+      "DiagnosticReport": {
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticCheck"
+            },
+            "type": "array"
+          },
+          "flowtableSupported": {
+            "example": false,
+            "type": "boolean"
+          },
+          "healthy": {
+            "example": true,
+            "type": "boolean"
+          },
+          "netlinkPermitted": {
+            "example": true,
+            "type": "boolean"
+          },
+          "nftAvailable": {
+            "example": true,
+            "type": "boolean"
+          },
+          "nftVersion": {
+            "example": "nftables v1.1.6",
+            "type": "string"
+          },
+          "otherTables": {
+            "items": {
+              "$ref": "#/components/schemas/NftTableSummary"
+            },
+            "type": "array"
+          },
+          "sysctl": {
+            "$ref": "#/components/schemas/SysctlStatus"
+          },
+          "tableActive": {
+            "example": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "checks",
+          "flowtableSupported",
+          "healthy",
+          "netlinkPermitted",
+          "nftAvailable",
+          "nftVersion",
+          "otherTables",
+          "sysctl",
+          "tableActive"
         ],
         "type": "object"
       },
@@ -5569,6 +5746,962 @@
         ],
         "type": "object"
       },
+      "NftBatchResult": {
+        "properties": {
+          "affected": {
+            "example": 3,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "affected"
+        ],
+        "type": "object"
+      },
+      "NftEngineStatus": {
+        "properties": {
+          "activeRuleCount": {
+            "example": 4,
+            "type": "integer"
+          },
+          "healthyCount": {
+            "example": 4,
+            "type": "integer"
+          },
+          "lastAppliedAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          },
+          "lastApplyError": {
+            "type": "string"
+          },
+          "nftAvailable": {
+            "example": true,
+            "type": "boolean"
+          },
+          "nftVersion": {
+            "example": "nftables v1.1.6",
+            "type": "string"
+          },
+          "panelPort": {
+            "example": 2053,
+            "type": "integer"
+          },
+          "pausedCount": {
+            "example": 1,
+            "type": "integer"
+          },
+          "sysctl": {
+            "$ref": "#/components/schemas/SysctlStatus"
+          },
+          "tableActive": {
+            "example": true,
+            "type": "boolean"
+          },
+          "totalDownBytes": {
+            "example": 1073741824,
+            "format": "int64",
+            "type": "integer"
+          },
+          "totalDownSpeedBps": {
+            "example": 2097152,
+            "format": "int64",
+            "type": "integer"
+          },
+          "totalRuleCount": {
+            "example": 5,
+            "type": "integer"
+          },
+          "totalUpBytes": {
+            "example": 104857600,
+            "format": "int64",
+            "type": "integer"
+          },
+          "totalUpSpeedBps": {
+            "example": 262144,
+            "format": "int64",
+            "type": "integer"
+          },
+          "unhealthyCount": {
+            "example": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "activeRuleCount",
+          "healthyCount",
+          "lastAppliedAt",
+          "lastApplyError",
+          "nftAvailable",
+          "nftVersion",
+          "panelPort",
+          "pausedCount",
+          "sysctl",
+          "tableActive",
+          "totalDownBytes",
+          "totalDownSpeedBps",
+          "totalRuleCount",
+          "totalUpBytes",
+          "totalUpSpeedBps",
+          "unhealthyCount"
+        ],
+        "type": "object"
+      },
+      "NftForwardBackup": {
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/NftForwardConfig"
+          },
+          "exportedAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/NftForwardRule"
+            },
+            "type": "array"
+          },
+          "version": {
+            "example": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "config",
+          "exportedAt",
+          "rules",
+          "version"
+        ],
+        "type": "object"
+      },
+      "NftForwardConfig": {
+        "properties": {
+          "acceptForward": {
+            "example": true,
+            "type": "boolean"
+          },
+          "allowPanelPort": {
+            "example": false,
+            "type": "boolean"
+          },
+          "autoApplyOnBoot": {
+            "example": true,
+            "type": "boolean"
+          },
+          "autoReconcile": {
+            "example": true,
+            "type": "boolean"
+          },
+          "autoSysctl": {
+            "example": true,
+            "type": "boolean"
+          },
+          "ddnsIntervalSec": {
+            "example": 60,
+            "type": "integer"
+          },
+          "enabled": {
+            "example": true,
+            "type": "boolean"
+          },
+          "flowtableDevices": {
+            "example": "eth0",
+            "type": "string"
+          },
+          "flowtableEnabled": {
+            "example": false,
+            "type": "boolean"
+          },
+          "globalAllowlist": {
+            "example": "198.51.100.1",
+            "type": "string"
+          },
+          "globalBlocklist": {
+            "example": "203.0.113.0/24",
+            "type": "string"
+          },
+          "globalMssClamp": {
+            "example": true,
+            "type": "boolean"
+          },
+          "healthIntervalSec": {
+            "example": 30,
+            "type": "integer"
+          },
+          "healthTimeoutMs": {
+            "example": 3000,
+            "type": "integer"
+          },
+          "id": {
+            "example": 1,
+            "type": "integer"
+          },
+          "nftTableName": {
+            "example": "xui_nft_forward",
+            "type": "string"
+          },
+          "updatedAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "acceptForward",
+          "allowPanelPort",
+          "autoApplyOnBoot",
+          "autoReconcile",
+          "autoSysctl",
+          "ddnsIntervalSec",
+          "enabled",
+          "flowtableDevices",
+          "flowtableEnabled",
+          "globalAllowlist",
+          "globalBlocklist",
+          "globalMssClamp",
+          "healthIntervalSec",
+          "healthTimeoutMs",
+          "id",
+          "nftTableName",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "NftForwardOverview": {
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/NftForwardConfig"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/NftEngineStatus"
+          },
+          "groups": {
+            "example": [
+              "HK-Relay"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "interfaces": {
+            "items": {
+              "$ref": "#/components/schemas/NftHostInterface"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/NftForwardRuleView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "config",
+          "engine",
+          "groups",
+          "interfaces",
+          "rules"
+        ],
+        "type": "object"
+      },
+      "NftForwardRule": {
+        "properties": {
+          "addressFamily": {
+            "example": "auto",
+            "type": "string"
+          },
+          "allowedSources": {
+            "type": "string"
+          },
+          "blockedSources": {
+            "type": "string"
+          },
+          "createdAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          },
+          "downBytes": {
+            "example": 10485760,
+            "format": "int64",
+            "type": "integer"
+          },
+          "downPackets": {
+            "example": 8400,
+            "format": "int64",
+            "type": "integer"
+          },
+          "downRateKBps": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "dscp": {
+            "example": 0,
+            "type": "integer"
+          },
+          "enabled": {
+            "example": true,
+            "type": "boolean"
+          },
+          "expiryTime": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "groupName": {
+            "example": "HK-Relay",
+            "type": "string"
+          },
+          "hairpinNat": {
+            "example": false,
+            "type": "boolean"
+          },
+          "healthCheckEnabled": {
+            "example": true,
+            "type": "boolean"
+          },
+          "healthError": {
+            "type": "string"
+          },
+          "healthStatus": {
+            "example": "healthy",
+            "type": "string"
+          },
+          "id": {
+            "example": 1,
+            "type": "integer"
+          },
+          "lastCheckedAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          },
+          "lastResetAt": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "lastResolvedAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          },
+          "latencyMs": {
+            "example": 15,
+            "type": "integer"
+          },
+          "lbStrategy": {
+            "example": "round_robin",
+            "type": "string"
+          },
+          "listenAddr": {
+            "type": "string"
+          },
+          "listenInterface": {
+            "example": "eth0",
+            "type": "string"
+          },
+          "listenPort": {
+            "example": "10001",
+            "type": "string"
+          },
+          "maxConn": {
+            "example": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "example": "dnat",
+            "type": "string"
+          },
+          "mssClamp": {
+            "example": true,
+            "type": "boolean"
+          },
+          "name": {
+            "example": "HK-BGP-Relay-01",
+            "type": "string"
+          },
+          "note": {
+            "example": "Primary Hong Kong transit node",
+            "type": "string"
+          },
+          "outInterface": {
+            "type": "string"
+          },
+          "pausedReason": {
+            "type": "string"
+          },
+          "protocol": {
+            "example": "both",
+            "type": "string"
+          },
+          "quotaBytes": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "quotaDirection": {
+            "example": "both",
+            "type": "string"
+          },
+          "resolveError": {
+            "type": "string"
+          },
+          "resolvedIpv4": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "resolvedIpv6": {
+            "type": "string"
+          },
+          "snatAddr": {
+            "type": "string"
+          },
+          "snatAddrV6": {
+            "type": "string"
+          },
+          "snatMode": {
+            "example": "masquerade",
+            "type": "string"
+          },
+          "sortOrder": {
+            "example": 1,
+            "type": "integer"
+          },
+          "targetAddr": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "targetPort": {
+            "example": 443,
+            "type": "integer"
+          },
+          "targetPortEnd": {
+            "example": 0,
+            "type": "integer"
+          },
+          "targetsJson": {
+            "example": "[]",
+            "type": "string"
+          },
+          "trafficReset": {
+            "example": "never",
+            "type": "string"
+          },
+          "trafficResetDay": {
+            "example": 1,
+            "type": "integer"
+          },
+          "upBytes": {
+            "example": 1048576,
+            "format": "int64",
+            "type": "integer"
+          },
+          "upPackets": {
+            "example": 1200,
+            "format": "int64",
+            "type": "integer"
+          },
+          "upRateKBps": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "updatedAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "addressFamily",
+          "allowedSources",
+          "blockedSources",
+          "createdAt",
+          "downBytes",
+          "downPackets",
+          "downRateKBps",
+          "dscp",
+          "enabled",
+          "expiryTime",
+          "groupName",
+          "hairpinNat",
+          "healthCheckEnabled",
+          "healthError",
+          "healthStatus",
+          "id",
+          "lastCheckedAt",
+          "lastResetAt",
+          "lastResolvedAt",
+          "latencyMs",
+          "lbStrategy",
+          "listenAddr",
+          "listenInterface",
+          "listenPort",
+          "maxConn",
+          "mode",
+          "mssClamp",
+          "name",
+          "note",
+          "outInterface",
+          "pausedReason",
+          "protocol",
+          "quotaBytes",
+          "quotaDirection",
+          "resolveError",
+          "resolvedIpv4",
+          "resolvedIpv6",
+          "snatAddr",
+          "snatAddrV6",
+          "snatMode",
+          "sortOrder",
+          "targetAddr",
+          "targetPort",
+          "targetPortEnd",
+          "targetsJson",
+          "trafficReset",
+          "trafficResetDay",
+          "upBytes",
+          "upPackets",
+          "upRateKBps",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "NftForwardRuleView": {
+        "properties": {
+          "activeConns": {
+            "example": 12,
+            "type": "integer"
+          },
+          "addressFamily": {
+            "example": "auto",
+            "type": "string"
+          },
+          "allowedSources": {
+            "type": "string"
+          },
+          "blockedSources": {
+            "type": "string"
+          },
+          "createdAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          },
+          "downBytes": {
+            "example": 10485760,
+            "format": "int64",
+            "type": "integer"
+          },
+          "downPackets": {
+            "example": 8400,
+            "format": "int64",
+            "type": "integer"
+          },
+          "downRateKBps": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "downSpeedBps": {
+            "example": 1048576,
+            "format": "int64",
+            "type": "integer"
+          },
+          "dscp": {
+            "example": 0,
+            "type": "integer"
+          },
+          "enabled": {
+            "example": true,
+            "type": "boolean"
+          },
+          "expiryTime": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "groupName": {
+            "example": "HK-Relay",
+            "type": "string"
+          },
+          "hairpinNat": {
+            "example": false,
+            "type": "boolean"
+          },
+          "healthCheckEnabled": {
+            "example": true,
+            "type": "boolean"
+          },
+          "healthError": {
+            "type": "string"
+          },
+          "healthStatus": {
+            "example": "healthy",
+            "type": "string"
+          },
+          "id": {
+            "example": 1,
+            "type": "integer"
+          },
+          "lastCheckedAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          },
+          "lastResetAt": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "lastResolvedAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          },
+          "latencyMs": {
+            "example": 15,
+            "type": "integer"
+          },
+          "lbStrategy": {
+            "example": "round_robin",
+            "type": "string"
+          },
+          "listenAddr": {
+            "type": "string"
+          },
+          "listenInterface": {
+            "example": "eth0",
+            "type": "string"
+          },
+          "listenPort": {
+            "example": "10001",
+            "type": "string"
+          },
+          "maxConn": {
+            "example": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "example": "dnat",
+            "type": "string"
+          },
+          "mssClamp": {
+            "example": true,
+            "type": "boolean"
+          },
+          "name": {
+            "example": "HK-BGP-Relay-01",
+            "type": "string"
+          },
+          "nftSnippet": {
+            "example": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+            "type": "string"
+          },
+          "note": {
+            "example": "Primary Hong Kong transit node",
+            "type": "string"
+          },
+          "outInterface": {
+            "type": "string"
+          },
+          "pausedReason": {
+            "type": "string"
+          },
+          "protocol": {
+            "example": "both",
+            "type": "string"
+          },
+          "quotaBytes": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "quotaDirection": {
+            "example": "both",
+            "type": "string"
+          },
+          "resolveError": {
+            "type": "string"
+          },
+          "resolvedIpv4": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "resolvedIpv6": {
+            "type": "string"
+          },
+          "snatAddr": {
+            "type": "string"
+          },
+          "snatAddrV6": {
+            "type": "string"
+          },
+          "snatMode": {
+            "example": "masquerade",
+            "type": "string"
+          },
+          "sortOrder": {
+            "example": 1,
+            "type": "integer"
+          },
+          "targetAddr": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "targetPort": {
+            "example": 443,
+            "type": "integer"
+          },
+          "targetPortEnd": {
+            "example": 0,
+            "type": "integer"
+          },
+          "targetsJson": {
+            "example": "[]",
+            "type": "string"
+          },
+          "trafficReset": {
+            "example": "never",
+            "type": "string"
+          },
+          "trafficResetDay": {
+            "example": 1,
+            "type": "integer"
+          },
+          "upBytes": {
+            "example": 1048576,
+            "format": "int64",
+            "type": "integer"
+          },
+          "upPackets": {
+            "example": 1200,
+            "format": "int64",
+            "type": "integer"
+          },
+          "upRateKBps": {
+            "example": 0,
+            "format": "int64",
+            "type": "integer"
+          },
+          "upSpeedBps": {
+            "example": 131072,
+            "format": "int64",
+            "type": "integer"
+          },
+          "updatedAt": {
+            "example": 1700000000000,
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "activeConns",
+          "addressFamily",
+          "allowedSources",
+          "blockedSources",
+          "createdAt",
+          "downBytes",
+          "downPackets",
+          "downRateKBps",
+          "downSpeedBps",
+          "dscp",
+          "enabled",
+          "expiryTime",
+          "groupName",
+          "hairpinNat",
+          "healthCheckEnabled",
+          "healthError",
+          "healthStatus",
+          "id",
+          "lastCheckedAt",
+          "lastResetAt",
+          "lastResolvedAt",
+          "latencyMs",
+          "lbStrategy",
+          "listenAddr",
+          "listenInterface",
+          "listenPort",
+          "maxConn",
+          "mode",
+          "mssClamp",
+          "name",
+          "nftSnippet",
+          "note",
+          "outInterface",
+          "pausedReason",
+          "protocol",
+          "quotaBytes",
+          "quotaDirection",
+          "resolveError",
+          "resolvedIpv4",
+          "resolvedIpv6",
+          "snatAddr",
+          "snatAddrV6",
+          "snatMode",
+          "sortOrder",
+          "targetAddr",
+          "targetPort",
+          "targetPortEnd",
+          "targetsJson",
+          "trafficReset",
+          "trafficResetDay",
+          "upBytes",
+          "upPackets",
+          "upRateKBps",
+          "upSpeedBps",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "NftHostInterface": {
+        "properties": {
+          "ipv4": {
+            "example": [
+              "192.0.2.10"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ipv6": {
+            "example": [
+              "2001:db8::10"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "example": "eth0",
+            "type": "string"
+          },
+          "up": {
+            "example": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ipv4",
+          "ipv6",
+          "name",
+          "up"
+        ],
+        "type": "object"
+      },
+      "NftKernelInspect": {
+        "properties": {
+          "checkError": {
+            "type": "string"
+          },
+          "checkOk": {
+            "example": true,
+            "type": "boolean"
+          },
+          "compiledScript": {
+            "example": "table inet xui_nft_forward { ... }",
+            "type": "string"
+          },
+          "liveKernelRuleset": {
+            "example": "table inet xui_nft_forward { ... }",
+            "type": "string"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/NftTableSummary"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "checkError",
+          "checkOk",
+          "compiledScript",
+          "liveKernelRuleset",
+          "tables",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "NftRuleProbeReport": {
+        "properties": {
+          "healthError": {
+            "type": "string"
+          },
+          "healthStatus": {
+            "example": "healthy",
+            "type": "string"
+          },
+          "latencyMs": {
+            "example": 14,
+            "type": "integer"
+          },
+          "resolvedIpv4": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "resolvedIpv6": {
+            "type": "string"
+          },
+          "ruleId": {
+            "example": 1,
+            "type": "integer"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/TargetProbeResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "healthError",
+          "healthStatus",
+          "latencyMs",
+          "resolvedIpv4",
+          "resolvedIpv6",
+          "ruleId",
+          "targets"
+        ],
+        "type": "object"
+      },
+      "NftTableSummary": {
+        "properties": {
+          "family": {
+            "example": "inet",
+            "type": "string"
+          },
+          "managed": {
+            "example": true,
+            "type": "boolean"
+          },
+          "name": {
+            "example": "xui_nft_forward",
+            "type": "string"
+          }
+        },
+        "required": [
+          "family",
+          "managed",
+          "name"
+        ],
+        "type": "object"
+      },
       "Node": {
         "description": "Node represents a remote 3x-ui panel registered with the central panel.\nThe central panel polls each node's existing /panel/api/server/status\nendpoint over HTTP using the per-node ApiToken to populate the runtime\nstatus fields below.",
         "properties": {
@@ -6964,6 +8097,43 @@
         ],
         "type": "object"
       },
+      "QuickRuleDraft": {
+        "properties": {
+          "listenPort": {
+            "example": "10001",
+            "type": "string"
+          },
+          "mode": {
+            "example": "dnat",
+            "type": "string"
+          },
+          "name": {
+            "example": "HK-Node-1",
+            "type": "string"
+          },
+          "protocol": {
+            "example": "both",
+            "type": "string"
+          },
+          "targetAddr": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "targetPort": {
+            "example": 443,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "listenPort",
+          "mode",
+          "name",
+          "protocol",
+          "targetAddr",
+          "targetPort"
+        ],
+        "type": "object"
+      },
       "Readiness": {
         "description": "Readiness is the host's ability to run any kernel-mode inbound at all.",
         "properties": {
@@ -7271,6 +8441,37 @@
           "protocol",
           "remark",
           "tag"
+        ],
+        "type": "object"
+      },
+      "RuleCounterSnapshot": {
+        "properties": {
+          "downBytes": {
+            "example": 524288,
+            "format": "int64",
+            "type": "integer"
+          },
+          "downPackets": {
+            "example": 240,
+            "format": "int64",
+            "type": "integer"
+          },
+          "upBytes": {
+            "example": 65536,
+            "format": "int64",
+            "type": "integer"
+          },
+          "upPackets": {
+            "example": 120,
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "downBytes",
+          "downPackets",
+          "upBytes",
+          "upPackets"
         ],
         "type": "object"
       },
@@ -7910,6 +9111,144 @@
         ],
         "type": "object"
       },
+      "SysctlStatus": {
+        "properties": {
+          "conntrackCount": {
+            "example": 128,
+            "format": "int64",
+            "type": "integer"
+          },
+          "conntrackMax": {
+            "example": 262144,
+            "format": "int64",
+            "type": "integer"
+          },
+          "ipv4Forward": {
+            "example": true,
+            "type": "boolean"
+          },
+          "ipv6Forward": {
+            "example": true,
+            "type": "boolean"
+          },
+          "kernelRelease": {
+            "example": "6.8.0",
+            "type": "string"
+          },
+          "sysctlWritableV4": {
+            "example": true,
+            "type": "boolean"
+          },
+          "sysctlWritableV6": {
+            "example": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "conntrackCount",
+          "conntrackMax",
+          "ipv4Forward",
+          "ipv6Forward",
+          "kernelRelease",
+          "sysctlWritableV4",
+          "sysctlWritableV6"
+        ],
+        "type": "object"
+      },
+      "TargetEndpoint": {
+        "properties": {
+          "address": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "backup": {
+            "example": false,
+            "type": "boolean"
+          },
+          "enabled": {
+            "example": true,
+            "type": "boolean"
+          },
+          "healthy": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "lastError": {
+            "type": "string"
+          },
+          "latencyMs": {
+            "example": 14,
+            "type": "integer"
+          },
+          "port": {
+            "example": 443,
+            "type": "integer"
+          },
+          "resolvedIpv4": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "resolvedIpv6": {
+            "type": "string"
+          },
+          "weight": {
+            "example": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address",
+          "backup",
+          "enabled",
+          "lastError",
+          "latencyMs",
+          "port",
+          "resolvedIpv4",
+          "resolvedIpv6",
+          "weight"
+        ],
+        "type": "object"
+      },
+      "TargetProbeResult": {
+        "properties": {
+          "address": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "latencyMs": {
+            "example": 15,
+            "type": "integer"
+          },
+          "port": {
+            "example": 443,
+            "type": "integer"
+          },
+          "reachable": {
+            "example": true,
+            "type": "boolean"
+          },
+          "resolvedIpv4": {
+            "example": "203.0.113.20",
+            "type": "string"
+          },
+          "resolvedIpv6": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "error",
+          "latencyMs",
+          "port",
+          "reachable",
+          "resolvedIpv4",
+          "resolvedIpv6"
+        ],
+        "type": "object"
+      },
       "TgBotCapabilities": {
         "description": "TgBotCapabilities is the browser-safe shape of the bot's own capabilities.",
         "properties": {
@@ -8387,6 +9726,10 @@
     {
       "name": "Subscription Balancers",
       "description": "Client-side balancers for the JSON subscription: each enabled balancer is emitted as one extra config document whose members are the proxy outbounds of the selected inbounds (routing.balancers + burstObservatory). Managed in Settings → Sub Balancers."
+    },
+    {
+      "name": "NFTables Forwarding",
+      "description": "Standalone Linux kernel nftables port/range forwarding, local port redirection, weighted load balancing, active-standby failover, DDNS target resolution, traffic quotas, bandwidth rate limits, conntrack inspection, and diagnostics. Operates in an isolated inet table completely independent of Xray-core."
     },
     {
       "name": "Subscription Server",
@@ -24113,6 +25456,1779 @@
                     "sortOrder": 1,
                     "strategy": "random",
                     "updatedAt": 1710000000000
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/overview": {
+      "get": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Fetch the complete NFTables forwarding overview: engine config, all rules with live throughput and connection counts, rule groups, host network interfaces, and kernel sysctl status.",
+        "operationId": "get_panel_api_nftForward_overview",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftForwardOverview"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "config": {
+                      "acceptForward": true,
+                      "allowPanelPort": false,
+                      "autoApplyOnBoot": true,
+                      "autoReconcile": true,
+                      "autoSysctl": true,
+                      "ddnsIntervalSec": 60,
+                      "enabled": true,
+                      "flowtableDevices": "eth0",
+                      "flowtableEnabled": false,
+                      "globalAllowlist": "198.51.100.1",
+                      "globalBlocklist": "203.0.113.0/24",
+                      "globalMssClamp": true,
+                      "healthIntervalSec": 30,
+                      "healthTimeoutMs": 3000,
+                      "id": 1,
+                      "nftTableName": "xui_nft_forward",
+                      "updatedAt": 1700000000000
+                    },
+                    "engine": {
+                      "activeRuleCount": 4,
+                      "healthyCount": 4,
+                      "lastAppliedAt": 1700000000000,
+                      "lastApplyError": "",
+                      "nftAvailable": true,
+                      "nftVersion": "nftables v1.1.6",
+                      "panelPort": 2053,
+                      "pausedCount": 1,
+                      "sysctl": {
+                        "conntrackCount": 128,
+                        "conntrackMax": 262144,
+                        "ipv4Forward": true,
+                        "ipv6Forward": true,
+                        "kernelRelease": "6.8.0",
+                        "sysctlWritableV4": true,
+                        "sysctlWritableV6": true
+                      },
+                      "tableActive": true,
+                      "totalDownBytes": 1073741824,
+                      "totalDownSpeedBps": 2097152,
+                      "totalRuleCount": 5,
+                      "totalUpBytes": 104857600,
+                      "totalUpSpeedBps": 262144,
+                      "unhealthyCount": 0
+                    },
+                    "groups": [
+                      "HK-Relay"
+                    ],
+                    "interfaces": [
+                      {
+                        "ipv4": [
+                          "192.0.2.10"
+                        ],
+                        "ipv6": [
+                          "2001:db8::10"
+                        ],
+                        "name": "eth0",
+                        "up": true
+                      }
+                    ],
+                    "rules": [
+                      {
+                        "activeConns": 12,
+                        "addressFamily": "auto",
+                        "allowedSources": "",
+                        "blockedSources": "",
+                        "createdAt": 1700000000000,
+                        "downBytes": 10485760,
+                        "downPackets": 8400,
+                        "downRateKBps": 0,
+                        "downSpeedBps": 1048576,
+                        "dscp": 0,
+                        "enabled": true,
+                        "expiryTime": 0,
+                        "groupName": "HK-Relay",
+                        "hairpinNat": false,
+                        "healthCheckEnabled": true,
+                        "healthError": "",
+                        "healthStatus": "healthy",
+                        "id": 1,
+                        "lastCheckedAt": 1700000000000,
+                        "lastResetAt": 0,
+                        "lastResolvedAt": 1700000000000,
+                        "latencyMs": 15,
+                        "lbStrategy": "round_robin",
+                        "listenAddr": "",
+                        "listenInterface": "eth0",
+                        "listenPort": "10001",
+                        "maxConn": 0,
+                        "mode": "dnat",
+                        "mssClamp": true,
+                        "name": "HK-BGP-Relay-01",
+                        "nftSnippet": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+                        "note": "Primary Hong Kong transit node",
+                        "outInterface": "",
+                        "pausedReason": "",
+                        "protocol": "both",
+                        "quotaBytes": 0,
+                        "quotaDirection": "both",
+                        "resolveError": "",
+                        "resolvedIpv4": "203.0.113.20",
+                        "resolvedIpv6": "",
+                        "snatAddr": "",
+                        "snatAddrV6": "",
+                        "snatMode": "masquerade",
+                        "sortOrder": 1,
+                        "targetAddr": "203.0.113.20",
+                        "targetPort": 443,
+                        "targetPortEnd": 0,
+                        "targetsJson": "[]",
+                        "trafficReset": "never",
+                        "trafficResetDay": 1,
+                        "upBytes": 1048576,
+                        "upPackets": 1200,
+                        "upRateKBps": 0,
+                        "upSpeedBps": 131072,
+                        "updatedAt": 1700000000000
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/config": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Update global NFTables engine settings (table name, boot/reconcile policies, MSS clamping, flowtable offload, DDNS/health intervals, global IP allowlist and blocklist) and atomically re-apply.",
+        "operationId": "post_panel_api_nftForward_config",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NftForwardConfig"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftForwardOverview"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "config": {
+                      "acceptForward": true,
+                      "allowPanelPort": false,
+                      "autoApplyOnBoot": true,
+                      "autoReconcile": true,
+                      "autoSysctl": true,
+                      "ddnsIntervalSec": 60,
+                      "enabled": true,
+                      "flowtableDevices": "eth0",
+                      "flowtableEnabled": false,
+                      "globalAllowlist": "198.51.100.1",
+                      "globalBlocklist": "203.0.113.0/24",
+                      "globalMssClamp": true,
+                      "healthIntervalSec": 30,
+                      "healthTimeoutMs": 3000,
+                      "id": 1,
+                      "nftTableName": "xui_nft_forward",
+                      "updatedAt": 1700000000000
+                    },
+                    "engine": {
+                      "activeRuleCount": 4,
+                      "healthyCount": 4,
+                      "lastAppliedAt": 1700000000000,
+                      "lastApplyError": "",
+                      "nftAvailable": true,
+                      "nftVersion": "nftables v1.1.6",
+                      "panelPort": 2053,
+                      "pausedCount": 1,
+                      "sysctl": {
+                        "conntrackCount": 128,
+                        "conntrackMax": 262144,
+                        "ipv4Forward": true,
+                        "ipv6Forward": true,
+                        "kernelRelease": "6.8.0",
+                        "sysctlWritableV4": true,
+                        "sysctlWritableV6": true
+                      },
+                      "tableActive": true,
+                      "totalDownBytes": 1073741824,
+                      "totalDownSpeedBps": 2097152,
+                      "totalRuleCount": 5,
+                      "totalUpBytes": 104857600,
+                      "totalUpSpeedBps": 262144,
+                      "unhealthyCount": 0
+                    },
+                    "groups": [
+                      "HK-Relay"
+                    ],
+                    "interfaces": [
+                      {
+                        "ipv4": [
+                          "192.0.2.10"
+                        ],
+                        "ipv6": [
+                          "2001:db8::10"
+                        ],
+                        "name": "eth0",
+                        "up": true
+                      }
+                    ],
+                    "rules": [
+                      {
+                        "activeConns": 12,
+                        "addressFamily": "auto",
+                        "allowedSources": "",
+                        "blockedSources": "",
+                        "createdAt": 1700000000000,
+                        "downBytes": 10485760,
+                        "downPackets": 8400,
+                        "downRateKBps": 0,
+                        "downSpeedBps": 1048576,
+                        "dscp": 0,
+                        "enabled": true,
+                        "expiryTime": 0,
+                        "groupName": "HK-Relay",
+                        "hairpinNat": false,
+                        "healthCheckEnabled": true,
+                        "healthError": "",
+                        "healthStatus": "healthy",
+                        "id": 1,
+                        "lastCheckedAt": 1700000000000,
+                        "lastResetAt": 0,
+                        "lastResolvedAt": 1700000000000,
+                        "latencyMs": 15,
+                        "lbStrategy": "round_robin",
+                        "listenAddr": "",
+                        "listenInterface": "eth0",
+                        "listenPort": "10001",
+                        "maxConn": 0,
+                        "mode": "dnat",
+                        "mssClamp": true,
+                        "name": "HK-BGP-Relay-01",
+                        "nftSnippet": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+                        "note": "Primary Hong Kong transit node",
+                        "outInterface": "",
+                        "pausedReason": "",
+                        "protocol": "both",
+                        "quotaBytes": 0,
+                        "quotaDirection": "both",
+                        "resolveError": "",
+                        "resolvedIpv4": "203.0.113.20",
+                        "resolvedIpv6": "",
+                        "snatAddr": "",
+                        "snatAddrV6": "",
+                        "snatMode": "masquerade",
+                        "sortOrder": 1,
+                        "targetAddr": "203.0.113.20",
+                        "targetPort": 443,
+                        "targetPortEnd": 0,
+                        "targetsJson": "[]",
+                        "trafficReset": "never",
+                        "trafficResetDay": 1,
+                        "upBytes": 1048576,
+                        "upPackets": 1200,
+                        "upRateKBps": 0,
+                        "upSpeedBps": 131072,
+                        "updatedAt": 1700000000000
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/apply": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Enable the NFTables forwarding engine and force an immediate atomic ruleset sync to the Linux kernel.",
+        "operationId": "post_panel_api_nftForward_apply",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftForwardOverview"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "config": {
+                      "acceptForward": true,
+                      "allowPanelPort": false,
+                      "autoApplyOnBoot": true,
+                      "autoReconcile": true,
+                      "autoSysctl": true,
+                      "ddnsIntervalSec": 60,
+                      "enabled": true,
+                      "flowtableDevices": "eth0",
+                      "flowtableEnabled": false,
+                      "globalAllowlist": "198.51.100.1",
+                      "globalBlocklist": "203.0.113.0/24",
+                      "globalMssClamp": true,
+                      "healthIntervalSec": 30,
+                      "healthTimeoutMs": 3000,
+                      "id": 1,
+                      "nftTableName": "xui_nft_forward",
+                      "updatedAt": 1700000000000
+                    },
+                    "engine": {
+                      "activeRuleCount": 4,
+                      "healthyCount": 4,
+                      "lastAppliedAt": 1700000000000,
+                      "lastApplyError": "",
+                      "nftAvailable": true,
+                      "nftVersion": "nftables v1.1.6",
+                      "panelPort": 2053,
+                      "pausedCount": 1,
+                      "sysctl": {
+                        "conntrackCount": 128,
+                        "conntrackMax": 262144,
+                        "ipv4Forward": true,
+                        "ipv6Forward": true,
+                        "kernelRelease": "6.8.0",
+                        "sysctlWritableV4": true,
+                        "sysctlWritableV6": true
+                      },
+                      "tableActive": true,
+                      "totalDownBytes": 1073741824,
+                      "totalDownSpeedBps": 2097152,
+                      "totalRuleCount": 5,
+                      "totalUpBytes": 104857600,
+                      "totalUpSpeedBps": 262144,
+                      "unhealthyCount": 0
+                    },
+                    "groups": [
+                      "HK-Relay"
+                    ],
+                    "interfaces": [
+                      {
+                        "ipv4": [
+                          "192.0.2.10"
+                        ],
+                        "ipv6": [
+                          "2001:db8::10"
+                        ],
+                        "name": "eth0",
+                        "up": true
+                      }
+                    ],
+                    "rules": [
+                      {
+                        "activeConns": 12,
+                        "addressFamily": "auto",
+                        "allowedSources": "",
+                        "blockedSources": "",
+                        "createdAt": 1700000000000,
+                        "downBytes": 10485760,
+                        "downPackets": 8400,
+                        "downRateKBps": 0,
+                        "downSpeedBps": 1048576,
+                        "dscp": 0,
+                        "enabled": true,
+                        "expiryTime": 0,
+                        "groupName": "HK-Relay",
+                        "hairpinNat": false,
+                        "healthCheckEnabled": true,
+                        "healthError": "",
+                        "healthStatus": "healthy",
+                        "id": 1,
+                        "lastCheckedAt": 1700000000000,
+                        "lastResetAt": 0,
+                        "lastResolvedAt": 1700000000000,
+                        "latencyMs": 15,
+                        "lbStrategy": "round_robin",
+                        "listenAddr": "",
+                        "listenInterface": "eth0",
+                        "listenPort": "10001",
+                        "maxConn": 0,
+                        "mode": "dnat",
+                        "mssClamp": true,
+                        "name": "HK-BGP-Relay-01",
+                        "nftSnippet": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+                        "note": "Primary Hong Kong transit node",
+                        "outInterface": "",
+                        "pausedReason": "",
+                        "protocol": "both",
+                        "quotaBytes": 0,
+                        "quotaDirection": "both",
+                        "resolveError": "",
+                        "resolvedIpv4": "203.0.113.20",
+                        "resolvedIpv6": "",
+                        "snatAddr": "",
+                        "snatAddrV6": "",
+                        "snatMode": "masquerade",
+                        "sortOrder": 1,
+                        "targetAddr": "203.0.113.20",
+                        "targetPort": 443,
+                        "targetPortEnd": 0,
+                        "targetsJson": "[]",
+                        "trafficReset": "never",
+                        "trafficResetDay": 1,
+                        "upBytes": 1048576,
+                        "upPackets": 1200,
+                        "upRateKBps": 0,
+                        "upSpeedBps": 131072,
+                        "updatedAt": 1700000000000
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/flush": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Disable the NFTables forwarding engine and delete only its managed inet table from the Linux kernel while preserving saved rules in the database.",
+        "operationId": "post_panel_api_nftForward_flush",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftForwardOverview"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "config": {
+                      "acceptForward": true,
+                      "allowPanelPort": false,
+                      "autoApplyOnBoot": true,
+                      "autoReconcile": true,
+                      "autoSysctl": true,
+                      "ddnsIntervalSec": 60,
+                      "enabled": true,
+                      "flowtableDevices": "eth0",
+                      "flowtableEnabled": false,
+                      "globalAllowlist": "198.51.100.1",
+                      "globalBlocklist": "203.0.113.0/24",
+                      "globalMssClamp": true,
+                      "healthIntervalSec": 30,
+                      "healthTimeoutMs": 3000,
+                      "id": 1,
+                      "nftTableName": "xui_nft_forward",
+                      "updatedAt": 1700000000000
+                    },
+                    "engine": {
+                      "activeRuleCount": 4,
+                      "healthyCount": 4,
+                      "lastAppliedAt": 1700000000000,
+                      "lastApplyError": "",
+                      "nftAvailable": true,
+                      "nftVersion": "nftables v1.1.6",
+                      "panelPort": 2053,
+                      "pausedCount": 1,
+                      "sysctl": {
+                        "conntrackCount": 128,
+                        "conntrackMax": 262144,
+                        "ipv4Forward": true,
+                        "ipv6Forward": true,
+                        "kernelRelease": "6.8.0",
+                        "sysctlWritableV4": true,
+                        "sysctlWritableV6": true
+                      },
+                      "tableActive": true,
+                      "totalDownBytes": 1073741824,
+                      "totalDownSpeedBps": 2097152,
+                      "totalRuleCount": 5,
+                      "totalUpBytes": 104857600,
+                      "totalUpSpeedBps": 262144,
+                      "unhealthyCount": 0
+                    },
+                    "groups": [
+                      "HK-Relay"
+                    ],
+                    "interfaces": [
+                      {
+                        "ipv4": [
+                          "192.0.2.10"
+                        ],
+                        "ipv6": [
+                          "2001:db8::10"
+                        ],
+                        "name": "eth0",
+                        "up": true
+                      }
+                    ],
+                    "rules": [
+                      {
+                        "activeConns": 12,
+                        "addressFamily": "auto",
+                        "allowedSources": "",
+                        "blockedSources": "",
+                        "createdAt": 1700000000000,
+                        "downBytes": 10485760,
+                        "downPackets": 8400,
+                        "downRateKBps": 0,
+                        "downSpeedBps": 1048576,
+                        "dscp": 0,
+                        "enabled": true,
+                        "expiryTime": 0,
+                        "groupName": "HK-Relay",
+                        "hairpinNat": false,
+                        "healthCheckEnabled": true,
+                        "healthError": "",
+                        "healthStatus": "healthy",
+                        "id": 1,
+                        "lastCheckedAt": 1700000000000,
+                        "lastResetAt": 0,
+                        "lastResolvedAt": 1700000000000,
+                        "latencyMs": 15,
+                        "lbStrategy": "round_robin",
+                        "listenAddr": "",
+                        "listenInterface": "eth0",
+                        "listenPort": "10001",
+                        "maxConn": 0,
+                        "mode": "dnat",
+                        "mssClamp": true,
+                        "name": "HK-BGP-Relay-01",
+                        "nftSnippet": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+                        "note": "Primary Hong Kong transit node",
+                        "outInterface": "",
+                        "pausedReason": "",
+                        "protocol": "both",
+                        "quotaBytes": 0,
+                        "quotaDirection": "both",
+                        "resolveError": "",
+                        "resolvedIpv4": "203.0.113.20",
+                        "resolvedIpv6": "",
+                        "snatAddr": "",
+                        "snatAddrV6": "",
+                        "snatMode": "masquerade",
+                        "sortOrder": 1,
+                        "targetAddr": "203.0.113.20",
+                        "targetPort": 443,
+                        "targetPortEnd": 0,
+                        "targetsJson": "[]",
+                        "trafficReset": "never",
+                        "trafficResetDay": 1,
+                        "upBytes": 1048576,
+                        "upPackets": 1200,
+                        "upRateKBps": 0,
+                        "upSpeedBps": 131072,
+                        "updatedAt": 1700000000000
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/sysctl": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Apply Linux kernel IPv4 and IPv6 packet forwarding sysctl toggles (net.ipv4.ip_forward and net.ipv6.conf.all.forwarding).",
+        "operationId": "post_panel_api_nftForward_sysctl",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ipv4Forward": {
+                    "type": "boolean",
+                    "description": "Enable net.ipv4.ip_forward."
+                  },
+                  "ipv6Forward": {
+                    "type": "boolean",
+                    "description": "Enable net.ipv6.conf.all.forwarding."
+                  }
+                },
+                "required": [
+                  "ipv4Forward",
+                  "ipv6Forward"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/SysctlStatus"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "conntrackCount": 128,
+                    "conntrackMax": 262144,
+                    "ipv4Forward": true,
+                    "ipv6Forward": true,
+                    "kernelRelease": "6.8.0",
+                    "sysctlWritableV4": true,
+                    "sysctlWritableV6": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/rules/add": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Create a forwarding rule, validate port/panel conflicts, resolve DDNS targets, and atomically apply to the kernel.",
+        "operationId": "post_panel_api_nftForward_rules_add",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NftForwardRule"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftForwardRuleView"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "activeConns": 12,
+                    "addressFamily": "auto",
+                    "allowedSources": "",
+                    "blockedSources": "",
+                    "createdAt": 1700000000000,
+                    "downBytes": 10485760,
+                    "downPackets": 8400,
+                    "downRateKBps": 0,
+                    "downSpeedBps": 1048576,
+                    "dscp": 0,
+                    "enabled": true,
+                    "expiryTime": 0,
+                    "groupName": "HK-Relay",
+                    "hairpinNat": false,
+                    "healthCheckEnabled": true,
+                    "healthError": "",
+                    "healthStatus": "healthy",
+                    "id": 1,
+                    "lastCheckedAt": 1700000000000,
+                    "lastResetAt": 0,
+                    "lastResolvedAt": 1700000000000,
+                    "latencyMs": 15,
+                    "lbStrategy": "round_robin",
+                    "listenAddr": "",
+                    "listenInterface": "eth0",
+                    "listenPort": "10001",
+                    "maxConn": 0,
+                    "mode": "dnat",
+                    "mssClamp": true,
+                    "name": "HK-BGP-Relay-01",
+                    "nftSnippet": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+                    "note": "Primary Hong Kong transit node",
+                    "outInterface": "",
+                    "pausedReason": "",
+                    "protocol": "both",
+                    "quotaBytes": 0,
+                    "quotaDirection": "both",
+                    "resolveError": "",
+                    "resolvedIpv4": "203.0.113.20",
+                    "resolvedIpv6": "",
+                    "snatAddr": "",
+                    "snatAddrV6": "",
+                    "snatMode": "masquerade",
+                    "sortOrder": 1,
+                    "targetAddr": "203.0.113.20",
+                    "targetPort": 443,
+                    "targetPortEnd": 0,
+                    "targetsJson": "[]",
+                    "trafficReset": "never",
+                    "trafficResetDay": 1,
+                    "upBytes": 1048576,
+                    "upPackets": 1200,
+                    "upRateKBps": 0,
+                    "upSpeedBps": 131072,
+                    "updatedAt": 1700000000000
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/rules/update/{id}": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Update an existing forwarding rule while preserving its accumulated byte/packet counters, and atomically re-apply to the kernel.",
+        "operationId": "post_panel_api_nftForward_rules_update_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Forwarding rule ID.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NftForwardRule"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftForwardRuleView"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "activeConns": 12,
+                    "addressFamily": "auto",
+                    "allowedSources": "",
+                    "blockedSources": "",
+                    "createdAt": 1700000000000,
+                    "downBytes": 10485760,
+                    "downPackets": 8400,
+                    "downRateKBps": 0,
+                    "downSpeedBps": 1048576,
+                    "dscp": 0,
+                    "enabled": true,
+                    "expiryTime": 0,
+                    "groupName": "HK-Relay",
+                    "hairpinNat": false,
+                    "healthCheckEnabled": true,
+                    "healthError": "",
+                    "healthStatus": "healthy",
+                    "id": 1,
+                    "lastCheckedAt": 1700000000000,
+                    "lastResetAt": 0,
+                    "lastResolvedAt": 1700000000000,
+                    "latencyMs": 15,
+                    "lbStrategy": "round_robin",
+                    "listenAddr": "",
+                    "listenInterface": "eth0",
+                    "listenPort": "10001",
+                    "maxConn": 0,
+                    "mode": "dnat",
+                    "mssClamp": true,
+                    "name": "HK-BGP-Relay-01",
+                    "nftSnippet": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+                    "note": "Primary Hong Kong transit node",
+                    "outInterface": "",
+                    "pausedReason": "",
+                    "protocol": "both",
+                    "quotaBytes": 0,
+                    "quotaDirection": "both",
+                    "resolveError": "",
+                    "resolvedIpv4": "203.0.113.20",
+                    "resolvedIpv6": "",
+                    "snatAddr": "",
+                    "snatAddrV6": "",
+                    "snatMode": "masquerade",
+                    "sortOrder": 1,
+                    "targetAddr": "203.0.113.20",
+                    "targetPort": 443,
+                    "targetPortEnd": 0,
+                    "targetsJson": "[]",
+                    "trafficReset": "never",
+                    "trafficResetDay": 1,
+                    "upBytes": 1048576,
+                    "upPackets": 1200,
+                    "upRateKBps": 0,
+                    "upSpeedBps": 131072,
+                    "updatedAt": 1700000000000
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/rules/del/{id}": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Delete a forwarding rule by ID and atomically re-apply the kernel table.",
+        "operationId": "post_panel_api_nftForward_rules_del_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Forwarding rule ID.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "msg": "Forwarding rule deleted"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/rules/setEnable/{id}": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Enable or disable a single forwarding rule by ID.",
+        "operationId": "post_panel_api_nftForward_rules_setEnable_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Forwarding rule ID.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enable": {
+                    "type": "boolean",
+                    "description": "Target enabled state."
+                  }
+                },
+                "required": [
+                  "enable"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "msg": "Forwarding rule updated"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/rules/resetTraffic/{id}": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Reset accumulated upload/download byte and packet counters for a rule, unpause quota-paused state, and reset its kernel named counters.",
+        "operationId": "post_panel_api_nftForward_rules_resetTraffic_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Forwarding rule ID.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "msg": "Rule traffic reset"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/rules/reorder": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Update evaluation order of forwarding rules and atomically re-apply.",
+        "operationId": "post_panel_api_nftForward_rules_reorder",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    },
+                    "description": "Ordered rule IDs; omitted rules follow in their existing relative order."
+                  }
+                },
+                "required": [
+                  "ids"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "msg": "Forwarding rule updated"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/rules/probe/{id}": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Run immediate DDNS resolution and TCP connectivity/latency probing for a forwarding rule and its load-balance backends.",
+        "operationId": "post_panel_api_nftForward_rules_probe_id",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Forwarding rule ID.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftRuleProbeReport"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "healthError": "",
+                    "healthStatus": "healthy",
+                    "latencyMs": 14,
+                    "resolvedIpv4": "203.0.113.20",
+                    "resolvedIpv6": "",
+                    "ruleId": 1,
+                    "targets": [
+                      {
+                        "address": "203.0.113.20",
+                        "error": "",
+                        "latencyMs": 15,
+                        "port": 443,
+                        "reachable": true,
+                        "resolvedIpv4": "203.0.113.20",
+                        "resolvedIpv6": ""
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/probeTarget": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Test DNS resolution and TCP connect latency to an arbitrary target host and port.",
+        "operationId": "post_panel_api_nftForward_probeTarget",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "address": {
+                    "type": "string",
+                    "description": "Target IPv4, IPv6, or domain."
+                  },
+                  "port": {
+                    "type": "integer",
+                    "description": "Target TCP port."
+                  }
+                },
+                "required": [
+                  "address",
+                  "port"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/TargetProbeResult"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "address": "203.0.113.20",
+                    "error": "",
+                    "latencyMs": 15,
+                    "port": 443,
+                    "reachable": true,
+                    "resolvedIpv4": "203.0.113.20",
+                    "resolvedIpv6": ""
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/rules/quickAdd": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Batch create multiple forwarding rules from plain-text lines (<listenPort> <target> [protocol] [name]).",
+        "operationId": "post_panel_api_nftForward_rules_quickAdd",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "description": "Newline-separated quick-rule lines."
+                  },
+                  "groupName": {
+                    "type": "string",
+                    "description": "Optional group assigned to all created rules."
+                  },
+                  "snatMode": {
+                    "type": "string",
+                    "description": "SNAT mode for created rules (masquerade or none)."
+                  }
+                },
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftBatchResult"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "affected": 3
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/rules/bulk": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Execute a batch action (enable, disable, delete, resetTraffic, setGroup, probe) across selected rule IDs.",
+        "operationId": "post_panel_api_nftForward_rules_bulk",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "description": "Action name: enable, disable, delete, resetTraffic, setGroup, or probe."
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    },
+                    "description": "Selected rule IDs."
+                  },
+                  "groupName": {
+                    "type": "string",
+                    "description": "Target group name when action is setGroup."
+                  }
+                },
+                "required": [
+                  "action",
+                  "ids"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftBatchResult"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "affected": 3
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/inspect": {
+      "get": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Return the compiled nftables script, live kernel ruleset dump, nft -c syntax check result, and list of host nftables tables.",
+        "operationId": "get_panel_api_nftForward_inspect",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftKernelInspect"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "checkError": "",
+                    "checkOk": true,
+                    "compiledScript": "table inet xui_nft_forward { ... }",
+                    "liveKernelRuleset": "table inet xui_nft_forward { ... }",
+                    "tables": [
+                      {
+                        "family": "inet",
+                        "managed": true,
+                        "name": "xui_nft_forward"
+                      }
+                    ],
+                    "warnings": [
+                      ""
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/conntrack": {
+      "get": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "List active kernel nf_conntrack sessions belonging to managed NFTables forwarding rules.",
+        "operationId": "get_panel_api_nftForward_conntrack",
+        "parameters": [
+          {
+            "name": "ruleId",
+            "in": "query",
+            "required": false,
+            "description": "Filter to a single rule ID.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum sessions returned (default 200).",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ConntrackEntry"
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": [
+                    {
+                      "clientAddr": "198.51.100.42",
+                      "clientPort": 53412,
+                      "downBytes": 49152,
+                      "downPackets": 24,
+                      "family": "ipv4",
+                      "listenAddr": "192.0.2.10",
+                      "listenPort": 10001,
+                      "protocol": "tcp",
+                      "ruleId": 1,
+                      "ruleName": "HK-BGP-Relay",
+                      "state": "ESTABLISHED",
+                      "targetAddr": "203.0.113.20",
+                      "targetPort": 443,
+                      "timeoutSec": 431995,
+                      "upBytes": 3240,
+                      "upPackets": 18
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/diagnostics": {
+      "get": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Run environment, Netlink permission, sysctl forwarding, flowtable support, and coexisting firewall table diagnostics.",
+        "operationId": "get_panel_api_nftForward_diagnostics",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/DiagnosticReport"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "checks": [
+                      {
+                        "detail": "nftables v1.1.6",
+                        "key": "nft_binary",
+                        "status": "ok",
+                        "suggestion": "",
+                        "title": "nftables CLI"
+                      }
+                    ],
+                    "flowtableSupported": false,
+                    "healthy": true,
+                    "netlinkPermitted": true,
+                    "nftAvailable": true,
+                    "nftVersion": "nftables v1.1.6",
+                    "otherTables": [
+                      {
+                        "family": "inet",
+                        "managed": true,
+                        "name": "xui_nft_forward"
+                      }
+                    ],
+                    "sysctl": {
+                      "conntrackCount": 128,
+                      "conntrackMax": 262144,
+                      "ipv4Forward": true,
+                      "ipv6Forward": true,
+                      "kernelRelease": "6.8.0",
+                      "sysctlWritableV4": true,
+                      "sysctlWritableV6": true
+                    },
+                    "tableActive": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/export": {
+      "get": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Export global NFTables engine settings and all forwarding rules as a JSON backup.",
+        "operationId": "get_panel_api_nftForward_export",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftForwardBackup"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "config": {
+                      "acceptForward": true,
+                      "allowPanelPort": false,
+                      "autoApplyOnBoot": true,
+                      "autoReconcile": true,
+                      "autoSysctl": true,
+                      "ddnsIntervalSec": 60,
+                      "enabled": true,
+                      "flowtableDevices": "eth0",
+                      "flowtableEnabled": false,
+                      "globalAllowlist": "198.51.100.1",
+                      "globalBlocklist": "203.0.113.0/24",
+                      "globalMssClamp": true,
+                      "healthIntervalSec": 30,
+                      "healthTimeoutMs": 3000,
+                      "id": 1,
+                      "nftTableName": "xui_nft_forward",
+                      "updatedAt": 1700000000000
+                    },
+                    "exportedAt": 1700000000000,
+                    "rules": [
+                      {
+                        "addressFamily": "auto",
+                        "allowedSources": "",
+                        "blockedSources": "",
+                        "createdAt": 1700000000000,
+                        "downBytes": 10485760,
+                        "downPackets": 8400,
+                        "downRateKBps": 0,
+                        "dscp": 0,
+                        "enabled": true,
+                        "expiryTime": 0,
+                        "groupName": "HK-Relay",
+                        "hairpinNat": false,
+                        "healthCheckEnabled": true,
+                        "healthError": "",
+                        "healthStatus": "healthy",
+                        "id": 1,
+                        "lastCheckedAt": 1700000000000,
+                        "lastResetAt": 0,
+                        "lastResolvedAt": 1700000000000,
+                        "latencyMs": 15,
+                        "lbStrategy": "round_robin",
+                        "listenAddr": "",
+                        "listenInterface": "eth0",
+                        "listenPort": "10001",
+                        "maxConn": 0,
+                        "mode": "dnat",
+                        "mssClamp": true,
+                        "name": "HK-BGP-Relay-01",
+                        "note": "Primary Hong Kong transit node",
+                        "outInterface": "",
+                        "pausedReason": "",
+                        "protocol": "both",
+                        "quotaBytes": 0,
+                        "quotaDirection": "both",
+                        "resolveError": "",
+                        "resolvedIpv4": "203.0.113.20",
+                        "resolvedIpv6": "",
+                        "snatAddr": "",
+                        "snatAddrV6": "",
+                        "snatMode": "masquerade",
+                        "sortOrder": 1,
+                        "targetAddr": "203.0.113.20",
+                        "targetPort": 443,
+                        "targetPortEnd": 0,
+                        "targetsJson": "[]",
+                        "trafficReset": "never",
+                        "trafficResetDay": 1,
+                        "upBytes": 1048576,
+                        "upPackets": 1200,
+                        "upRateKBps": 0,
+                        "updatedAt": 1700000000000
+                      }
+                    ],
+                    "version": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/nftForward/import": {
+      "post": {
+        "tags": [
+          "NFTables Forwarding"
+        ],
+        "summary": "Import NFTables forwarding rules and optional engine config in merge or replace mode.",
+        "operationId": "post_panel_api_nftForward_import",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "description": "Import mode: merge (append) or replace (overwrite all rules)."
+                  },
+                  "config": {
+                    "type": "object",
+                    "description": "Optional global engine config to apply."
+                  },
+                  "rules": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    },
+                    "description": "Array of NftForwardRule entries to import."
+                  }
+                },
+                "required": [
+                  "mode",
+                  "rules"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {
+                      "$ref": "#/components/schemas/NftBatchResult"
+                    }
+                  }
+                },
+                "example": {
+                  "success": true,
+                  "obj": {
+                    "affected": 3
                   }
                 }
               }

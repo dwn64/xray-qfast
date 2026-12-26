@@ -22,6 +22,13 @@ export const keys = {
     root: () => ['sub-balancers'] as const,
     list: () => ['sub-balancers', 'list'] as const,
   },
+  nftForward: {
+    root: () => ['nft-forward'] as const,
+    overview: () => ['nft-forward', 'overview'] as const,
+    inspect: () => ['nft-forward', 'inspect'] as const,
+    conntrack: (ruleId: number) => ['nft-forward', 'conntrack', ruleId] as const,
+    diagnostics: () => ['nft-forward', 'diagnostics'] as const,
+  },
   settings: {
     root: () => ['settings'] as const,
     all: () => ['settings', 'all'] as const,

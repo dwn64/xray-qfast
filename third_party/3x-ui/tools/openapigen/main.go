@@ -46,6 +46,8 @@ func run(root, outDir string) error {
 				"SubBalancerObservatory",
 				"ClientTrafficWindow",
 				"ClientChangeLog",
+				"NftForwardConfig",
+				"NftForwardRule",
 			),
 			AliasAllow: setOf("Protocol"),
 			Overrides: map[string][]walkOverride{
@@ -202,6 +204,14 @@ func run(root, outDir string) error {
 				"ClientNodeUsage",
 				"SubBalancerWithProblems",
 				"SubBalancerProblem",
+				"NftHostInterface",
+				"NftForwardRuleView",
+				"NftEngineStatus",
+				"NftForwardOverview",
+				"NftRuleProbeReport",
+				"NftBatchResult",
+				"NftKernelInspect",
+				"NftForwardBackup",
 			),
 			AliasAllow: setOf("ProcessState"),
 		},
@@ -229,6 +239,20 @@ func run(root, outDir string) error {
 		{
 			Path:        resolveRel(root, "internal/tuic"),
 			StructAllow: setOf("TuicServerSettings", "TuicClientSettings"),
+		},
+		{
+			Path: resolveRel(root, "internal/nftforward"),
+			StructAllow: setOf(
+				"TargetEndpoint",
+				"RuleCounterSnapshot",
+				"NftTableSummary",
+				"ConntrackEntry",
+				"SysctlStatus",
+				"DiagnosticCheck",
+				"DiagnosticReport",
+				"TargetProbeResult",
+				"QuickRuleDraft",
+			),
 		},
 	}
 

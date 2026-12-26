@@ -824,6 +824,25 @@ export interface ClientsSummary {
   total: number;
 }
 
+export interface ConntrackEntry {
+  clientAddr: string;
+  clientPort: number;
+  downBytes: number;
+  downPackets: number;
+  family: string;
+  listenAddr: string;
+  listenPort: number;
+  protocol: string;
+  ruleId: number;
+  ruleName: string;
+  state: string;
+  targetAddr: string;
+  targetPort: number;
+  timeoutSec: number;
+  upBytes: number;
+  upPackets: number;
+}
+
 export interface DetachCandidate {
   comment: string;
   email: string;
@@ -856,6 +875,26 @@ export interface DetachSelectionResult {
   errors: number;
   nodePending?: boolean;
   skipped: number;
+}
+
+export interface DiagnosticCheck {
+  detail: string;
+  key: string;
+  status: string;
+  suggestion: string;
+  title: string;
+}
+
+export interface DiagnosticReport {
+  checks: DiagnosticCheck[];
+  flowtableSupported: boolean;
+  healthy: boolean;
+  netlinkPermitted: boolean;
+  nftAvailable: boolean;
+  nftVersion: string;
+  otherTables: NftTableSummary[];
+  sysctl: SysctlStatus;
+  tableActive: boolean;
 }
 
 export interface ExternalLinkInput {
@@ -1295,6 +1334,208 @@ export interface NewUUIDResponse {
   uuid: string;
 }
 
+export interface NftBatchResult {
+  affected: number;
+}
+
+export interface NftEngineStatus {
+  activeRuleCount: number;
+  healthyCount: number;
+  lastAppliedAt: number;
+  lastApplyError: string;
+  nftAvailable: boolean;
+  nftVersion: string;
+  panelPort: number;
+  pausedCount: number;
+  sysctl: SysctlStatus;
+  tableActive: boolean;
+  totalDownBytes: number;
+  totalDownSpeedBps: number;
+  totalRuleCount: number;
+  totalUpBytes: number;
+  totalUpSpeedBps: number;
+  unhealthyCount: number;
+}
+
+export interface NftForwardBackup {
+  config: NftForwardConfig;
+  exportedAt: number;
+  rules: NftForwardRule[];
+  version: number;
+}
+
+export interface NftForwardConfig {
+  acceptForward: boolean;
+  allowPanelPort: boolean;
+  autoApplyOnBoot: boolean;
+  autoReconcile: boolean;
+  autoSysctl: boolean;
+  ddnsIntervalSec: number;
+  enabled: boolean;
+  flowtableDevices: string;
+  flowtableEnabled: boolean;
+  globalAllowlist: string;
+  globalBlocklist: string;
+  globalMssClamp: boolean;
+  healthIntervalSec: number;
+  healthTimeoutMs: number;
+  id: number;
+  nftTableName: string;
+  updatedAt: number;
+}
+
+export interface NftForwardOverview {
+  config: NftForwardConfig;
+  engine: NftEngineStatus;
+  groups: string[];
+  interfaces: NftHostInterface[];
+  rules: NftForwardRuleView[];
+}
+
+export interface NftForwardRule {
+  addressFamily: string;
+  allowedSources: string;
+  blockedSources: string;
+  createdAt: number;
+  downBytes: number;
+  downPackets: number;
+  downRateKBps: number;
+  dscp: number;
+  enabled: boolean;
+  expiryTime: number;
+  groupName: string;
+  hairpinNat: boolean;
+  healthCheckEnabled: boolean;
+  healthError: string;
+  healthStatus: string;
+  id: number;
+  lastCheckedAt: number;
+  lastResetAt: number;
+  lastResolvedAt: number;
+  latencyMs: number;
+  lbStrategy: string;
+  listenAddr: string;
+  listenInterface: string;
+  listenPort: string;
+  maxConn: number;
+  mode: string;
+  mssClamp: boolean;
+  name: string;
+  note: string;
+  outInterface: string;
+  pausedReason: string;
+  protocol: string;
+  quotaBytes: number;
+  quotaDirection: string;
+  resolveError: string;
+  resolvedIpv4: string;
+  resolvedIpv6: string;
+  snatAddr: string;
+  snatAddrV6: string;
+  snatMode: string;
+  sortOrder: number;
+  targetAddr: string;
+  targetPort: number;
+  targetPortEnd: number;
+  targetsJson: string;
+  trafficReset: string;
+  trafficResetDay: number;
+  upBytes: number;
+  upPackets: number;
+  upRateKBps: number;
+  updatedAt: number;
+}
+
+export interface NftForwardRuleView {
+  activeConns: number;
+  addressFamily: string;
+  allowedSources: string;
+  blockedSources: string;
+  createdAt: number;
+  downBytes: number;
+  downPackets: number;
+  downRateKBps: number;
+  downSpeedBps: number;
+  dscp: number;
+  enabled: boolean;
+  expiryTime: number;
+  groupName: string;
+  hairpinNat: boolean;
+  healthCheckEnabled: boolean;
+  healthError: string;
+  healthStatus: string;
+  id: number;
+  lastCheckedAt: number;
+  lastResetAt: number;
+  lastResolvedAt: number;
+  latencyMs: number;
+  lbStrategy: string;
+  listenAddr: string;
+  listenInterface: string;
+  listenPort: string;
+  maxConn: number;
+  mode: string;
+  mssClamp: boolean;
+  name: string;
+  nftSnippet: string;
+  note: string;
+  outInterface: string;
+  pausedReason: string;
+  protocol: string;
+  quotaBytes: number;
+  quotaDirection: string;
+  resolveError: string;
+  resolvedIpv4: string;
+  resolvedIpv6: string;
+  snatAddr: string;
+  snatAddrV6: string;
+  snatMode: string;
+  sortOrder: number;
+  targetAddr: string;
+  targetPort: number;
+  targetPortEnd: number;
+  targetsJson: string;
+  trafficReset: string;
+  trafficResetDay: number;
+  upBytes: number;
+  upPackets: number;
+  upRateKBps: number;
+  upSpeedBps: number;
+  updatedAt: number;
+}
+
+export interface NftHostInterface {
+  ipv4: string[];
+  ipv6: string[];
+  name: string;
+  up: boolean;
+}
+
+export interface NftKernelInspect {
+  checkError: string;
+  checkOk: boolean;
+  compiledScript: string;
+  liveKernelRuleset: string;
+  tables: NftTableSummary[];
+  warnings: string[];
+}
+
+export interface NftRuleProbeReport {
+  healthError: string;
+  healthStatus: string;
+  latencyMs: number;
+  resolvedIpv4: string;
+  resolvedIpv6: string;
+  ruleId: number;
+  targets: TargetProbeResult[];
+}
+
+export interface NftTableSummary {
+  family: string;
+  managed: boolean;
+  name: string;
+}
+
 export interface Node {
   activeCount: number;
   address: string;
@@ -1584,6 +1825,15 @@ export interface ProbeResultUI {
   xrayVersion: string;
 }
 
+export interface QuickRuleDraft {
+  listenPort: string;
+  mode: string;
+  name: string;
+  protocol: string;
+  targetAddr: string;
+  targetPort: number;
+}
+
 export interface Readiness {
   blockers: Blocker[];
   installCommand: string;
@@ -1647,6 +1897,13 @@ export interface RemoteInboundOption {
   protocol: Protocol;
   remark: string;
   tag: string;
+}
+
+export interface RuleCounterSnapshot {
+  downBytes: number;
+  downPackets: number;
+  upBytes: number;
+  upPackets: number;
 }
 
 export interface ServerSettings {
@@ -1786,6 +2043,39 @@ export interface SubBalancerWithProblems {
   sortOrder: number;
   strategy: string;
   updatedAt: number;
+}
+
+export interface SysctlStatus {
+  conntrackCount: number;
+  conntrackMax: number;
+  ipv4Forward: boolean;
+  ipv6Forward: boolean;
+  kernelRelease: string;
+  sysctlWritableV4: boolean;
+  sysctlWritableV6: boolean;
+}
+
+export interface TargetEndpoint {
+  address: string;
+  backup: boolean;
+  enabled: boolean;
+  healthy?: boolean | null;
+  lastError: string;
+  latencyMs: number;
+  port: number;
+  resolvedIpv4: string;
+  resolvedIpv6: string;
+  weight: number;
+}
+
+export interface TargetProbeResult {
+  address: string;
+  error: string;
+  latencyMs: number;
+  port: number;
+  reachable: boolean;
+  resolvedIpv4: string;
+  resolvedIpv6: string;
 }
 
 export interface TgBotCapabilities {

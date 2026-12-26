@@ -4083,6 +4083,265 @@ export const sections: readonly Section[] = [
   },
 
   {
+    id: 'nft-forward',
+    title: 'NFTables Forwarding',
+    description:
+      'Standalone Linux kernel nftables port/range forwarding, local port redirection, weighted load balancing, active-standby failover, DDNS target resolution, traffic quotas, bandwidth rate limits, conntrack inspection, and diagnostics. Operates in an isolated inet table completely independent of Xray-core.',
+    endpoints: [
+      {
+        method: 'GET',
+        path: '/panel/api/nftForward/overview',
+        summary:
+          'Fetch the complete NFTables forwarding overview: engine config, all rules with live throughput and connection counts, rule groups, host network interfaces, and kernel sysctl status.',
+        responseSchema: 'NftForwardOverview',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/config',
+        summary:
+          'Update global NFTables engine settings (table name, boot/reconcile policies, MSS clamping, flowtable offload, DDNS/health intervals, global IP allowlist and blocklist) and atomically re-apply.',
+        requestSchema: { $ref: '#/components/schemas/NftForwardConfig' },
+        responseSchema: 'NftForwardOverview',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/apply',
+        summary:
+          'Enable the NFTables forwarding engine and force an immediate atomic ruleset sync to the Linux kernel.',
+        responseSchema: 'NftForwardOverview',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/flush',
+        summary:
+          'Disable the NFTables forwarding engine and delete only its managed inet table from the Linux kernel while preserving saved rules in the database.',
+        responseSchema: 'NftForwardOverview',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/sysctl',
+        summary:
+          'Apply Linux kernel IPv4 and IPv6 packet forwarding sysctl toggles (net.ipv4.ip_forward and net.ipv6.conf.all.forwarding).',
+        params: [
+          {
+            name: 'ipv4Forward',
+            in: 'body',
+            type: 'boolean',
+            desc: 'Enable net.ipv4.ip_forward.',
+          },
+          {
+            name: 'ipv6Forward',
+            in: 'body',
+            type: 'boolean',
+            desc: 'Enable net.ipv6.conf.all.forwarding.',
+          },
+        ],
+        responseSchema: 'SysctlStatus',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/rules/add',
+        summary:
+          'Create a forwarding rule, validate port/panel conflicts, resolve DDNS targets, and atomically apply to the kernel.',
+        requestSchema: { $ref: '#/components/schemas/NftForwardRule' },
+        responseSchema: 'NftForwardRuleView',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/rules/update/:id',
+        summary:
+          'Update an existing forwarding rule while preserving its accumulated byte/packet counters, and atomically re-apply to the kernel.',
+        params: [{ name: 'id', in: 'path', type: 'integer', desc: 'Forwarding rule ID.' }],
+        requestSchema: { $ref: '#/components/schemas/NftForwardRule' },
+        responseSchema: 'NftForwardRuleView',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/rules/del/:id',
+        summary: 'Delete a forwarding rule by ID and atomically re-apply the kernel table.',
+        params: [{ name: 'id', in: 'path', type: 'integer', desc: 'Forwarding rule ID.' }],
+        response: '{\n  "success": true,\n  "msg": "Forwarding rule deleted"\n}',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/rules/setEnable/:id',
+        summary: 'Enable or disable a single forwarding rule by ID.',
+        params: [
+          { name: 'id', in: 'path', type: 'integer', desc: 'Forwarding rule ID.' },
+          { name: 'enable', in: 'body', type: 'boolean', desc: 'Target enabled state.' },
+        ],
+        response: '{\n  "success": true,\n  "msg": "Forwarding rule updated"\n}',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/rules/resetTraffic/:id',
+        summary:
+          'Reset accumulated upload/download byte and packet counters for a rule, unpause quota-paused state, and reset its kernel named counters.',
+        params: [{ name: 'id', in: 'path', type: 'integer', desc: 'Forwarding rule ID.' }],
+        response: '{\n  "success": true,\n  "msg": "Rule traffic reset"\n}',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/rules/reorder',
+        summary: 'Update evaluation order of forwarding rules and atomically re-apply.',
+        params: [
+          {
+            name: 'ids',
+            in: 'body',
+            type: 'integer[]',
+            desc: 'Ordered rule IDs; omitted rules follow in their existing relative order.',
+          },
+        ],
+        response: '{\n  "success": true,\n  "msg": "Forwarding rule updated"\n}',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/rules/probe/:id',
+        summary:
+          'Run immediate DDNS resolution and TCP connectivity/latency probing for a forwarding rule and its load-balance backends.',
+        params: [{ name: 'id', in: 'path', type: 'integer', desc: 'Forwarding rule ID.' }],
+        responseSchema: 'NftRuleProbeReport',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/probeTarget',
+        summary:
+          'Test DNS resolution and TCP connect latency to an arbitrary target host and port.',
+        params: [
+          { name: 'address', in: 'body', type: 'string', desc: 'Target IPv4, IPv6, or domain.' },
+          { name: 'port', in: 'body', type: 'integer', desc: 'Target TCP port.' },
+        ],
+        responseSchema: 'TargetProbeResult',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/rules/quickAdd',
+        summary:
+          'Batch create multiple forwarding rules from plain-text lines (<listenPort> <target> [protocol] [name]).',
+        params: [
+          {
+            name: 'text',
+            in: 'body',
+            type: 'string',
+            desc: 'Newline-separated quick-rule lines.',
+          },
+          {
+            name: 'groupName',
+            in: 'body',
+            type: 'string',
+            desc: 'Optional group assigned to all created rules.',
+            optional: true,
+          },
+          {
+            name: 'snatMode',
+            in: 'body',
+            type: 'string',
+            desc: 'SNAT mode for created rules (masquerade or none).',
+            optional: true,
+          },
+        ],
+        responseSchema: 'NftBatchResult',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/rules/bulk',
+        summary:
+          'Execute a batch action (enable, disable, delete, resetTraffic, setGroup, probe) across selected rule IDs.',
+        params: [
+          {
+            name: 'action',
+            in: 'body',
+            type: 'string',
+            desc: 'Action name: enable, disable, delete, resetTraffic, setGroup, or probe.',
+          },
+          { name: 'ids', in: 'body', type: 'integer[]', desc: 'Selected rule IDs.' },
+          {
+            name: 'groupName',
+            in: 'body',
+            type: 'string',
+            desc: 'Target group name when action is setGroup.',
+            optional: true,
+          },
+        ],
+        responseSchema: 'NftBatchResult',
+      },
+      {
+        method: 'GET',
+        path: '/panel/api/nftForward/inspect',
+        summary:
+          'Return the compiled nftables script, live kernel ruleset dump, nft -c syntax check result, and list of host nftables tables.',
+        responseSchema: 'NftKernelInspect',
+      },
+      {
+        method: 'GET',
+        path: '/panel/api/nftForward/conntrack',
+        summary:
+          'List active kernel nf_conntrack sessions belonging to managed NFTables forwarding rules.',
+        params: [
+          {
+            name: 'ruleId',
+            in: 'query',
+            type: 'integer',
+            optional: true,
+            desc: 'Filter to a single rule ID.',
+          },
+          {
+            name: 'limit',
+            in: 'query',
+            type: 'integer',
+            optional: true,
+            desc: 'Maximum sessions returned (default 200).',
+          },
+        ],
+        responseSchema: 'ConntrackEntry',
+        responseSchemaArray: true,
+      },
+      {
+        method: 'GET',
+        path: '/panel/api/nftForward/diagnostics',
+        summary:
+          'Run environment, Netlink permission, sysctl forwarding, flowtable support, and coexisting firewall table diagnostics.',
+        responseSchema: 'DiagnosticReport',
+      },
+      {
+        method: 'GET',
+        path: '/panel/api/nftForward/export',
+        summary:
+          'Export global NFTables engine settings and all forwarding rules as a JSON backup.',
+        responseSchema: 'NftForwardBackup',
+      },
+      {
+        method: 'POST',
+        path: '/panel/api/nftForward/import',
+        summary:
+          'Import NFTables forwarding rules and optional engine config in merge or replace mode.',
+        params: [
+          {
+            name: 'mode',
+            in: 'body',
+            type: 'string',
+            desc: 'Import mode: merge (append) or replace (overwrite all rules).',
+          },
+          {
+            name: 'config',
+            in: 'body',
+            type: 'object',
+            optional: true,
+            desc: 'Optional global engine config to apply.',
+          },
+          {
+            name: 'rules',
+            in: 'body',
+            type: 'object[]',
+            desc: 'Array of NftForwardRule entries to import.',
+          },
+        ],
+        responseSchema: 'NftBatchResult',
+      },
+    ],
+  },
+
+  {
     id: 'subscription',
     title: 'Subscription Server',
     description:

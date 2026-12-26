@@ -3548,6 +3548,97 @@ export const SCHEMAS: Record<string, unknown> = {
     ],
     "type": "object"
   },
+  "ConntrackEntry": {
+    "properties": {
+      "clientAddr": {
+        "example": "198.51.100.42",
+        "type": "string"
+      },
+      "clientPort": {
+        "example": 53412,
+        "type": "integer"
+      },
+      "downBytes": {
+        "example": 49152,
+        "format": "int64",
+        "type": "integer"
+      },
+      "downPackets": {
+        "example": 24,
+        "format": "int64",
+        "type": "integer"
+      },
+      "family": {
+        "example": "ipv4",
+        "type": "string"
+      },
+      "listenAddr": {
+        "example": "192.0.2.10",
+        "type": "string"
+      },
+      "listenPort": {
+        "example": 10001,
+        "type": "integer"
+      },
+      "protocol": {
+        "example": "tcp",
+        "type": "string"
+      },
+      "ruleId": {
+        "example": 1,
+        "type": "integer"
+      },
+      "ruleName": {
+        "example": "HK-BGP-Relay",
+        "type": "string"
+      },
+      "state": {
+        "example": "ESTABLISHED",
+        "type": "string"
+      },
+      "targetAddr": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "targetPort": {
+        "example": 443,
+        "type": "integer"
+      },
+      "timeoutSec": {
+        "example": 431995,
+        "type": "integer"
+      },
+      "upBytes": {
+        "example": 3240,
+        "format": "int64",
+        "type": "integer"
+      },
+      "upPackets": {
+        "example": 18,
+        "format": "int64",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "clientAddr",
+      "clientPort",
+      "downBytes",
+      "downPackets",
+      "family",
+      "listenAddr",
+      "listenPort",
+      "protocol",
+      "ruleId",
+      "ruleName",
+      "state",
+      "targetAddr",
+      "targetPort",
+      "timeoutSec",
+      "upBytes",
+      "upPackets"
+    ],
+    "type": "object"
+  },
   "DetachCandidate": {
     "properties": {
       "comment": {
@@ -3669,6 +3760,92 @@ export const SCHEMAS: Record<string, unknown> = {
       "detached",
       "errors",
       "skipped"
+    ],
+    "type": "object"
+  },
+  "DiagnosticCheck": {
+    "properties": {
+      "detail": {
+        "example": "nftables v1.1.6",
+        "type": "string"
+      },
+      "key": {
+        "example": "nft_binary",
+        "type": "string"
+      },
+      "status": {
+        "example": "ok",
+        "type": "string"
+      },
+      "suggestion": {
+        "type": "string"
+      },
+      "title": {
+        "example": "nftables CLI",
+        "type": "string"
+      }
+    },
+    "required": [
+      "detail",
+      "key",
+      "status",
+      "suggestion",
+      "title"
+    ],
+    "type": "object"
+  },
+  "DiagnosticReport": {
+    "properties": {
+      "checks": {
+        "items": {
+          "$ref": "#/components/schemas/DiagnosticCheck"
+        },
+        "type": "array"
+      },
+      "flowtableSupported": {
+        "example": false,
+        "type": "boolean"
+      },
+      "healthy": {
+        "example": true,
+        "type": "boolean"
+      },
+      "netlinkPermitted": {
+        "example": true,
+        "type": "boolean"
+      },
+      "nftAvailable": {
+        "example": true,
+        "type": "boolean"
+      },
+      "nftVersion": {
+        "example": "nftables v1.1.6",
+        "type": "string"
+      },
+      "otherTables": {
+        "items": {
+          "$ref": "#/components/schemas/NftTableSummary"
+        },
+        "type": "array"
+      },
+      "sysctl": {
+        "$ref": "#/components/schemas/SysctlStatus"
+      },
+      "tableActive": {
+        "example": true,
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "checks",
+      "flowtableSupported",
+      "healthy",
+      "netlinkPermitted",
+      "nftAvailable",
+      "nftVersion",
+      "otherTables",
+      "sysctl",
+      "tableActive"
     ],
     "type": "object"
   },
@@ -5543,6 +5720,962 @@ export const SCHEMAS: Record<string, unknown> = {
     ],
     "type": "object"
   },
+  "NftBatchResult": {
+    "properties": {
+      "affected": {
+        "example": 3,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "affected"
+    ],
+    "type": "object"
+  },
+  "NftEngineStatus": {
+    "properties": {
+      "activeRuleCount": {
+        "example": 4,
+        "type": "integer"
+      },
+      "healthyCount": {
+        "example": 4,
+        "type": "integer"
+      },
+      "lastAppliedAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      },
+      "lastApplyError": {
+        "type": "string"
+      },
+      "nftAvailable": {
+        "example": true,
+        "type": "boolean"
+      },
+      "nftVersion": {
+        "example": "nftables v1.1.6",
+        "type": "string"
+      },
+      "panelPort": {
+        "example": 2053,
+        "type": "integer"
+      },
+      "pausedCount": {
+        "example": 1,
+        "type": "integer"
+      },
+      "sysctl": {
+        "$ref": "#/components/schemas/SysctlStatus"
+      },
+      "tableActive": {
+        "example": true,
+        "type": "boolean"
+      },
+      "totalDownBytes": {
+        "example": 1073741824,
+        "format": "int64",
+        "type": "integer"
+      },
+      "totalDownSpeedBps": {
+        "example": 2097152,
+        "format": "int64",
+        "type": "integer"
+      },
+      "totalRuleCount": {
+        "example": 5,
+        "type": "integer"
+      },
+      "totalUpBytes": {
+        "example": 104857600,
+        "format": "int64",
+        "type": "integer"
+      },
+      "totalUpSpeedBps": {
+        "example": 262144,
+        "format": "int64",
+        "type": "integer"
+      },
+      "unhealthyCount": {
+        "example": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "activeRuleCount",
+      "healthyCount",
+      "lastAppliedAt",
+      "lastApplyError",
+      "nftAvailable",
+      "nftVersion",
+      "panelPort",
+      "pausedCount",
+      "sysctl",
+      "tableActive",
+      "totalDownBytes",
+      "totalDownSpeedBps",
+      "totalRuleCount",
+      "totalUpBytes",
+      "totalUpSpeedBps",
+      "unhealthyCount"
+    ],
+    "type": "object"
+  },
+  "NftForwardBackup": {
+    "properties": {
+      "config": {
+        "$ref": "#/components/schemas/NftForwardConfig"
+      },
+      "exportedAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      },
+      "rules": {
+        "items": {
+          "$ref": "#/components/schemas/NftForwardRule"
+        },
+        "type": "array"
+      },
+      "version": {
+        "example": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "config",
+      "exportedAt",
+      "rules",
+      "version"
+    ],
+    "type": "object"
+  },
+  "NftForwardConfig": {
+    "properties": {
+      "acceptForward": {
+        "example": true,
+        "type": "boolean"
+      },
+      "allowPanelPort": {
+        "example": false,
+        "type": "boolean"
+      },
+      "autoApplyOnBoot": {
+        "example": true,
+        "type": "boolean"
+      },
+      "autoReconcile": {
+        "example": true,
+        "type": "boolean"
+      },
+      "autoSysctl": {
+        "example": true,
+        "type": "boolean"
+      },
+      "ddnsIntervalSec": {
+        "example": 60,
+        "type": "integer"
+      },
+      "enabled": {
+        "example": true,
+        "type": "boolean"
+      },
+      "flowtableDevices": {
+        "example": "eth0",
+        "type": "string"
+      },
+      "flowtableEnabled": {
+        "example": false,
+        "type": "boolean"
+      },
+      "globalAllowlist": {
+        "example": "198.51.100.1",
+        "type": "string"
+      },
+      "globalBlocklist": {
+        "example": "203.0.113.0/24",
+        "type": "string"
+      },
+      "globalMssClamp": {
+        "example": true,
+        "type": "boolean"
+      },
+      "healthIntervalSec": {
+        "example": 30,
+        "type": "integer"
+      },
+      "healthTimeoutMs": {
+        "example": 3000,
+        "type": "integer"
+      },
+      "id": {
+        "example": 1,
+        "type": "integer"
+      },
+      "nftTableName": {
+        "example": "xui_nft_forward",
+        "type": "string"
+      },
+      "updatedAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "acceptForward",
+      "allowPanelPort",
+      "autoApplyOnBoot",
+      "autoReconcile",
+      "autoSysctl",
+      "ddnsIntervalSec",
+      "enabled",
+      "flowtableDevices",
+      "flowtableEnabled",
+      "globalAllowlist",
+      "globalBlocklist",
+      "globalMssClamp",
+      "healthIntervalSec",
+      "healthTimeoutMs",
+      "id",
+      "nftTableName",
+      "updatedAt"
+    ],
+    "type": "object"
+  },
+  "NftForwardOverview": {
+    "properties": {
+      "config": {
+        "$ref": "#/components/schemas/NftForwardConfig"
+      },
+      "engine": {
+        "$ref": "#/components/schemas/NftEngineStatus"
+      },
+      "groups": {
+        "example": [
+          "HK-Relay"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "interfaces": {
+        "items": {
+          "$ref": "#/components/schemas/NftHostInterface"
+        },
+        "type": "array"
+      },
+      "rules": {
+        "items": {
+          "$ref": "#/components/schemas/NftForwardRuleView"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "config",
+      "engine",
+      "groups",
+      "interfaces",
+      "rules"
+    ],
+    "type": "object"
+  },
+  "NftForwardRule": {
+    "properties": {
+      "addressFamily": {
+        "example": "auto",
+        "type": "string"
+      },
+      "allowedSources": {
+        "type": "string"
+      },
+      "blockedSources": {
+        "type": "string"
+      },
+      "createdAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      },
+      "downBytes": {
+        "example": 10485760,
+        "format": "int64",
+        "type": "integer"
+      },
+      "downPackets": {
+        "example": 8400,
+        "format": "int64",
+        "type": "integer"
+      },
+      "downRateKBps": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "dscp": {
+        "example": 0,
+        "type": "integer"
+      },
+      "enabled": {
+        "example": true,
+        "type": "boolean"
+      },
+      "expiryTime": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "groupName": {
+        "example": "HK-Relay",
+        "type": "string"
+      },
+      "hairpinNat": {
+        "example": false,
+        "type": "boolean"
+      },
+      "healthCheckEnabled": {
+        "example": true,
+        "type": "boolean"
+      },
+      "healthError": {
+        "type": "string"
+      },
+      "healthStatus": {
+        "example": "healthy",
+        "type": "string"
+      },
+      "id": {
+        "example": 1,
+        "type": "integer"
+      },
+      "lastCheckedAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      },
+      "lastResetAt": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "lastResolvedAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      },
+      "latencyMs": {
+        "example": 15,
+        "type": "integer"
+      },
+      "lbStrategy": {
+        "example": "round_robin",
+        "type": "string"
+      },
+      "listenAddr": {
+        "type": "string"
+      },
+      "listenInterface": {
+        "example": "eth0",
+        "type": "string"
+      },
+      "listenPort": {
+        "example": "10001",
+        "type": "string"
+      },
+      "maxConn": {
+        "example": 0,
+        "type": "integer"
+      },
+      "mode": {
+        "example": "dnat",
+        "type": "string"
+      },
+      "mssClamp": {
+        "example": true,
+        "type": "boolean"
+      },
+      "name": {
+        "example": "HK-BGP-Relay-01",
+        "type": "string"
+      },
+      "note": {
+        "example": "Primary Hong Kong transit node",
+        "type": "string"
+      },
+      "outInterface": {
+        "type": "string"
+      },
+      "pausedReason": {
+        "type": "string"
+      },
+      "protocol": {
+        "example": "both",
+        "type": "string"
+      },
+      "quotaBytes": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "quotaDirection": {
+        "example": "both",
+        "type": "string"
+      },
+      "resolveError": {
+        "type": "string"
+      },
+      "resolvedIpv4": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "resolvedIpv6": {
+        "type": "string"
+      },
+      "snatAddr": {
+        "type": "string"
+      },
+      "snatAddrV6": {
+        "type": "string"
+      },
+      "snatMode": {
+        "example": "masquerade",
+        "type": "string"
+      },
+      "sortOrder": {
+        "example": 1,
+        "type": "integer"
+      },
+      "targetAddr": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "targetPort": {
+        "example": 443,
+        "type": "integer"
+      },
+      "targetPortEnd": {
+        "example": 0,
+        "type": "integer"
+      },
+      "targetsJson": {
+        "example": "[]",
+        "type": "string"
+      },
+      "trafficReset": {
+        "example": "never",
+        "type": "string"
+      },
+      "trafficResetDay": {
+        "example": 1,
+        "type": "integer"
+      },
+      "upBytes": {
+        "example": 1048576,
+        "format": "int64",
+        "type": "integer"
+      },
+      "upPackets": {
+        "example": 1200,
+        "format": "int64",
+        "type": "integer"
+      },
+      "upRateKBps": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "updatedAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "addressFamily",
+      "allowedSources",
+      "blockedSources",
+      "createdAt",
+      "downBytes",
+      "downPackets",
+      "downRateKBps",
+      "dscp",
+      "enabled",
+      "expiryTime",
+      "groupName",
+      "hairpinNat",
+      "healthCheckEnabled",
+      "healthError",
+      "healthStatus",
+      "id",
+      "lastCheckedAt",
+      "lastResetAt",
+      "lastResolvedAt",
+      "latencyMs",
+      "lbStrategy",
+      "listenAddr",
+      "listenInterface",
+      "listenPort",
+      "maxConn",
+      "mode",
+      "mssClamp",
+      "name",
+      "note",
+      "outInterface",
+      "pausedReason",
+      "protocol",
+      "quotaBytes",
+      "quotaDirection",
+      "resolveError",
+      "resolvedIpv4",
+      "resolvedIpv6",
+      "snatAddr",
+      "snatAddrV6",
+      "snatMode",
+      "sortOrder",
+      "targetAddr",
+      "targetPort",
+      "targetPortEnd",
+      "targetsJson",
+      "trafficReset",
+      "trafficResetDay",
+      "upBytes",
+      "upPackets",
+      "upRateKBps",
+      "updatedAt"
+    ],
+    "type": "object"
+  },
+  "NftForwardRuleView": {
+    "properties": {
+      "activeConns": {
+        "example": 12,
+        "type": "integer"
+      },
+      "addressFamily": {
+        "example": "auto",
+        "type": "string"
+      },
+      "allowedSources": {
+        "type": "string"
+      },
+      "blockedSources": {
+        "type": "string"
+      },
+      "createdAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      },
+      "downBytes": {
+        "example": 10485760,
+        "format": "int64",
+        "type": "integer"
+      },
+      "downPackets": {
+        "example": 8400,
+        "format": "int64",
+        "type": "integer"
+      },
+      "downRateKBps": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "downSpeedBps": {
+        "example": 1048576,
+        "format": "int64",
+        "type": "integer"
+      },
+      "dscp": {
+        "example": 0,
+        "type": "integer"
+      },
+      "enabled": {
+        "example": true,
+        "type": "boolean"
+      },
+      "expiryTime": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "groupName": {
+        "example": "HK-Relay",
+        "type": "string"
+      },
+      "hairpinNat": {
+        "example": false,
+        "type": "boolean"
+      },
+      "healthCheckEnabled": {
+        "example": true,
+        "type": "boolean"
+      },
+      "healthError": {
+        "type": "string"
+      },
+      "healthStatus": {
+        "example": "healthy",
+        "type": "string"
+      },
+      "id": {
+        "example": 1,
+        "type": "integer"
+      },
+      "lastCheckedAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      },
+      "lastResetAt": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "lastResolvedAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      },
+      "latencyMs": {
+        "example": 15,
+        "type": "integer"
+      },
+      "lbStrategy": {
+        "example": "round_robin",
+        "type": "string"
+      },
+      "listenAddr": {
+        "type": "string"
+      },
+      "listenInterface": {
+        "example": "eth0",
+        "type": "string"
+      },
+      "listenPort": {
+        "example": "10001",
+        "type": "string"
+      },
+      "maxConn": {
+        "example": 0,
+        "type": "integer"
+      },
+      "mode": {
+        "example": "dnat",
+        "type": "string"
+      },
+      "mssClamp": {
+        "example": true,
+        "type": "boolean"
+      },
+      "name": {
+        "example": "HK-BGP-Relay-01",
+        "type": "string"
+      },
+      "nftSnippet": {
+        "example": "meta l4proto { tcp, udp } th dport 10001 ct mark set 0x58500001 dnat ip to 203.0.113.20:443",
+        "type": "string"
+      },
+      "note": {
+        "example": "Primary Hong Kong transit node",
+        "type": "string"
+      },
+      "outInterface": {
+        "type": "string"
+      },
+      "pausedReason": {
+        "type": "string"
+      },
+      "protocol": {
+        "example": "both",
+        "type": "string"
+      },
+      "quotaBytes": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "quotaDirection": {
+        "example": "both",
+        "type": "string"
+      },
+      "resolveError": {
+        "type": "string"
+      },
+      "resolvedIpv4": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "resolvedIpv6": {
+        "type": "string"
+      },
+      "snatAddr": {
+        "type": "string"
+      },
+      "snatAddrV6": {
+        "type": "string"
+      },
+      "snatMode": {
+        "example": "masquerade",
+        "type": "string"
+      },
+      "sortOrder": {
+        "example": 1,
+        "type": "integer"
+      },
+      "targetAddr": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "targetPort": {
+        "example": 443,
+        "type": "integer"
+      },
+      "targetPortEnd": {
+        "example": 0,
+        "type": "integer"
+      },
+      "targetsJson": {
+        "example": "[]",
+        "type": "string"
+      },
+      "trafficReset": {
+        "example": "never",
+        "type": "string"
+      },
+      "trafficResetDay": {
+        "example": 1,
+        "type": "integer"
+      },
+      "upBytes": {
+        "example": 1048576,
+        "format": "int64",
+        "type": "integer"
+      },
+      "upPackets": {
+        "example": 1200,
+        "format": "int64",
+        "type": "integer"
+      },
+      "upRateKBps": {
+        "example": 0,
+        "format": "int64",
+        "type": "integer"
+      },
+      "upSpeedBps": {
+        "example": 131072,
+        "format": "int64",
+        "type": "integer"
+      },
+      "updatedAt": {
+        "example": 1700000000000,
+        "format": "int64",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "activeConns",
+      "addressFamily",
+      "allowedSources",
+      "blockedSources",
+      "createdAt",
+      "downBytes",
+      "downPackets",
+      "downRateKBps",
+      "downSpeedBps",
+      "dscp",
+      "enabled",
+      "expiryTime",
+      "groupName",
+      "hairpinNat",
+      "healthCheckEnabled",
+      "healthError",
+      "healthStatus",
+      "id",
+      "lastCheckedAt",
+      "lastResetAt",
+      "lastResolvedAt",
+      "latencyMs",
+      "lbStrategy",
+      "listenAddr",
+      "listenInterface",
+      "listenPort",
+      "maxConn",
+      "mode",
+      "mssClamp",
+      "name",
+      "nftSnippet",
+      "note",
+      "outInterface",
+      "pausedReason",
+      "protocol",
+      "quotaBytes",
+      "quotaDirection",
+      "resolveError",
+      "resolvedIpv4",
+      "resolvedIpv6",
+      "snatAddr",
+      "snatAddrV6",
+      "snatMode",
+      "sortOrder",
+      "targetAddr",
+      "targetPort",
+      "targetPortEnd",
+      "targetsJson",
+      "trafficReset",
+      "trafficResetDay",
+      "upBytes",
+      "upPackets",
+      "upRateKBps",
+      "upSpeedBps",
+      "updatedAt"
+    ],
+    "type": "object"
+  },
+  "NftHostInterface": {
+    "properties": {
+      "ipv4": {
+        "example": [
+          "192.0.2.10"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "ipv6": {
+        "example": [
+          "2001:db8::10"
+        ],
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "name": {
+        "example": "eth0",
+        "type": "string"
+      },
+      "up": {
+        "example": true,
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "ipv4",
+      "ipv6",
+      "name",
+      "up"
+    ],
+    "type": "object"
+  },
+  "NftKernelInspect": {
+    "properties": {
+      "checkError": {
+        "type": "string"
+      },
+      "checkOk": {
+        "example": true,
+        "type": "boolean"
+      },
+      "compiledScript": {
+        "example": "table inet xui_nft_forward { ... }",
+        "type": "string"
+      },
+      "liveKernelRuleset": {
+        "example": "table inet xui_nft_forward { ... }",
+        "type": "string"
+      },
+      "tables": {
+        "items": {
+          "$ref": "#/components/schemas/NftTableSummary"
+        },
+        "type": "array"
+      },
+      "warnings": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "checkError",
+      "checkOk",
+      "compiledScript",
+      "liveKernelRuleset",
+      "tables",
+      "warnings"
+    ],
+    "type": "object"
+  },
+  "NftRuleProbeReport": {
+    "properties": {
+      "healthError": {
+        "type": "string"
+      },
+      "healthStatus": {
+        "example": "healthy",
+        "type": "string"
+      },
+      "latencyMs": {
+        "example": 14,
+        "type": "integer"
+      },
+      "resolvedIpv4": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "resolvedIpv6": {
+        "type": "string"
+      },
+      "ruleId": {
+        "example": 1,
+        "type": "integer"
+      },
+      "targets": {
+        "items": {
+          "$ref": "#/components/schemas/TargetProbeResult"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "healthError",
+      "healthStatus",
+      "latencyMs",
+      "resolvedIpv4",
+      "resolvedIpv6",
+      "ruleId",
+      "targets"
+    ],
+    "type": "object"
+  },
+  "NftTableSummary": {
+    "properties": {
+      "family": {
+        "example": "inet",
+        "type": "string"
+      },
+      "managed": {
+        "example": true,
+        "type": "boolean"
+      },
+      "name": {
+        "example": "xui_nft_forward",
+        "type": "string"
+      }
+    },
+    "required": [
+      "family",
+      "managed",
+      "name"
+    ],
+    "type": "object"
+  },
   "Node": {
     "description": "Node represents a remote 3x-ui panel registered with the central panel.\nThe central panel polls each node's existing /panel/api/server/status\nendpoint over HTTP using the per-node ApiToken to populate the runtime\nstatus fields below.",
     "properties": {
@@ -6938,6 +8071,43 @@ export const SCHEMAS: Record<string, unknown> = {
     ],
     "type": "object"
   },
+  "QuickRuleDraft": {
+    "properties": {
+      "listenPort": {
+        "example": "10001",
+        "type": "string"
+      },
+      "mode": {
+        "example": "dnat",
+        "type": "string"
+      },
+      "name": {
+        "example": "HK-Node-1",
+        "type": "string"
+      },
+      "protocol": {
+        "example": "both",
+        "type": "string"
+      },
+      "targetAddr": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "targetPort": {
+        "example": 443,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "listenPort",
+      "mode",
+      "name",
+      "protocol",
+      "targetAddr",
+      "targetPort"
+    ],
+    "type": "object"
+  },
   "Readiness": {
     "description": "Readiness is the host's ability to run any kernel-mode inbound at all.",
     "properties": {
@@ -7245,6 +8415,37 @@ export const SCHEMAS: Record<string, unknown> = {
       "protocol",
       "remark",
       "tag"
+    ],
+    "type": "object"
+  },
+  "RuleCounterSnapshot": {
+    "properties": {
+      "downBytes": {
+        "example": 524288,
+        "format": "int64",
+        "type": "integer"
+      },
+      "downPackets": {
+        "example": 240,
+        "format": "int64",
+        "type": "integer"
+      },
+      "upBytes": {
+        "example": 65536,
+        "format": "int64",
+        "type": "integer"
+      },
+      "upPackets": {
+        "example": 120,
+        "format": "int64",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "downBytes",
+      "downPackets",
+      "upBytes",
+      "upPackets"
     ],
     "type": "object"
   },
@@ -7881,6 +9082,144 @@ export const SCHEMAS: Record<string, unknown> = {
       "sortOrder",
       "strategy",
       "updatedAt"
+    ],
+    "type": "object"
+  },
+  "SysctlStatus": {
+    "properties": {
+      "conntrackCount": {
+        "example": 128,
+        "format": "int64",
+        "type": "integer"
+      },
+      "conntrackMax": {
+        "example": 262144,
+        "format": "int64",
+        "type": "integer"
+      },
+      "ipv4Forward": {
+        "example": true,
+        "type": "boolean"
+      },
+      "ipv6Forward": {
+        "example": true,
+        "type": "boolean"
+      },
+      "kernelRelease": {
+        "example": "6.8.0",
+        "type": "string"
+      },
+      "sysctlWritableV4": {
+        "example": true,
+        "type": "boolean"
+      },
+      "sysctlWritableV6": {
+        "example": true,
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "conntrackCount",
+      "conntrackMax",
+      "ipv4Forward",
+      "ipv6Forward",
+      "kernelRelease",
+      "sysctlWritableV4",
+      "sysctlWritableV6"
+    ],
+    "type": "object"
+  },
+  "TargetEndpoint": {
+    "properties": {
+      "address": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "backup": {
+        "example": false,
+        "type": "boolean"
+      },
+      "enabled": {
+        "example": true,
+        "type": "boolean"
+      },
+      "healthy": {
+        "nullable": true,
+        "type": "boolean"
+      },
+      "lastError": {
+        "type": "string"
+      },
+      "latencyMs": {
+        "example": 14,
+        "type": "integer"
+      },
+      "port": {
+        "example": 443,
+        "type": "integer"
+      },
+      "resolvedIpv4": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "resolvedIpv6": {
+        "type": "string"
+      },
+      "weight": {
+        "example": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "address",
+      "backup",
+      "enabled",
+      "lastError",
+      "latencyMs",
+      "port",
+      "resolvedIpv4",
+      "resolvedIpv6",
+      "weight"
+    ],
+    "type": "object"
+  },
+  "TargetProbeResult": {
+    "properties": {
+      "address": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "error": {
+        "type": "string"
+      },
+      "latencyMs": {
+        "example": 15,
+        "type": "integer"
+      },
+      "port": {
+        "example": 443,
+        "type": "integer"
+      },
+      "reachable": {
+        "example": true,
+        "type": "boolean"
+      },
+      "resolvedIpv4": {
+        "example": "203.0.113.20",
+        "type": "string"
+      },
+      "resolvedIpv6": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "address",
+      "error",
+      "latencyMs",
+      "port",
+      "reachable",
+      "resolvedIpv4",
+      "resolvedIpv6"
     ],
     "type": "object"
   },

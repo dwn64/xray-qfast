@@ -281,6 +281,8 @@ func (a *APIController) initRouter(g *gin.RouterGroup, router http.Handler) {
 	// REALITY watch — spare targets and automatic replacement per REALITY inbound
 	NewRealityWatchController(api.Group("/realityWatch"))
 
+	NewNftForwardController(api.Group("/nftForward"))
+
 	// Extra routes
 	api.POST("/backuptotgbot", a.BackuptoTgbot)
 	mcpHandler := gin.WrapH(mcp.NewHandler(router))

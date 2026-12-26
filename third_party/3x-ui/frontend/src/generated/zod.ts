@@ -887,6 +887,26 @@ export const ClientsSummarySchema = z.object({
 });
 export type ClientsSummary = z.infer<typeof ClientsSummarySchema>;
 
+export const ConntrackEntrySchema = z.object({
+  clientAddr: z.string(),
+  clientPort: z.number().int(),
+  downBytes: z.number().int(),
+  downPackets: z.number().int(),
+  family: z.string(),
+  listenAddr: z.string(),
+  listenPort: z.number().int(),
+  protocol: z.string(),
+  ruleId: z.number().int(),
+  ruleName: z.string(),
+  state: z.string(),
+  targetAddr: z.string(),
+  targetPort: z.number().int(),
+  timeoutSec: z.number().int(),
+  upBytes: z.number().int(),
+  upPackets: z.number().int(),
+});
+export type ConntrackEntry = z.infer<typeof ConntrackEntrySchema>;
+
 export const DetachCandidateSchema = z.object({
   comment: z.string(),
   email: z.string(),
@@ -925,6 +945,28 @@ export const DetachSelectionResultSchema = z.object({
   skipped: z.number().int(),
 });
 export type DetachSelectionResult = z.infer<typeof DetachSelectionResultSchema>;
+
+export const DiagnosticCheckSchema = z.object({
+  detail: z.string(),
+  key: z.string(),
+  status: z.string(),
+  suggestion: z.string(),
+  title: z.string(),
+});
+export type DiagnosticCheck = z.infer<typeof DiagnosticCheckSchema>;
+
+export const DiagnosticReportSchema = z.object({
+  checks: z.array(z.lazy(() => DiagnosticCheckSchema)),
+  flowtableSupported: z.boolean(),
+  healthy: z.boolean(),
+  netlinkPermitted: z.boolean(),
+  nftAvailable: z.boolean(),
+  nftVersion: z.string(),
+  otherTables: z.array(z.lazy(() => NftTableSummarySchema)),
+  sysctl: z.lazy(() => SysctlStatusSchema),
+  tableActive: z.boolean(),
+});
+export type DiagnosticReport = z.infer<typeof DiagnosticReportSchema>;
 
 export const ExternalLinkInputSchema = z.object({
   enable: z.boolean().nullable().optional(),
@@ -1407,6 +1449,219 @@ export const NewUUIDResponseSchema = z.object({
 });
 export type NewUUIDResponse = z.infer<typeof NewUUIDResponseSchema>;
 
+export const NftBatchResultSchema = z.object({
+  affected: z.number().int(),
+});
+export type NftBatchResult = z.infer<typeof NftBatchResultSchema>;
+
+export const NftEngineStatusSchema = z.object({
+  activeRuleCount: z.number().int(),
+  healthyCount: z.number().int(),
+  lastAppliedAt: z.number().int(),
+  lastApplyError: z.string(),
+  nftAvailable: z.boolean(),
+  nftVersion: z.string(),
+  panelPort: z.number().int(),
+  pausedCount: z.number().int(),
+  sysctl: z.lazy(() => SysctlStatusSchema),
+  tableActive: z.boolean(),
+  totalDownBytes: z.number().int(),
+  totalDownSpeedBps: z.number().int(),
+  totalRuleCount: z.number().int(),
+  totalUpBytes: z.number().int(),
+  totalUpSpeedBps: z.number().int(),
+  unhealthyCount: z.number().int(),
+});
+export type NftEngineStatus = z.infer<typeof NftEngineStatusSchema>;
+
+export const NftForwardBackupSchema = z.object({
+  config: z.lazy(() => NftForwardConfigSchema),
+  exportedAt: z.number().int(),
+  rules: z.array(z.lazy(() => NftForwardRuleSchema)),
+  version: z.number().int(),
+});
+export type NftForwardBackup = z.infer<typeof NftForwardBackupSchema>;
+
+export const NftForwardConfigSchema = z.object({
+  acceptForward: z.boolean(),
+  allowPanelPort: z.boolean(),
+  autoApplyOnBoot: z.boolean(),
+  autoReconcile: z.boolean(),
+  autoSysctl: z.boolean(),
+  ddnsIntervalSec: z.number().int(),
+  enabled: z.boolean(),
+  flowtableDevices: z.string(),
+  flowtableEnabled: z.boolean(),
+  globalAllowlist: z.string(),
+  globalBlocklist: z.string(),
+  globalMssClamp: z.boolean(),
+  healthIntervalSec: z.number().int(),
+  healthTimeoutMs: z.number().int(),
+  id: z.number().int(),
+  nftTableName: z.string(),
+  updatedAt: z.number().int(),
+});
+export type NftForwardConfig = z.infer<typeof NftForwardConfigSchema>;
+
+export const NftForwardOverviewSchema = z.object({
+  config: z.lazy(() => NftForwardConfigSchema),
+  engine: z.lazy(() => NftEngineStatusSchema),
+  groups: z.array(z.string()),
+  interfaces: z.array(z.lazy(() => NftHostInterfaceSchema)),
+  rules: z.array(z.lazy(() => NftForwardRuleViewSchema)),
+});
+export type NftForwardOverview = z.infer<typeof NftForwardOverviewSchema>;
+
+export const NftForwardRuleSchema = z.object({
+  addressFamily: z.string(),
+  allowedSources: z.string(),
+  blockedSources: z.string(),
+  createdAt: z.number().int(),
+  downBytes: z.number().int(),
+  downPackets: z.number().int(),
+  downRateKBps: z.number().int(),
+  dscp: z.number().int(),
+  enabled: z.boolean(),
+  expiryTime: z.number().int(),
+  groupName: z.string(),
+  hairpinNat: z.boolean(),
+  healthCheckEnabled: z.boolean(),
+  healthError: z.string(),
+  healthStatus: z.string(),
+  id: z.number().int(),
+  lastCheckedAt: z.number().int(),
+  lastResetAt: z.number().int(),
+  lastResolvedAt: z.number().int(),
+  latencyMs: z.number().int(),
+  lbStrategy: z.string(),
+  listenAddr: z.string(),
+  listenInterface: z.string(),
+  listenPort: z.string(),
+  maxConn: z.number().int(),
+  mode: z.string(),
+  mssClamp: z.boolean(),
+  name: z.string(),
+  note: z.string(),
+  outInterface: z.string(),
+  pausedReason: z.string(),
+  protocol: z.string(),
+  quotaBytes: z.number().int(),
+  quotaDirection: z.string(),
+  resolveError: z.string(),
+  resolvedIpv4: z.string(),
+  resolvedIpv6: z.string(),
+  snatAddr: z.string(),
+  snatAddrV6: z.string(),
+  snatMode: z.string(),
+  sortOrder: z.number().int(),
+  targetAddr: z.string(),
+  targetPort: z.number().int(),
+  targetPortEnd: z.number().int(),
+  targetsJson: z.string(),
+  trafficReset: z.string(),
+  trafficResetDay: z.number().int(),
+  upBytes: z.number().int(),
+  upPackets: z.number().int(),
+  upRateKBps: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type NftForwardRule = z.infer<typeof NftForwardRuleSchema>;
+
+export const NftForwardRuleViewSchema = z.object({
+  activeConns: z.number().int(),
+  addressFamily: z.string(),
+  allowedSources: z.string(),
+  blockedSources: z.string(),
+  createdAt: z.number().int(),
+  downBytes: z.number().int(),
+  downPackets: z.number().int(),
+  downRateKBps: z.number().int(),
+  downSpeedBps: z.number().int(),
+  dscp: z.number().int(),
+  enabled: z.boolean(),
+  expiryTime: z.number().int(),
+  groupName: z.string(),
+  hairpinNat: z.boolean(),
+  healthCheckEnabled: z.boolean(),
+  healthError: z.string(),
+  healthStatus: z.string(),
+  id: z.number().int(),
+  lastCheckedAt: z.number().int(),
+  lastResetAt: z.number().int(),
+  lastResolvedAt: z.number().int(),
+  latencyMs: z.number().int(),
+  lbStrategy: z.string(),
+  listenAddr: z.string(),
+  listenInterface: z.string(),
+  listenPort: z.string(),
+  maxConn: z.number().int(),
+  mode: z.string(),
+  mssClamp: z.boolean(),
+  name: z.string(),
+  nftSnippet: z.string(),
+  note: z.string(),
+  outInterface: z.string(),
+  pausedReason: z.string(),
+  protocol: z.string(),
+  quotaBytes: z.number().int(),
+  quotaDirection: z.string(),
+  resolveError: z.string(),
+  resolvedIpv4: z.string(),
+  resolvedIpv6: z.string(),
+  snatAddr: z.string(),
+  snatAddrV6: z.string(),
+  snatMode: z.string(),
+  sortOrder: z.number().int(),
+  targetAddr: z.string(),
+  targetPort: z.number().int(),
+  targetPortEnd: z.number().int(),
+  targetsJson: z.string(),
+  trafficReset: z.string(),
+  trafficResetDay: z.number().int(),
+  upBytes: z.number().int(),
+  upPackets: z.number().int(),
+  upRateKBps: z.number().int(),
+  upSpeedBps: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type NftForwardRuleView = z.infer<typeof NftForwardRuleViewSchema>;
+
+export const NftHostInterfaceSchema = z.object({
+  ipv4: z.array(z.string()),
+  ipv6: z.array(z.string()),
+  name: z.string(),
+  up: z.boolean(),
+});
+export type NftHostInterface = z.infer<typeof NftHostInterfaceSchema>;
+
+export const NftKernelInspectSchema = z.object({
+  checkError: z.string(),
+  checkOk: z.boolean(),
+  compiledScript: z.string(),
+  liveKernelRuleset: z.string(),
+  tables: z.array(z.lazy(() => NftTableSummarySchema)),
+  warnings: z.array(z.string()),
+});
+export type NftKernelInspect = z.infer<typeof NftKernelInspectSchema>;
+
+export const NftRuleProbeReportSchema = z.object({
+  healthError: z.string(),
+  healthStatus: z.string(),
+  latencyMs: z.number().int(),
+  resolvedIpv4: z.string(),
+  resolvedIpv6: z.string(),
+  ruleId: z.number().int(),
+  targets: z.array(z.lazy(() => TargetProbeResultSchema)),
+});
+export type NftRuleProbeReport = z.infer<typeof NftRuleProbeReportSchema>;
+
+export const NftTableSummarySchema = z.object({
+  family: z.string(),
+  managed: z.boolean(),
+  name: z.string(),
+});
+export type NftTableSummary = z.infer<typeof NftTableSummarySchema>;
+
 export const NodeSchema = z.object({
   activeCount: z.number().int(),
   address: z.string(),
@@ -1717,6 +1972,16 @@ export const ProbeResultUISchema = z.object({
 });
 export type ProbeResultUI = z.infer<typeof ProbeResultUISchema>;
 
+export const QuickRuleDraftSchema = z.object({
+  listenPort: z.string(),
+  mode: z.string(),
+  name: z.string(),
+  protocol: z.string(),
+  targetAddr: z.string(),
+  targetPort: z.number().int(),
+});
+export type QuickRuleDraft = z.infer<typeof QuickRuleDraftSchema>;
+
 export const ReadinessSchema = z.object({
   blockers: z.array(z.lazy(() => BlockerSchema)),
   installCommand: z.string(),
@@ -1787,6 +2052,14 @@ export const RemoteInboundOptionSchema = z.object({
   tag: z.string(),
 });
 export type RemoteInboundOption = z.infer<typeof RemoteInboundOptionSchema>;
+
+export const RuleCounterSnapshotSchema = z.object({
+  downBytes: z.number().int(),
+  downPackets: z.number().int(),
+  upBytes: z.number().int(),
+  upPackets: z.number().int(),
+});
+export type RuleCounterSnapshot = z.infer<typeof RuleCounterSnapshotSchema>;
 
 export const ServerSettingsSchema = z.object({
   clientAllowedIPs: z.string().optional(),
@@ -1936,6 +2209,42 @@ export const SubBalancerWithProblemsSchema = z.object({
   updatedAt: z.number().int(),
 });
 export type SubBalancerWithProblems = z.infer<typeof SubBalancerWithProblemsSchema>;
+
+export const SysctlStatusSchema = z.object({
+  conntrackCount: z.number().int(),
+  conntrackMax: z.number().int(),
+  ipv4Forward: z.boolean(),
+  ipv6Forward: z.boolean(),
+  kernelRelease: z.string(),
+  sysctlWritableV4: z.boolean(),
+  sysctlWritableV6: z.boolean(),
+});
+export type SysctlStatus = z.infer<typeof SysctlStatusSchema>;
+
+export const TargetEndpointSchema = z.object({
+  address: z.string(),
+  backup: z.boolean(),
+  enabled: z.boolean(),
+  healthy: z.boolean().nullable().optional(),
+  lastError: z.string(),
+  latencyMs: z.number().int(),
+  port: z.number().int(),
+  resolvedIpv4: z.string(),
+  resolvedIpv6: z.string(),
+  weight: z.number().int(),
+});
+export type TargetEndpoint = z.infer<typeof TargetEndpointSchema>;
+
+export const TargetProbeResultSchema = z.object({
+  address: z.string(),
+  error: z.string(),
+  latencyMs: z.number().int(),
+  port: z.number().int(),
+  reachable: z.boolean(),
+  resolvedIpv4: z.string(),
+  resolvedIpv6: z.string(),
+});
+export type TargetProbeResult = z.infer<typeof TargetProbeResultSchema>;
 
 export const TgBotCapabilitiesSchema = z.object({
   groupPrivacy: z.boolean(),

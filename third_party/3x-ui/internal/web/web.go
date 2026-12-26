@@ -348,6 +348,7 @@ const (
 	cadenceOutboundSub   = "@every 5m"
 	cadenceReapOrphans   = "@every 5m"
 	cadenceRemoteRouting = "@every 5m"
+	cadenceNftForward    = "@every 5s"
 	cadenceXrayLogPrune  = "@every 10m"
 	cadenceCheckHash     = "@every 2m"
 	// cpu.Percent samples over a full minute (blocking), so a finer cadence just
@@ -388,6 +389,16 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 	tuicJob := job.NewTuicJob()
 	_, _ = s.cron.AddJob(cadenceTuic, tuicJob)
 	go gateDatabaseJob(tuicJob).Run()
+
+	_, _ = s.cron.AddJob(cadenceNftForward, job.NewNftForwardJob())
+	common.GoRecover("nft-forward-startup", func() {
+		end, ok := service.BeginDatabaseWork()
+		if !ok {
+			return
+		}
+		defer end()
+		(&service.NftForwardService{}).ReconcileOnStartup(s.ctx)
+	})
 
 	// check client ips from log file every 10 sec
 	_, _ = s.cron.AddJob(cadenceClientIPScan, job.NewCheckClientIpJob())

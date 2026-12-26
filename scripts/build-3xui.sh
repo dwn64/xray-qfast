@@ -141,7 +141,7 @@ main() {
         log "运行 3x-ui Go 单元测试（核心与 QFast）"
         (
             cd "$XUI_DIR"
-            go test -count=1 ./internal/database/model/... ./internal/sub/... ./internal/xray/... ./internal/web/service/...
+            go test -count=1 ./internal/database/model/... ./internal/nftforward/... ./internal/sub/... ./internal/xray/... ./internal/web/service/...
         )
     fi
 
