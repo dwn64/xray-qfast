@@ -20,6 +20,7 @@ public class FmtHandlerTests
         [EConfigType.Anytls] = CreateAnytlsProfile,
         [EConfigType.Naive] = () => CreateNaiveProfile(false),
         [EConfigType.QFast] = CreateQfastProfile,
+        [EConfigType.QFastV2] = CreateQfastV2Profile,
     };
 
     [Test]
@@ -526,6 +527,36 @@ public class FmtHandlerTests
             QfastMtu = 1200,
             QfastReplayWindowSec = 300,
             QfastKeepAliveSec = 10,
+        });
+        return item;
+    }
+
+    private static ProfileItem CreateQfastV2Profile()
+    {
+        var item = new ProfileItem
+        {
+            ConfigType = EConfigType.QFastV2,
+            CoreType = ECoreType.Xray,
+            Remarks = "qfastv2 demo",
+            Address = "qfastv2.example",
+            Port = 8443,
+            Password = "demo-v2-psk-password",
+            Network = "qfastv2",
+            StreamSecurity = "none",
+        };
+        item.SetProtocolExtra(new ProtocolExtraItem
+        {
+            CongestionControl = "brutal",
+            UpMbps = 50,
+            DownMbps = 200,
+            QfastV2Cipher = "aes-128-gcm",
+            QfastV2Priority = "bandwidth",
+            QfastV2BrutalLossComp = true,
+            QfastV2FecMode = "auto",
+            QfastV2FecMaxOverhead = 50,
+            QfastV2MaxMtu = 1360,
+            QfastV2ReplayWindowSec = 300,
+            QfastV2KeepAliveSec = 10,
         });
         return item;
     }

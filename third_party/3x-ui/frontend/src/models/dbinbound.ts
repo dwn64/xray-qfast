@@ -195,6 +195,10 @@ export class DBInbound {
     return this.protocol === Protocols.QFAST;
   }
 
+  get isQFastV2() {
+    return this.protocol === Protocols.QFASTV2;
+  }
+
   get address(): string {
     let address = location.hostname;
     if (!ObjectUtil.isEmpty(this.listen) && this.listen !== '0.0.0.0') {

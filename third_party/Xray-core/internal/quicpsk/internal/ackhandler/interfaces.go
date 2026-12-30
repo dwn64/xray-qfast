@@ -9,6 +9,15 @@ import (
 	"github.com/xtls/xray-core/internal/quicpsk/internal/wire"
 )
 
+// FECHooks couples SentPacketHandler with QFAST V2's native sliding-window FEC engine
+// for exact wire-loss reporting and FEC-aware fast retransmission.
+type FECHooks interface {
+	OnWireOutcomes(now time.Time, acked, lost, lossRuns int, srtt time.Duration)
+	MarkConfirmed(track uint8, symID uint64)
+	MarkRepairOutcome(track uint8, pn uint64, acked bool)
+	CanStillRecover(track uint8, symID uint64, now time.Time, maxWait time.Duration, isMissingFn func(pn uint64) bool) (hold bool, deadline time.Time)
+}
+
 // SentPacketHandler handles ACKs received for outgoing packets
 type SentPacketHandler interface {
 	// SentPacket may modify the packet
@@ -45,4 +54,7 @@ type SentPacketHandler interface {
 
 	SetCongestionControl(congestion.CongestionControl)
 	SetReorderThreshold(packetThreshold int64, lossDelayOffset time.Duration)
+	SetFECHooks(FECHooks)
+	TagPacketFEC(pn protocol.PacketNumber, meta FECPacketMeta)
+	OnFECRecovered(track uint8, baseSym, mask uint64, now monotime.Time)
 }

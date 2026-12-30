@@ -405,6 +405,52 @@ export function normalizeQFastForWire(
   return out;
 }
 
+export function normalizeQFastV2ForWire(
+  raw: Record<string, unknown>,
+  side: StreamWireSide = 'inbound',
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...raw };
+  if (!nonEmptyString(out.cipher)) out.cipher = 'aegis-128l';
+  dropEmptyStrings(out, ['psk', 'priority', 'congestion']);
+  for (const key of ['replayWindowSec', 'keepAliveSec'] as const) {
+    if (out[key] == null) delete out[key];
+  }
+  for (const key of [
+    'maxMTU',
+    'upMbps',
+    'downMbps',
+    'maxUpMbps',
+    'maxDownMbps',
+    'idleTimeoutSec',
+    'udpIdleTimeoutSec',
+    'streamReceiveWindow',
+    'connReceiveWindow',
+    'maxIncomingStreams',
+  ] as const) {
+    if (out[key] === 0 || out[key] == null) delete out[key];
+  }
+  for (const key of ['brutalLossComp', 'strictAntiAmplification'] as const) {
+    if (out[key] !== true) delete out[key];
+  }
+  if (side === 'outbound') {
+    delete out.maxIncomingStreams;
+    delete out.strictAntiAmplification;
+  }
+  if (out.congestion !== 'brutal') delete out.brutalLossComp;
+  if (isRecord(out.fec)) {
+    const fec: Record<string, unknown> = { ...out.fec };
+    dropEmptyStrings(fec, ['mode']);
+    if (fec.mode === 'off' || fec.maxOverhead === 0 || fec.maxOverhead == null) {
+      delete fec.maxOverhead;
+    }
+    if (Object.keys(fec).length === 0) delete out.fec;
+    else out.fec = fec;
+  } else {
+    delete out.fec;
+  }
+  return out;
+}
+
 export function normalizeStreamSettingsForWire(
   stream: Record<string, unknown>,
   opts: { side: StreamWireSide },
@@ -419,6 +465,11 @@ export function normalizeStreamSettingsForWire(
   const qfast = out.qfastSettings;
   if (isRecord(qfast)) {
     out.qfastSettings = normalizeQFastForWire(qfast, opts.side);
+  }
+
+  const qfastv2 = out.qfastv2Settings;
+  if (isRecord(qfastv2)) {
+    out.qfastv2Settings = normalizeQFastV2ForWire(qfastv2, opts.side);
   }
 
   const tls = out.tlsSettings;

@@ -94,6 +94,9 @@ data class ProfileItem(
 
     /** Per-profile qfast 0-RTT + adaptive FEC settings. */
     var qfast: QfastConfig? = null,
+
+    /** Per-profile QFAST V2 (0-RTT PSK QUIC + native In-QUIC FEC) settings. */
+    var qfastv2: QfastV2Config? = null,
 ) {
 
     companion object {

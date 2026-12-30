@@ -10,6 +10,7 @@ import { HysteriaStreamSettingsSchema } from './hysteria';
 import { KcpStreamSettingsSchema } from './kcp';
 import { MasqueStreamSettingsSchema } from './masque';
 import { QFastStreamSettingsSchema } from './qfast';
+import { QFastV2StreamSettingsSchema } from './qfastv2';
 import { canonicalizeStreamNames } from './names';
 import { SockoptStreamSettingsSchema } from './sockopt';
 import { TcpStreamSettingsSchema } from './tcp';
@@ -25,6 +26,7 @@ export * from './hysteria';
 export * from './kcp';
 export * from './masque';
 export * from './qfast';
+export * from './qfastv2';
 export * from './names';
 export * from './sockopt';
 export * from './tcp';
@@ -43,6 +45,7 @@ export const NetworkSchema = z.enum([
   'xdrive',
   'masque',
   'qfast',
+  'qfastv2',
 ]);
 export type Network = z.infer<typeof NetworkSchema>;
 
@@ -69,6 +72,8 @@ const TransportNetworkSettingsSchema = z.discriminatedUnion('network', [
   z.object({ network: z.literal('masque'), masqueSettings: MasqueStreamSettingsSchema }),
   // `qfast` pairs only with the qfast protocol, in both directions.
   z.object({ network: z.literal('qfast'), qfastSettings: QFastStreamSettingsSchema }),
+  // `qfastv2` pairs only with the qfastv2 protocol, in both directions.
+  z.object({ network: z.literal('qfastv2'), qfastv2Settings: QFastV2StreamSettingsSchema }),
   // The stream-level address/port is the domain front XDRIVE dials for its storage API.
   z.object({
     network: z.literal('xdrive'),

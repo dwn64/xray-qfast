@@ -94,7 +94,7 @@ data class V2rayConfig(
             var method: String? = null,
             /*Hysteria/Hysteria2*/
             var version: Int? = null,
-            /*QFast*/
+            /*QFast / QFast V2*/
             var psk: String? = null,
             /*Wireguard*/
             var secretKey: String? = null,
@@ -136,6 +136,7 @@ data class V2rayConfig(
             var grpcSettings: GrpcSettingsBean? = null,
             var hysteriaSettings: HysteriaSettingsBean? = null,
             var qfastSettings: QfastSettingsBean? = null,
+            var qfastv2Settings: QfastV2SettingsBean? = null,
             var masqueSettings: MasqueSettingsBean? = null,
             var xdriveSettings: XdriveSettingsBean? = null,
             var finalmask: Any? = null,
@@ -300,6 +301,29 @@ data class V2rayConfig(
                     var flushMs: Int? = null,
                     var firstPktDup: Boolean? = null,
                     var smallThreshold: Int? = null,
+                )
+            }
+
+            data class QfastV2SettingsBean(
+                var psk: String? = null,
+                var cipher: String? = null,
+                var priority: String? = null,
+                var maxMTU: Int? = null,
+                var congestion: String? = null,
+                var upMbps: Int? = null,
+                var downMbps: Int? = null,
+                var brutalLossComp: Boolean? = null,
+                var fec: QfastFecBean? = null,
+                var replayWindowSec: Int? = null,
+                var idleTimeoutSec: Int? = null,
+                var keepAliveSec: Int? = null,
+                var udpIdleTimeoutSec: Int? = null,
+                var streamReceiveWindow: Long? = null,
+                var connReceiveWindow: Long? = null,
+            ) {
+                data class QfastFecBean(
+                    var mode: String? = null,
+                    var maxOverhead: Int? = null,
                 )
             }
 
@@ -549,7 +573,7 @@ data class V2rayConfig(
     fun getProxyOutbound(): OutboundBean? {
         outbounds.forEach { outbound ->
             EConfigType.entries.forEach {
-                if (outbound.protocol.equals(it.name, true)) {
+                if (outbound.protocol.equals(it.protocol, true)) {
                     return outbound
                 }
             }
@@ -559,7 +583,7 @@ data class V2rayConfig(
 
     fun getAllProxyOutbound(): List<OutboundBean> {
         return outbounds.filter { outbound ->
-            EConfigType.entries.any { it.name.equals(outbound.protocol, ignoreCase = true) }
+            EConfigType.entries.any { it.protocol.equals(outbound.protocol, ignoreCase = true) }
         }
     }
 }

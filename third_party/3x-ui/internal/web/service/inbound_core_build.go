@@ -78,7 +78,7 @@ func settingsForCoreBuild(protocol model.Protocol, settings string) string {
 			return settings
 		}
 		parsed["clients"] = json.RawMessage(`[]`)
-	case model.QFast:
+	case model.QFast, model.QFastV2:
 		// Legacy single-PSK inbounds carry settings.psk without a clients list.
 		// Multi-user inbounds (including edit forms that omit clients) validate with clients: [].
 		if _, managed := parsed["clients"]; !managed {

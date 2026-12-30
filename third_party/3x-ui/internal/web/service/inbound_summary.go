@@ -140,7 +140,7 @@ func inboundSummaryPresence(guid string) (map[string][]string, map[string][]stri
 func inboundSummaryTracksClients(protocol model.Protocol) bool {
 	switch protocol {
 	case model.VMESS, model.VLESS, model.Trojan, model.Shadowsocks, model.Hysteria, model.WireGuard,
-		model.MTProto, model.AmneziaWG, model.TUIC, model.MASQUE, model.QFast:
+		model.MTProto, model.AmneziaWG, model.TUIC, model.MASQUE, model.QFast, model.QFastV2:
 		return true
 	default:
 		return false

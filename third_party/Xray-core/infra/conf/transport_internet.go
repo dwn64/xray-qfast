@@ -40,6 +40,8 @@ func (p TransportProtocol) Build() (string, error) {
 		return "hysteria", nil
 	case "qfast":
 		return "qfast", nil
+	case "qfastv2":
+		return "qfastv2", nil
 	case "masque":
 		return "masque", nil
 	case "xdrive":
@@ -67,7 +69,8 @@ type StreamConfig struct {
 	WSSettings          *WebSocketConfig   `json:"wsSettings"`
 	HTTPUPGRADESettings *HttpUpgradeConfig `json:"httpupgradeSettings"`
 	HysteriaSettings    *HysteriaConfig       `json:"hysteriaSettings"`
-	QFastSettings       *QFastTransportConfig `json:"qfastSettings"`
+	QFastSettings       *QFastTransportConfig   `json:"qfastSettings"`
+	QFastV2Settings     *QFastV2TransportConfig `json:"qfastv2Settings"`
 	MASQUESettings      *MasqueConfig      `json:"masqueSettings"`
 	XDRIVESettings      *XDriveConfig      `json:"xdriveSettings"`
 	SocketSettings      *SocketConfig      `json:"sockopt"`
@@ -220,6 +223,16 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 		}
 		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{
 			ProtocolName: "qfast",
+			Settings:     serial.ToTypedMessage(qs),
+		})
+	}
+	if c.QFastV2Settings != nil {
+		qs, err := c.QFastV2Settings.Build()
+		if err != nil {
+			return nil, errors.New("Failed to build QFastV2 config.").Base(err)
+		}
+		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{
+			ProtocolName: "qfastv2",
 			Settings:     serial.ToTypedMessage(qs),
 		})
 	}

@@ -18,6 +18,7 @@ import com.v2ray.ang.fmt.CustomOutboundFmt
 import com.v2ray.ang.fmt.Hysteria2Fmt
 import com.v2ray.ang.fmt.MasqueFmt
 import com.v2ray.ang.fmt.QfastFmt
+import com.v2ray.ang.fmt.QfastV2Fmt
 import com.v2ray.ang.fmt.ShadowsocksFmt
 import com.v2ray.ang.fmt.SocksFmt
 import com.v2ray.ang.fmt.TrojanFmt
@@ -56,6 +57,7 @@ object AngConfigManager {
             EConfigType.MASQUE.protocolScheme to MasqueFmt::parse,
             AppConfig.HY2 to Hysteria2Fmt::parse,
             EConfigType.QFAST.protocolScheme to QfastFmt::parse,
+            EConfigType.QFASTV2.protocolScheme to QfastV2Fmt::parse,
         )
     }
 
@@ -172,6 +174,7 @@ object AngConfigManager {
                 EConfigType.WIREGUARD -> WireguardFmt.toUri(config)
                 EConfigType.HYSTERIA2 -> Hysteria2Fmt.toUri(config)
                 EConfigType.QFAST -> QfastFmt.toUri(config)
+                EConfigType.QFASTV2 -> QfastV2Fmt.toUri(config)
                 EConfigType.MASQUE -> MasqueFmt.toUri(config)
                 else -> {}
             }

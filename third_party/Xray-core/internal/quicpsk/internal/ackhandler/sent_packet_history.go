@@ -133,6 +133,14 @@ func (h *sentPacketHistory) Len() int {
 	return len(h.packets)
 }
 
+func (h *sentPacketHistory) Get(pn protocol.PacketNumber) *packet {
+	idx, ok := h.getIndex(pn)
+	if !ok {
+		return nil
+	}
+	return h.packets[idx]
+}
+
 func (h *sentPacketHistory) NumOutstanding() int {
 	return h.numOutstanding
 }

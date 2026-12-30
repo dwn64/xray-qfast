@@ -656,7 +656,7 @@ func (s *SubService) getSubs(subId string) ([]string, []string, int64, xray.Clie
 
 	seenEmails := make(map[string]struct{})
 	for _, inbound := range inbounds {
-		if s.isLegacySinglePSKQFast(inbound) {
+		if s.isLegacySinglePSKQFastAny(inbound) {
 			if inbound.ExcludeFromSub {
 				continue
 			}
@@ -826,7 +826,7 @@ func (s *SubService) getSubs(subId string) ([]string, []string, int64, xray.Clie
 // keep per-inbound tunnel identity from settings. Dedups by email (#5134).
 // Backs the panel's "Export all inbound links" and matches client/QR pages.
 func (s *SubService) inboundLinks(inbound *model.Inbound) []string {
-	if s.isLegacySinglePSKQFast(inbound) {
+	if s.isLegacySinglePSKQFastAny(inbound) {
 		s.projectThroughFallbackMaster(inbound)
 		hostEps, hostsClosed := s.hostEndpoints(inbound, "raw")
 		if hostsClosed {
@@ -995,7 +995,7 @@ func (s *SubService) loadInboundsBySubId(subId string) ([]*model.Inbound, error)
 		JOIN client_inbounds ON client_inbounds.inbound_id = inbounds.id
 		JOIN clients ON clients.id = client_inbounds.client_id
 		WHERE
-			inbounds.protocol in ('vmess','vless','trojan','shadowsocks','hysteria','wireguard','amneziawg','mtproto','tuic','masque','qfast')
+			inbounds.protocol in ('vmess','vless','trojan','shadowsocks','hysteria','wireguard','amneziawg','mtproto','tuic','masque','qfast','qfastv2')
 			AND clients.sub_id = ? AND inbounds.enable = ?
 	)`, subId, true).Order("sub_sort_index ASC").Order("id ASC")
 	if cached {
@@ -1027,7 +1027,7 @@ func (s *SubService) mergePublicQFastInbounds(inbounds []*model.Inbound) ([]*mod
 	}
 	var qfastInbounds []*model.Inbound
 	if err := db.Model(model.Inbound{}).
-		Where("protocol = ? AND enable = ? AND exclude_from_sub = ?", model.QFast, true, false).
+		Where("protocol IN ? AND enable = ? AND exclude_from_sub = ?", []model.Protocol{model.QFast, model.QFastV2}, true, false).
 		Order("sub_sort_index ASC").Order("id ASC").
 		Find(&qfastInbounds).Error; err != nil {
 		return nil, err
@@ -1045,7 +1045,7 @@ func (s *SubService) mergePublicQFastInbounds(inbounds []*model.Inbound) ([]*mod
 	merged := make([]*model.Inbound, 0, len(inbounds)+len(qfastInbounds))
 	merged = append(merged, inbounds...)
 	for _, ib := range qfastInbounds {
-		if !s.isLegacySinglePSKQFast(ib) {
+		if !s.isLegacySinglePSKQFastAny(ib) {
 			continue
 		}
 		if _, dup := seen[ib.Id]; !dup {
@@ -1221,6 +1221,8 @@ func (s *SubService) GetLink(inbound *model.Inbound, email string) string {
 		return s.genMasqueLink(inbound, email)
 	case "qfast":
 		return s.genQFastLink(inbound, email)
+	case "qfastv2":
+		return s.genQFastV2Link(inbound, email)
 	}
 	return ""
 }

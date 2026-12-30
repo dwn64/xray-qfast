@@ -23,7 +23,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: 'unit',
-          include: ['src/test/**/*.test.ts'],
+          include: ['src/test/**/*.test.ts', 'src/lib/**/__tests__/*.test.ts'],
           environment: 'node',
           // msw probes localStorage on load; Node 25+'s file-less one warns per worker.
           execArgv: ['--no-experimental-webstorage'],

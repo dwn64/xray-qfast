@@ -39,6 +39,7 @@ import com.v2ray.ang.ui.mobile.server.ServerHysteria2Activity
 import com.v2ray.ang.ui.mobile.server.ServerMasqueActivity
 import com.v2ray.ang.ui.mobile.server.ServerProxyChainActivity
 import com.v2ray.ang.ui.mobile.server.ServerQfastActivity
+import com.v2ray.ang.ui.mobile.server.ServerQfastV2Activity
 import com.v2ray.ang.ui.mobile.server.ServerShadowsocksActivity
 import com.v2ray.ang.ui.mobile.server.ServerSocksActivity
 import com.v2ray.ang.ui.mobile.server.ServerTrojanActivity
@@ -218,6 +219,7 @@ open class MainActivity : HelperBaseComponentActivity() {
             EConfigType.WIREGUARD.value -> Intent(this, ServerWireguardActivity::class.java)
             EConfigType.HYSTERIA2.value -> Intent(this, ServerHysteria2Activity::class.java)
             EConfigType.QFAST.value -> Intent(this, ServerQfastActivity::class.java)
+            EConfigType.QFASTV2.value -> Intent(this, ServerQfastV2Activity::class.java)
             EConfigType.MASQUE.value -> Intent(this, ServerMasqueActivity::class.java)
             else -> Intent(this, ServerHttpActivity::class.java).apply {
                 putExtra("createConfigType", createConfigType)
@@ -255,6 +257,7 @@ open class MainActivity : HelperBaseComponentActivity() {
             EConfigType.WIREGUARD -> ServerWireguardActivity::class.java
             EConfigType.HYSTERIA2 -> ServerHysteria2Activity::class.java
             EConfigType.QFAST -> ServerQfastActivity::class.java
+            EConfigType.QFASTV2 -> ServerQfastV2Activity::class.java
             EConfigType.MASQUE -> ServerMasqueActivity::class.java
             else -> ServerHttpActivity::class.java
         }

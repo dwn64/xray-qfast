@@ -177,6 +177,74 @@ describe('OutboundFormModal link import', () => {
     expect(JSON.parse(JSON.stringify(onConfirm.mock.calls[0][0]))).toEqual(minimalParsed);
   });
 
+  it('imports a qfastv2:// link into the outbound form and saves the full qfastv2 outbound', async () => {
+    const qfastV2Link =
+      'qfastv2://my%20pass@qf2.example.com:8443?priority=bandwidth&max_mtu=1360#qf2-edge';
+    const qfastV2Parsed = {
+      tag: 'qf2-edge',
+      protocol: 'qfastv2',
+      settings: { address: 'qf2.example.com', port: 8443, psk: 'my pass' },
+      streamSettings: {
+        network: 'qfastv2',
+        security: 'none',
+        qfastv2Settings: { cipher: 'aegis-128l', priority: 'bandwidth', maxMTU: 1360 },
+      },
+    };
+    const onConfirm = vi.fn();
+    const { post, pending } = deferParses();
+    render(modal(true, null, onConfirm), { wrapper: Providers });
+
+    const parse = await importLink(qfastV2Link, pending);
+    await answer(parse, new Msg(true, '', qfastV2Parsed));
+
+    await waitFor(() => expect(input('Tag').value).toBe('qf2-edge'));
+    expect(post).toHaveBeenCalledWith(
+      '/panel/api/xray/parseOutboundLink',
+      { link: qfastV2Link, includeProxy: 'true' },
+      { signal: parse.signal, silent: true },
+    );
+    expect(screen.getByRole('tab', { name: 'Basics' }).getAttribute('aria-selected')).toBe('true');
+    expect(input('Address').value).toBe('qf2.example.com');
+    expect(input('Pre-Shared Key (PSK)').value).toBe('my pass');
+    expect(await screen.findByText('Link imported successfully')).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(okButton());
+    });
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
+    expect(onConfirm.mock.calls[0][0]).toEqual(qfastV2Parsed);
+  });
+
+  it('omits all advanced qfastv2 parameters when left untouched even after expanding Advanced tuning', async () => {
+    const minimalLink = 'qfastv2://plain-v2-secret@qf2.example.com:443#qf2-default';
+    const minimalParsed = {
+      tag: 'qf2-default',
+      protocol: 'qfastv2',
+      settings: { address: 'qf2.example.com', port: 443, psk: 'plain-v2-secret' },
+      streamSettings: {
+        network: 'qfastv2',
+        security: 'none',
+        qfastv2Settings: { cipher: 'aegis-128l', priority: 'zero-retx' },
+      },
+    };
+    const onConfirm = vi.fn();
+    const { pending } = deferParses();
+    render(modal(true, null, onConfirm), { wrapper: Providers });
+
+    const parse = await importLink(minimalLink, pending);
+    await answer(parse, new Msg(true, '', minimalParsed));
+    await waitFor(() => expect(input('Tag').value).toBe('qf2-default'));
+
+    fireEvent.click(screen.getByText('Advanced Tuning (CC / FEC / Limits / Windows)'));
+    await waitFor(() => expect(screen.getByLabelText('Congestion Control')).toBeTruthy());
+
+    await act(async () => {
+      fireEvent.click(okButton());
+    });
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(JSON.stringify(onConfirm.mock.calls[0][0]))).toEqual(minimalParsed);
+  });
+
   it('locks the form and the save button until the server answers', async () => {
     const { post, pending } = deferParses();
     render(modal(true), { wrapper: Providers });

@@ -6,7 +6,10 @@ import com.google.gson.JsonObject
 import com.v2ray.ang.AppConfig
 import com.v2ray.ang.R
 import com.v2ray.ang.dto.entities.ProfileItem
+import com.v2ray.ang.dto.entities.QfastConfig
+import com.v2ray.ang.dto.entities.QfastV2Config
 import com.v2ray.ang.enums.EConfigType
+import com.v2ray.ang.enums.NetworkType
 import com.v2ray.ang.handler.AngConfigManager
 import com.v2ray.ang.handler.CertificateFingerprintManager
 import com.v2ray.ang.handler.MmkvManager
@@ -42,7 +45,7 @@ class ServerViewModel(application: Application) : BaseViewModel(application) {
     }
 
     fun validateCommonConfig(state: ServerUiState, config: ProfileItem): Boolean {
-        val missingPassword = if (config.configType == EConfigType.QFAST) {
+        val missingPassword = if (config.configType == EConfigType.QFAST || config.configType == EConfigType.QFASTV2) {
             config.password.isNullOrEmpty()
         } else {
             config.password.isNullOrBlank()
@@ -55,7 +58,7 @@ class ServerViewModel(application: Application) : BaseViewModel(application) {
     }
 
     private fun passwordError(config: ProfileItem): Int? {
-        if (config.configType == EConfigType.QFAST) {
+        if (config.configType == EConfigType.QFAST || config.configType == EConfigType.QFASTV2) {
             return if (config.password.isNullOrEmpty()) R.string.qfast_lab_psk else null
         }
         if (!config.password.isNullOrBlank()) return null
@@ -225,6 +228,16 @@ internal fun normalizeOutboundProtocol(config: ProfileItem): Int? {
             config.security = AppConfig.TLS
             config.insecure = false
             config.alpn = alpn
+        }
+        EConfigType.QFAST -> {
+            config.network = NetworkType.QFAST.type
+            config.security = "none"
+            config.qfast = (config.qfast ?: QfastConfig.default()).normalized()
+        }
+        EConfigType.QFASTV2 -> {
+            config.network = NetworkType.QFASTV2.type
+            config.security = "none"
+            config.qfastv2 = (config.qfastv2 ?: QfastV2Config.default()).normalized()
         }
         else -> Unit
     }

@@ -13,6 +13,7 @@ enum class NetworkType(val type: String) {
     GRPC("grpc"),
     HYSTERIA("hysteria"),
     QFAST("qfast"),
+    QFASTV2("qfastv2"),
     MASQUE("masque"),
     XDRIVE("xdrive");
 

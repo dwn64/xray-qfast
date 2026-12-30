@@ -43,15 +43,21 @@ main() {
             # shellcheck disable=SC2206
             pkgs=(${TEST_PKGS})
         else
-            pkgs=(./transport/internet ./main/ ./app/dns/fakedns/...)
+            pkgs=(./transport/internet ./main/ ./infra/conf/... ./app/dns/fakedns/...)
             if [ -d "$XRAY_DIR/internal/quicpsk" ]; then
                 pkgs+=(./internal/quicpsk/...)
             fi
             if [ -d "$XRAY_DIR/transport/internet/qfast" ]; then
                 pkgs+=(./transport/internet/qfast/...)
             fi
+            if [ -d "$XRAY_DIR/transport/internet/qfastv2" ]; then
+                pkgs+=(./transport/internet/qfastv2/...)
+            fi
             if [ -d "$XRAY_DIR/proxy/qfast" ]; then
                 pkgs+=(./proxy/qfast/...)
+            fi
+            if [ -d "$XRAY_DIR/proxy/qfastv2" ]; then
+                pkgs+=(./proxy/qfastv2/...)
             fi
             if [ -d "$XRAY_DIR/proxy/tun" ]; then
                 pkgs+=(./proxy/tun/...)

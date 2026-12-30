@@ -135,6 +135,7 @@ func splitLines(s string) []string {
 //   - wireguard:// (also wg://)
 //   - masque:// (v2rayNG form: WARP key in the userinfo, or a login in headers)
 //   - qfast://
+//   - qfastv2://
 //   - vpn:// (AmneziaWG: 3x-ui plain .conf or AmneziaVPN app key)
 func ParseLink(link string) (*ParseResult, error) {
 	return parseLink(link, nil)
@@ -197,6 +198,8 @@ func parseLinkByScheme(link string, inflateBudget *int) (*ParseResult, error) {
 		return parseMasque(link)
 	case strings.HasPrefix(link, "qfast://"):
 		return parseQFast(link)
+	case strings.HasPrefix(link, "qfastv2://"):
+		return parseQFastV2(link)
 	case strings.HasPrefix(link, "vpn://"):
 		return parseAmneziaVPN(link, inflateBudget)
 	default:

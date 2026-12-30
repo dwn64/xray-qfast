@@ -30,6 +30,7 @@ const PROTOCOL_LABELS: Record<string, string> = {
   tuic: 'TUIC',
   masque: 'MASQUE',
   qfast: 'QFast',
+  qfastv2: 'QFAST V2',
 };
 
 const PROTOCOL_COLORS: Record<string, string> = {
@@ -45,6 +46,7 @@ const PROTOCOL_COLORS: Record<string, string> = {
   TUIC: 'orange',
   MASQUE: 'red',
   QFast: 'cyan',
+  'QFAST V2': 'cyan',
 };
 
 const SECURITY_COLORS: Record<string, string> = {
@@ -141,7 +143,7 @@ export function parseLinkParts(link: string): LinkParts | null {
       network = 'quic';
       security = 'TLS';
     }
-    if (scheme === 'qfast') {
+    if (scheme === 'qfast' || scheme === 'qfastv2') {
       network = 'udp';
     }
   }

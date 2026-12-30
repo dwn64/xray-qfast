@@ -1171,7 +1171,7 @@ export const InboundSchema = z.object({
   originNodeGuid: z.string().optional(),
   port: z.number().int().min(0).max(65535),
   preserveClientTraffic: z.boolean().nullable().optional(),
-  protocol: z.enum(['vmess', 'vless', 'trojan', 'shadowsocks', 'wireguard', 'hysteria', 'http', 'mixed', 'tunnel', 'tun', 'mtproto', 'amneziawg', 'tuic', 'masque', 'qfast']),
+  protocol: z.enum(['vmess', 'vless', 'trojan', 'shadowsocks', 'wireguard', 'hysteria', 'http', 'mixed', 'tunnel', 'tun', 'mtproto', 'amneziawg', 'tuic', 'masque', 'qfast', 'qfastv2']),
   remark: z.string(),
   settings: z.unknown(),
   shareAddr: z.string(),

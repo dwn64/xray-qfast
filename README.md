@@ -2,19 +2,19 @@
 
 > 自用 **Xray-core + 3x-ui + v2rayN / v2rayNG** 一体化 Monorepo，统一构建产出 `xray-qfast` 命名的 Linux/Windows Xray 核心、定制 `3x-ui` 服务端面板、Android AAR/APK 与 Windows 桌面客户端，全部更新均直接对接本仓库 GitHub Releases。
 
-本仓库内置独立的 **`qfast` 极速代理协议**，**不破坏任何 Xray 原生协议**（VLESS、VMess、Trojan、Shadowsocks、WireGuard、原版 Hysteria2、MASQUE 等）：
+本仓库内置两套完全独立、互不兼容的极速代理协议 **`qfast`（V1）** 与 **`qfastv2`（V2）**，**不破坏任何 Xray 原生协议**（VLESS、VMess、Trojan、Shadowsocks、WireGuard、原版 Hysteria2、MASQUE 等）：
 
-- **全链路冷启动 0-RTT**：跳过 TLS 握手与 HTTP/3 认证，客户端用 `PSK + 20B ConnID` 经 HKDF-SHA256 瞬时派生 1-RTT 密钥；默认 `aegis-128l`（硬件加速，可选 `aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`）。
-- **连续自适应 FEC × 动态 Brutal/BBR**：双尺寸桶 + 原包直发 + 超时结算 + 首包双发，贝叶斯物理线损后验 + Gilbert-Elliott 突发模型实时求解 `(D, P)`，干净大流自动降至 `P = 0`（0% 冗余 + `UDP_SEGMENT` GSO），弱网高丢包自动切换交错 `sendmmsg` 保护。
-- **彻底无状态 + 静态外层 IP MTU**：外层 IP MTU 默认 `1280`（可配置 `860..1500`，双端须一致），动态 BDP 接收窗口自动扩容。
-- **内置定制 `3x-ui` 面板**：在 `third_party/3x-ui` 中直接打补丁支持 `qfast` 协议可视化配置、分享链接/订阅导出，并将面板与 Xray 核心升级源全部指向本仓库 GitHub Releases。
+- **`qfastv2`（推荐，新一代弱网极速协议）**：全链路 0-RTT PSK（独立 `qfast-*-v2` 密钥域）+ **原生 QUIC 内部双轨滑动窗口 GF(2⁸) FEC**（消除外层 FEC 与 QUIC 重传黑盒冲突，零重传护航）+ **BBRv3-QFast & Careful Resume** 极速冷/温启动 + TLV v2 前向兼容控制流 + DPLPMTUD（`1200..1452`），分享链接 `qfastv2://`。
+- **`qfast`（V1，完整保留）**：全链路冷启动 0-RTT PSK（`qfast-*-v1` 密钥域）+ 外层连续自适应 FEC × 动态 Brutal/BBR + 静态外层 IP MTU，分享链接 `qfast://`。与 `qfastv2` 在线协议、密钥域、配置字段与分享链接上完全隔离、互不兼容。
+- **内置定制 `3x-ui` 面板**：在 `third_party/3x-ui` 中直接打补丁同时支持 `qfast`（V1）与 `qfastv2`（V2）可视化配置、分享链接/订阅导出，并将面板与 Xray 核心升级源全部指向本仓库 GitHub Releases。
 - **全端 GitHub Releases 自动更新**：Windows（`v2rayN`）、Android（`v2rayNG`）、Linux 服务端（`3x-ui` 面板及内置核心）均直接通过 `dwn64/xray-qfast` GitHub Releases 拉取更新，开箱即用。
 
 ### 文档索引
 
 | 文档 | 说明 |
 | --- | --- |
-| [`docs/QFAST.md`](docs/QFAST.md) | **`qfast` 完整契约**：0-RTT 线协议、自适应 FEC × 动态 Brutal/BBR 协同算法、JSON Schema、分享 URI |
+| [`docs/QFASTV2.md`](docs/QFASTV2.md) | **`qfastv2`（V2）完整契约**：原生 In-QUIC 双轨滑窗 FEC、BBRv3-QFast + Careful Resume、TLV v2、JSON Schema、`qfastv2://` |
+| [`docs/QFAST.md`](docs/QFAST.md) | **`qfast`（V1）完整契约**：0-RTT 线协议、外层自适应 FEC × 动态 Brutal/BBR、JSON Schema、`qfast://` |
 | [`docs/BUILD.md`](docs/BUILD.md) | 工具链、环境变量、本地/CI 构建、Android 签名、tag 发布与排障 |
 | [`docs/upstream.lock`](docs/upstream.lock) | `third_party/` 上游 commit pin（Xray-core / 3x-ui / AndroidLibXrayLite / v2rayNG / v2rayN） |
 | [`NOTICE.md`](NOTICE.md) | 上游来源、许可证与第三方依赖声明 |
@@ -27,7 +27,7 @@
 
 ## 一、快速配置与分享链接
 
-**服务端（`server.json`）**：
+**服务端（`server.json`，支持 `qfastv2` 与 `qfast` 独立并存）**：
 
 ```json
 {
@@ -36,12 +36,12 @@
     {
       "listen": "0.0.0.0",
       "port": 443,
-      "protocol": "qfast",
+      "protocol": "qfastv2",
       "settings": { "psk": "change-me-strong-password" },
       "streamSettings": {
-        "network": "qfast",
+        "network": "qfastv2",
         "security": "none",
-        "qfastSettings": {
+        "qfastv2Settings": {
           "cipher": "aegis-128l"
         }
       }
@@ -51,13 +51,16 @@
 }
 ```
 
-**统一分享链接（`3x-ui` / `v2rayNG` / `v2rayN` 三端互通）**：
+**统一分享链接（`3x-ui` / `v2rayNG` / `v2rayN` 三端互通，V1 与 V2 各自独立）**：
 
 ```text
-# 零重传优先（默认）
-qfast://change-me-strong-password@your.server.ip:443#MyQFast
-# 高带宽优先
-qfast://change-me-strong-password@your.server.ip:443?priority=bandwidth#MyQFast-BW
+# QFAST V2 — 零重传优先（默认）
+qfastv2://change-me-strong-password@your.server.ip:443#MyQFastV2
+# QFAST V2 — 高带宽优先
+qfastv2://change-me-strong-password@your.server.ip:443?priority=bandwidth#MyQFastV2-BW
+
+# QFAST V1（保留原协议，与 V2 互不兼容）
+qfast://change-me-strong-password@your.server.ip:443#MyQFastV1
 ```
 
 ---
@@ -85,7 +88,8 @@ README.md                                     本文件
 NOTICE.md                                     上游来源、许可证与依赖
 Makefile                                      顶层构建入口（make help）
 docs/
-  QFAST.md                                    qfast 协议与多端 Schema/URI 契约
+  QFASTV2.md                                  qfastv2（V2）协议与多端 Schema/URI 契约
+  QFAST.md                                    qfast（V1）协议与多端 Schema/URI 契约
   BUILD.md                                    构建、CI、签名与发布说明
   upstream.lock                               上游 commit pin
 scripts/
@@ -98,11 +102,11 @@ tools/
   qfast-bench/                                Linux netns/netem 单变量基准测试套件
   verify-release.sh                           发布资产校验脚本
 third_party/
-  Xray-core/                                  含 internal/quicpsk、transport/internet/qfast、proxy/qfast、TUN/DNS 优化
-  3x-ui/                                      定制 3x-ui（支持 qfast 协议、qfast:// 分享与本仓库更新源）
+  Xray-core/                                  含 internal/quicpsk、transport/internet/{qfast,qfastv2}、proxy/{qfast,qfastv2}、TUN/DNS 优化
+  3x-ui/                                      定制 3x-ui（同时支持 qfast 与 qfastv2 协议、分享链接与本仓库更新源）
   AndroidLibXrayLite/                         gomobile bind → libv2ray.aar
-  v2rayNG/V2rayNG/                            Android 客户端（内置 qfast 与 GitHub Releases 更新检查）
-  v2rayN/v2rayN/                              Windows 客户端（内置 qfast、Smart Split FakeDNS、GitHub Releases 自更新）
+  v2rayNG/V2rayNG/                            Android 客户端（内置 qfast / qfastv2 与 GitHub Releases 更新检查）
+  v2rayN/v2rayN/                              Windows 客户端（内置 qfast / qfastv2、Smart Split FakeDNS、GitHub Releases 自更新）
 ```
 
 ---

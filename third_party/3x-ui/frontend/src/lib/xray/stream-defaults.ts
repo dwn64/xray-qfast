@@ -4,6 +4,7 @@ import {
   HysteriaStreamSettingsSchema,
   KcpStreamSettingsSchema,
   QFastStreamSettingsSchema,
+  QFastV2StreamSettingsSchema,
   TcpStreamSettingsSchema,
   WsStreamSettingsSchema,
   XDriveStreamSettingsSchema,
@@ -21,6 +22,7 @@ const NETWORK_KEY_MAP = {
   xhttp: 'xhttpSettings',
   hysteria: 'hysteriaSettings',
   qfast: 'qfastSettings',
+  qfastv2: 'qfastv2Settings',
   xdrive: 'xdriveSettings',
 } as const;
 
@@ -51,6 +53,8 @@ function networkSchemaFor(network: string): SchemaWithParse | null {
       return HysteriaStreamSettingsSchema;
     case 'qfast':
       return QFastStreamSettingsSchema;
+    case 'qfastv2':
+      return QFastV2StreamSettingsSchema;
     case 'xdrive':
       return XDriveStreamSettingsSchema;
     default:

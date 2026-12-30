@@ -1,0 +1,20 @@
+{
+  "link": "qfastv2://my%20pass@example.com:443#Node%20V2",
+  "outbound": {
+    "protocol": "qfastv2",
+    "tag": "Node V2",
+    "settings": {
+      "address": "example.com",
+      "port": 443,
+      "psk": "my pass"
+    },
+    "streamSettings": {
+      "network": "qfastv2",
+      "security": "none",
+      "qfastv2Settings": {
+        "cipher": "aegis-128l",
+        "priority": "zero-retx"
+      }
+    }
+  }
+}

@@ -65,6 +65,8 @@ const INBOUND_PROTOCOL_COLORS: Record<string, string> = {
   tunnel: 'orange',
   tuic: 'orange',
   masque: 'red',
+  qfast: 'cyan',
+  qfastv2: 'cyan',
 };
 
 export function sortHosts(hosts: HostRecord[]): HostRecord[] {

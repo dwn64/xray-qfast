@@ -134,6 +134,11 @@ func (h *appDataReceivedPacketTracker) SetReorderThreshold(pktThreshold int) {
 	h.reorderThresholdAtom.Store(ackReorder)
 }
 
+func (h *appDataReceivedPacketTracker) ForceQueueAck() {
+	h.ackQueued = true
+	h.ackAlarm = 0
+}
+
 func (h *appDataReceivedPacketTracker) effectivePacketsBeforeAck(rcvTime monotime.Time) int {
 	if !h.adaptiveAckEnabled.Load() {
 		return packetsBeforeAck

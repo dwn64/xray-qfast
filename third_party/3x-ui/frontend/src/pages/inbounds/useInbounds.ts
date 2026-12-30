@@ -84,6 +84,8 @@ const TRACKED_PROTOCOLS: readonly string[] = [
   Protocols.AMNEZIAWG,
   Protocols.TUIC,
   Protocols.MASQUE,
+  Protocols.QFAST,
+  Protocols.QFASTV2,
 ];
 
 async function fetchSlimInbounds(): Promise<unknown[]> {

@@ -238,6 +238,8 @@ public class Global
 
     public const string SOCKS4Protocol = "socks4://";
 
+    public const string QfastV2Protocol = "qfastv2://";
+
     public static readonly Dictionary<EConfigType, string> ProtocolShares = new()
     {
         { EConfigType.VMess, "vmess://" },
@@ -250,7 +252,8 @@ public class Global
         { EConfigType.WireGuard, "wireguard://" },
         { EConfigType.Anytls, "anytls://" },
         { EConfigType.Naive, "naive://" },
-        { EConfigType.QFast, "qfast://" }
+        { EConfigType.QFast, "qfast://" },
+        { EConfigType.QFastV2, QfastV2Protocol }
     };
 
     public static readonly Dictionary<EConfigType, string> ProtocolTypes = new()
@@ -268,6 +271,7 @@ public class Global
         { EConfigType.Naive, "naive" },
         { EConfigType.MASQUE, "masque" },
         { EConfigType.QFast, "qfast" },
+        { EConfigType.QFastV2, "qfastv2" },
     };
 
     public static readonly List<string> QfastCiphers =
@@ -307,6 +311,33 @@ public class Global
         "bandwidth",
         "balanced",
         "extreme"
+    ];
+
+    public static readonly List<string> QfastV2Ciphers =
+    [
+        "aegis-128l",
+        "aes-128-gcm",
+        "aes-256-gcm",
+        "chacha20-poly1305"
+    ];
+
+    public static readonly List<string> QfastV2Priorities =
+    [
+        "zero-retx",
+        "bandwidth"
+    ];
+
+    public static readonly List<string> QfastV2CongestionControls =
+    [
+        "auto",
+        "brutal",
+        "reno"
+    ];
+
+    public static readonly List<string> QfastV2FecModes =
+    [
+        "auto",
+        "off"
     ];
 
     public static readonly List<string> VmessSecurities =
@@ -419,6 +450,7 @@ public class Global
         EConfigType.WireGuard,
         EConfigType.MASQUE,
         EConfigType.QFast,
+        EConfigType.QFastV2,
         EConfigType.SOCKS,
         EConfigType.HTTP,
     ];

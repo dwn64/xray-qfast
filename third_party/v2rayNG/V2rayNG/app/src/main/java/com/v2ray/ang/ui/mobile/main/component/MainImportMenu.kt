@@ -26,6 +26,7 @@ internal enum class ImportMenuAction(@StringRes val labelRes: Int, val action: M
     WireGuard(R.string.menu_item_import_config_manually_wireguard, MainAction.ImportManually(EConfigType.WIREGUARD.value)),
     Hysteria2(R.string.menu_item_import_config_manually_hysteria2, MainAction.ImportManually(EConfigType.HYSTERIA2.value)),
     QFast(R.string.menu_item_import_config_manually_qfast, MainAction.ImportManually(EConfigType.QFAST.value)),
+    QFastV2(R.string.menu_item_import_config_manually_qfastv2, MainAction.ImportManually(EConfigType.QFASTV2.value)),
     Masque(R.string.menu_item_import_config_manually_masque, MainAction.ImportManually(EConfigType.MASQUE.value))
 }
 

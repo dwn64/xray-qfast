@@ -23,8 +23,20 @@ object QfastFmt : FmtBase() {
     private fun parseNonNegInt(raw: String?): Int? = raw?.toIntOrNull()?.takeIf { it >= 0 }
 
     fun parse(str: String): ProfileItem? {
+        val trimmed = str.trim()
+        if (!trimmed.startsWith(EConfigType.QFAST.protocolScheme, ignoreCase = true)) {
+            return null
+        }
+        val uri = try {
+            URI(Utils.fixIllegalUrl(trimmed))
+        } catch (_: Exception) {
+            return null
+        }
+        if (!uri.scheme.equals(EConfigType.QFAST.protocol, ignoreCase = true)) {
+            return null
+        }
+
         val config = ProfileItem.create(EConfigType.QFAST)
-        val uri = URI(Utils.fixIllegalUrl(str))
 
         val host = uri.idnHost
         val psk = Utils.decodeURIComponent(uri.rawUserInfo.orEmpty())

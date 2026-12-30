@@ -169,6 +169,7 @@ export function createDefaultOutboundSettings(protocol: string): AnyOutboundSett
     case 'masque':
       return createDefaultMasqueOutboundSettings();
     case 'qfast':
+    case 'qfastv2':
       return createDefaultQFastOutboundSettings();
     case 'loopback':
       return createDefaultLoopbackOutboundSettings();

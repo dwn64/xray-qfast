@@ -73,6 +73,20 @@ public record ProtocolExtraItem
     public int? QfastStreamWindowMb { get; init; }
     public int? QfastConnWindowMb { get; init; }
 
+    // QFast V2 (0-RTT PSK QUIC + native In-QUIC FEC; shares CongestionControl, UpMbps, DownMbps)
+    public string? QfastV2Cipher { get; init; }
+    public string? QfastV2Priority { get; init; }
+    public bool? QfastV2BrutalLossComp { get; init; }
+    public string? QfastV2FecMode { get; init; }
+    public int? QfastV2FecMaxOverhead { get; init; }
+    public int? QfastV2MaxMtu { get; init; }
+    public int? QfastV2ReplayWindowSec { get; init; }
+    public int? QfastV2KeepAliveSec { get; init; }
+    public int? QfastV2IdleTimeoutSec { get; init; }
+    public int? QfastV2UdpIdleTimeoutSec { get; init; }
+    public int? QfastV2StreamWindowMb { get; init; }
+    public int? QfastV2ConnWindowMb { get; init; }
+
     // group profile
     public string? GroupType { get; init; }
     public string? ChildItems { get; init; }

@@ -19,4 +19,5 @@ public enum EConfigType
     PolicyGroup = 101,
     ProxyChain = 102,
     QFast = 901,
+    QFastV2 = 902,
 }

@@ -274,7 +274,7 @@ func (e *subError) Error() string { return e.msg }
 // parser reads, what the panel itself writes, and common third-party server schemes.
 var serverShareLinkSchemes = []string{
 	"vmess", "vless", "trojan", "ss", "ssr", "hysteria", "hysteria2", "hy2", "tuic", "wireguard", "wg",
-	"vpn", "masque", "qfast", "socks", "socks5", "anytls", "juicity", "naive+https", "tg",
+	"vpn", "masque", "qfast", "qfastv2", "socks", "socks5", "anytls", "juicity", "naive+https", "tg",
 }
 
 // decodeSubscriptionBody handles the common base64-encoded newline list as well as a

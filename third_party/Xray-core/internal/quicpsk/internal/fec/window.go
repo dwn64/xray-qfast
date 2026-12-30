@@ -1,0 +1,926 @@
+package fec
+
+import (
+	"encoding/binary"
+	"time"
+)
+
+const (
+	TrackStream   uint8 = 0
+	TrackDatagram uint8 = 1
+	NumTracks           = 2
+
+	MaxWindowSize      = 32
+	DefaultWindowSize  = 24
+	MaxSymbolSize      = 1500 // 2B origLen + up to 1498B QUIC plaintext payload
+	RxSymbolRingSize   = 128  // power of 2; must be <= 128 for disjoint Extended-Cauchy x_i
+	MaxActiveEquations = 32
+	MaxEqSpan          = 64
+	TxMetaRingSize     = 2048 // power of 2; tracks in-flight symbols up to ~200Mbps*160ms BDP
+	MaxTrackedRepairs  = 512  // tracks in-flight repairs across full high-BDP window
+)
+
+// RepairPacket is a generated sliding-window GF(2^8) repair symbol.
+type RepairPacket struct {
+	Track    uint8
+	FirstSym uint64
+	Count    uint8
+	Seed     uint16
+	Data     []byte
+}
+
+// RecoveredSymbol is a reconstructed source symbol payload ready for QUIC frame dispatch.
+type RecoveredSymbol struct {
+	Track   uint8
+	SymID   uint64
+	Payload []byte
+}
+
+type txSymSlot struct {
+	valid      bool
+	confirmed  bool
+	symID      uint64
+	pn         uint64
+	sentAt     time.Time
+	dataLen    int
+	data       [MaxSymbolSize]byte
+}
+
+// txSymMeta tracks lightweight per-symbol in-flight state across full high-BDP flights
+// (2048 symbols) independently of the 32-symbol GF(2^8) encoding ring.
+type txSymMeta struct {
+	valid     bool
+	confirmed bool
+	symID     uint64
+	pn        uint64
+	sentAt    time.Time
+}
+
+type txRepairRecord struct {
+	valid    bool
+	pn       uint64
+	firstSym uint64
+	count    uint8
+	sentAt   time.Time
+	acked    bool
+	lost     bool
+}
+
+// TrackEncoder maintains a systematic sliding encoding window for one QFAST V2 track
+// (TrackStream or TrackDatagram) and tracks emitted repair coverage for exact FEC-aware
+// loss detection in the QUIC sent-packet handler.
+type TrackEncoder struct {
+	track      uint8
+	nextSymID  uint64
+	winStart   uint64 // oldest unconfirmed symbol ID in the active encoding window
+	nextSeed   uint16
+	slots      [MaxWindowSize]txSymSlot
+	meta       [TxMetaRingSize]txSymMeta
+	repairs    [MaxTrackedRepairs]txRepairRecord
+	repairHead int
+
+	credit              float64
+	unrepairedCount     int
+	lastSourceSentAt    time.Time
+	lastRepairSentAt    time.Time
+	totalSourcesSent    uint64
+	sinceIdleSources    uint64
+	lastActiveAt        time.Time
+	tailPending         bool
+	tailDueAt           time.Time
+	tailRemaining       int
+}
+
+func NewTrackEncoder(track uint8) *TrackEncoder {
+	return &TrackEncoder{track: track}
+}
+
+// NextSymID returns the next symbol ID to be assigned to a source packet on this track.
+func (e *TrackEncoder) NextSymID() uint64 { return e.nextSymID }
+
+// ActiveWindowLen returns the number of symbols currently in the open encoding span.
+func (e *TrackEncoder) ActiveWindowLen() int {
+	if e.nextSymID <= e.winStart {
+		return 0
+	}
+	return int(e.nextSymID - e.winStart)
+}
+
+// ActiveWindowLenAsSinceIdle exposes the number of source packets sent since the last >=2s idle gap.
+func (e *TrackEncoder) ActiveWindowLenAsSinceIdle() uint64 { return e.sinceIdleSources }
+
+// AddSource records a transmitted source packet into the sliding window and updates
+// the fractional repair credit accumulator. Returns the assigned symID and whether
+// one or more repair packets should be emitted immediately.
+func (e *TrackEncoder) AddSource(
+	pn uint64, payload []byte, now time.Time, redundancy float64, coldEscort bool,
+) (symID uint64, repairsDue int) {
+	if !e.lastActiveAt.IsZero() && now.Sub(e.lastActiveAt) >= 2*time.Second {
+		e.sinceIdleSources = 0
+		e.credit = 0
+	}
+	e.lastActiveAt = now
+	e.lastSourceSentAt = now
+
+	symID = e.nextSymID
+	e.nextSymID++
+	e.totalSourcesSent++
+	e.sinceIdleSources++
+
+	// Evict oldest symbol if window exceeds MaxWindowSize.
+	if e.nextSymID-e.winStart > MaxWindowSize {
+		e.winStart = e.nextSymID - MaxWindowSize
+	}
+
+	slot := &e.slots[symID&(MaxWindowSize-1)]
+	slot.valid = true
+	slot.confirmed = false
+	slot.symID = symID
+	slot.pn = pn
+	slot.sentAt = now
+	copyLen := min(len(payload), MaxSymbolSize-2)
+	binary.BigEndian.PutUint16(slot.data[:2], uint16(copyLen))
+	copy(slot.data[2:2+copyLen], payload[:copyLen])
+	slot.dataLen = 2 + copyLen
+
+	e.meta[symID&(TxMetaRingSize-1)] = txSymMeta{
+		valid:  true,
+		symID:  symID,
+		pn:     pn,
+		sentAt: now,
+	}
+
+	e.unrepairedCount++
+	e.tailPending = false
+	e.tailRemaining = 0
+
+	if redundancy <= 0 {
+		return symID, 0
+	}
+	// Cold-start escort: immediately protect packet #2 so the opening TLS/HTTP flight
+	// never eats a 1-RTT stall on single-packet loss.
+	if coldEscort && e.sinceIdleSources == 2 && e.unrepairedCount >= 2 {
+		e.credit = max(0.0, e.credit-1.0)
+		return symID, 1
+	}
+	e.credit += redundancy
+	for e.credit >= 1.0 && repairsDue < 4 {
+		e.credit -= 1.0
+		repairsDue++
+	}
+	return symID, repairsDue
+}
+
+// ArmTailRepair schedules tail-packet protection when the sender queue drains with
+// uncovered recent source packets.
+func (e *TrackEncoder) ArmTailRepair(now time.Time, delay time.Duration, count int) {
+	if e.unrepairedCount <= 0 || count <= 0 || e.ActiveWindowLen() == 0 {
+		return
+	}
+	if !e.tailPending {
+		e.tailPending = true
+		e.tailDueAt = now.Add(delay)
+		e.tailRemaining = count
+	} else if count > e.tailRemaining {
+		e.tailRemaining = count
+	}
+}
+
+// TailDue returns whether a tail repair is armed and when it should fire.
+func (e *TrackEncoder) TailDue() (time.Time, bool) {
+	if !e.tailPending || e.tailRemaining <= 0 || e.unrepairedCount <= 0 {
+		return time.Time{}, false
+	}
+	return e.tailDueAt, true
+}
+
+// ConsumeTailDue returns how many tail repairs are ready to emit at now.
+func (e *TrackEncoder) ConsumeTailDue(now time.Time) int {
+	if !e.tailPending || e.tailRemaining <= 0 || e.unrepairedCount <= 0 {
+		return 0
+	}
+	if now.Before(e.tailDueAt) {
+		return 0
+	}
+	n := e.tailRemaining
+	e.tailPending = false
+	e.tailRemaining = 0
+	return n
+}
+
+// MarkConfirmed marks symID as delivered (either wire-ACKed or FEC-recovered) and
+// slides winStart forward past contiguous confirmed symbols.
+func (e *TrackEncoder) MarkConfirmed(symID uint64) {
+	if symID >= e.nextSymID {
+		return
+	}
+	m := &e.meta[symID&(TxMetaRingSize-1)]
+	if m.valid && m.symID == symID {
+		m.confirmed = true
+	}
+	if symID < e.winStart {
+		return
+	}
+	slot := &e.slots[symID&(MaxWindowSize-1)]
+	if slot.valid && slot.symID == symID {
+		slot.confirmed = true
+	}
+	for e.winStart < e.nextSymID {
+		s := &e.slots[e.winStart&(MaxWindowSize-1)]
+		if !s.valid || s.symID != e.winStart || s.confirmed {
+			e.winStart++
+		} else {
+			break
+		}
+	}
+}
+
+// BuildRepair encodes a sliding-window GF(2^8) repair packet into dst (len >= MaxSymbolSize)
+// covering up to targetW unconfirmed source symbols whose sizes fit within maxPayload.
+func (e *TrackEncoder) BuildRepair(
+	dst []byte, now time.Time, targetW int, maxPayload int,
+) (RepairPacket, bool) {
+	return e.BuildRepairStrict(dst, now, targetW, maxPayload, false)
+}
+
+// BuildRepairStrict encodes a sliding-window repair packet. When strictFit is true (e.g., an ACK
+// frame temporarily shrank maxPayload), it refuses to skip oversized older symbols and returns
+// false so the caller emits the ACK first and sends a full-window repair on the next clean packet.
+func (e *TrackEncoder) BuildRepairStrict(
+	dst []byte, now time.Time, targetW int, maxPayload int, strictFit bool,
+) (RepairPacket, bool) {
+	if e.nextSymID <= e.winStart || len(dst) == 0 || maxPayload < 3 {
+		return RepairPacket{}, false
+	}
+	w := min(max(targetW, 1), MaxWindowSize)
+	firstSym := e.winStart
+	if e.nextSymID-firstSym > uint64(w) {
+		firstSym = e.nextSymID - uint64(w)
+	}
+	// Ensure all symbols in [firstSym, nextSymID) exist in ring and fit within maxPayload.
+	limit := min(maxPayload, len(dst))
+	for firstSym < e.nextSymID {
+		ok := true
+		for sid := firstSym; sid < e.nextSymID; sid++ {
+			s := &e.slots[sid&(MaxWindowSize-1)]
+			if !s.valid || s.symID != sid {
+				firstSym = sid + 1
+				ok = false
+				break
+			}
+			if s.dataLen > limit {
+				if strictFit {
+					return RepairPacket{}, false
+				}
+				firstSym = sid + 1
+				ok = false
+				break
+			}
+		}
+		if ok {
+			break
+		}
+	}
+	if firstSym >= e.nextSymID {
+		return RepairPacket{}, false
+	}
+	count := int(e.nextSymID - firstSym)
+	if count > MaxWindowSize {
+		firstSym = e.nextSymID - MaxWindowSize
+		count = MaxWindowSize
+	}
+
+	maxLen := 0
+	for i := range count {
+		s := &e.slots[(firstSym+uint64(i))&(MaxWindowSize-1)]
+		if s.dataLen > maxLen {
+			maxLen = s.dataLen
+		}
+	}
+	if maxLen <= 2 {
+		return RepairPacket{}, false
+	}
+
+	seed := e.nextSeed
+	e.nextSeed = (e.nextSeed + 1) & 0x7F
+	out := dst[:maxLen]
+	clear(out)
+	for i := range count {
+		sid := firstSym + uint64(i)
+		s := &e.slots[sid&(MaxWindowSize-1)]
+		c := coeffFor(seed, sid)
+		gfMulAdd(out, s.data[:s.dataLen], c)
+	}
+
+	e.unrepairedCount = 0
+	e.lastRepairSentAt = now
+	return RepairPacket{
+		Track:    e.track,
+		FirstSym: firstSym,
+		Count:    uint8(count),
+		Seed:     seed,
+		Data:     out,
+	}, true
+}
+
+// RecordRepairSent associates a transmitted repair packet with its QUIC PN for
+// FEC-aware loss detection.
+func (e *TrackEncoder) RecordRepairSent(pn, firstSym uint64, count uint8, now time.Time) {
+	rec := &e.repairs[e.repairHead]
+	*rec = txRepairRecord{
+		valid:    true,
+		pn:       pn,
+		firstSym: firstSym,
+		count:    count,
+		sentAt:   now,
+	}
+	e.repairHead = (e.repairHead + 1) % MaxTrackedRepairs
+}
+
+// MarkRepairOutcome records whether a previously sent repair packet was wire-ACKed or lost.
+func (e *TrackEncoder) MarkRepairOutcome(pn uint64, acked bool) {
+	for i := range e.repairs {
+		r := &e.repairs[i]
+		if r.valid && r.pn == pn {
+			if acked {
+				r.acked = true
+			} else {
+				r.lost = true
+			}
+			return
+		}
+	}
+}
+
+// CanStillRecover answers QUIC's sentPacketHandler whether a missing source symbol
+// still has enough non-lost covering repair packets in flight (or an armed tail repair)
+// to recover without triggering a spurious retransmission.
+// missingInSpan is the caller's count of unconfirmed/suspect symbols in the covering span (>= 1).
+func (e *TrackEncoder) CanStillRecover(
+	symID uint64, now time.Time, maxWait time.Duration, isMissingFn func(pn uint64) bool,
+) (hold bool, deadline time.Time) {
+	if symID >= e.nextSymID {
+		return false, time.Time{}
+	}
+	meta := &e.meta[symID&(TxMetaRingSize-1)]
+	if !meta.valid || meta.symID != symID || meta.confirmed {
+		return false, time.Time{}
+	}
+
+	usableRepairs := 0
+	var unionStart, unionEnd uint64
+	var latestRepairAt time.Time
+	for i := range e.repairs {
+		r := &e.repairs[i]
+		if !r.valid || r.lost {
+			continue
+		}
+		rEnd := r.firstSym + uint64(r.count)
+		if symID < r.firstSym || symID >= rEnd {
+			continue
+		}
+		if now.Sub(r.sentAt) > maxWait {
+			continue
+		}
+		usableRepairs++
+		if usableRepairs == 1 || r.firstSym < unionStart {
+			unionStart = r.firstSym
+		}
+		if rEnd > unionEnd {
+			unionEnd = rEnd
+		}
+		if r.sentAt.After(latestRepairAt) {
+			latestRepairAt = r.sentAt
+		}
+	}
+
+	// Account for an imminent tail repair or nearly-full credit accumulator.
+	if usableRepairs == 0 {
+		if symID >= e.winStart {
+			if due, ok := e.TailDue(); ok && now.Before(due.Add(maxWait)) {
+				return true, due.Add(maxWait)
+			}
+			if e.credit >= 0.5 && now.Sub(meta.sentAt) < 12*time.Millisecond {
+				return true, meta.sentAt.Add(12*time.Millisecond + maxWait)
+			}
+		}
+		return false, time.Time{}
+	}
+
+	// Count ALL non-lost repairs overlapping [unionStart, unionEnd) vs missing symbols in
+	// [unionStart, unionEnd) so overlapping sliding-window repairs are evaluated accurately.
+	totalRepairsInSpan := 0
+	for i := range e.repairs {
+		r := &e.repairs[i]
+		if !r.valid || r.lost {
+			continue
+		}
+		if now.Sub(r.sentAt) > maxWait {
+			continue
+		}
+		rEnd := r.firstSym + uint64(r.count)
+		if r.firstSym < unionEnd && rEnd > unionStart {
+			totalRepairsInSpan++
+		}
+	}
+
+	// Count how many symbols in the covering union span are currently unconfirmed and suspect-missing.
+	missingInSpan := 0
+	for sid := unionStart; sid < unionEnd; sid++ {
+		if sid >= e.nextSymID {
+			continue
+		}
+		m := &e.meta[sid&(TxMetaRingSize-1)]
+		if !m.valid || m.symID != sid || m.confirmed {
+			continue
+		}
+		if sid == symID || (isMissingFn != nil && isMissingFn(m.pn)) {
+			missingInSpan++
+		}
+	}
+	if missingInSpan <= 0 {
+		missingInSpan = 1
+	}
+	if totalRepairsInSpan < missingInSpan {
+		return false, time.Time{}
+	}
+	dl := latestRepairAt.Add(maxWait)
+	if !now.Before(dl) {
+		return false, time.Time{}
+	}
+	return true, dl
+}
+
+// --- Decoder (Incremental RREF over GF(2^8)) ---
+
+type rxSymSlot struct {
+	valid     bool
+	recovered bool
+	symID     uint64
+	dataLen   int
+	data      [MaxSymbolSize]byte
+}
+
+type decodeEq struct {
+	active      bool
+	pivotSym    uint64 // smallest unknown symID (always has coeff == 1 in RREF)
+	spanEnd     uint64 // exclusive upper bound of non-zero coefficients
+	numUnknowns int
+	coeffs      [MaxEqSpan]byte
+	payloadLen  int
+	payload     [MaxSymbolSize]byte
+}
+
+func (eq *decodeEq) coeffAt(symID uint64) byte {
+	if symID < eq.pivotSym || symID >= eq.spanEnd {
+		return 0
+	}
+	off := symID - eq.pivotSym
+	if off >= MaxEqSpan {
+		return 0
+	}
+	return eq.coeffs[off]
+}
+
+// rebasePivot shifts coeffs left so index 0 aligns with the smallest remaining non-zero unknown.
+func (eq *decodeEq) rebasePivot() bool {
+	if !eq.active {
+		return false
+	}
+	span := int(min(eq.spanEnd-eq.pivotSym, uint64(MaxEqSpan)))
+	firstNZ := -1
+	lastNZ := -1
+	cnt := 0
+	for i := range span {
+		if eq.coeffs[i] != 0 {
+			if firstNZ < 0 {
+				firstNZ = i
+			}
+			lastNZ = i
+			cnt++
+		}
+	}
+	if cnt == 0 {
+		eq.active = false
+		eq.numUnknowns = 0
+		return false
+	}
+	if firstNZ > 0 {
+		newSpan := lastNZ - firstNZ + 1
+		copy(eq.coeffs[:newSpan], eq.coeffs[firstNZ:lastNZ+1])
+		clear(eq.coeffs[newSpan:span])
+		eq.pivotSym += uint64(firstNZ)
+		eq.spanEnd = eq.pivotSym + uint64(newSpan)
+	} else {
+		eq.spanEnd = eq.pivotSym + uint64(lastNZ+1)
+	}
+	eq.numUnknowns = cnt
+	return true
+}
+
+// normalize scales the equation so coeffs[0] == 1.
+func (eq *decodeEq) normalize() {
+	c := eq.coeffs[0]
+	if c == 0 || c == 1 {
+		return
+	}
+	inv := gfInv[c]
+	span := int(min(eq.spanEnd-eq.pivotSym, uint64(MaxEqSpan)))
+	gfScaleInPlace(eq.coeffs[:span], inv)
+	gfScaleInPlace(eq.payload[:eq.payloadLen], inv)
+}
+
+// TrackDecoder performs incremental GF(2^8) RREF decoding for one QFAST V2 track.
+type TrackDecoder struct {
+	track       uint8
+	highestSym  uint64
+	hasSym      bool
+	ring        [RxSymbolRingSize]rxSymSlot
+	eqs         [MaxActiveEquations]decodeEq
+	activeEqCnt int
+
+	// Pending FEC-recovered symIDs to report via QFAST_FEEDBACK (repeated up to 3 times
+	// so reverse-path packet loss cannot drop recovery confirmations).
+	recBase       uint64
+	recMask       uint64
+	recRepeatLeft int
+}
+
+func NewTrackDecoder(track uint8) *TrackDecoder {
+	return &TrackDecoder{track: track}
+}
+
+func (d *TrackDecoder) getKnown(symID uint64) (*rxSymSlot, bool) {
+	s := &d.ring[symID&(RxSymbolRingSize-1)]
+	if s.valid && s.symID == symID {
+		return s, true
+	}
+	return nil, false
+}
+
+func (d *TrackDecoder) storeKnown(symID uint64, framedData []byte, recovered bool) *rxSymSlot {
+	if !d.hasSym || symID > d.highestSym {
+		d.highestSym = symID
+		d.hasSym = true
+	}
+	s := &d.ring[symID&(RxSymbolRingSize-1)]
+	s.valid = true
+	s.recovered = recovered
+	s.symID = symID
+	n := min(len(framedData), MaxSymbolSize)
+	copy(s.data[:n], framedData[:n])
+	s.dataLen = n
+	return s
+}
+
+func (d *TrackDecoder) noteRecovered(symID uint64) {
+	if d.recMask == 0 {
+		d.recBase = symID
+		d.recMask = 1
+		d.recRepeatLeft = 3
+		return
+	}
+	d.recRepeatLeft = 3
+	if symID >= d.recBase {
+		diff := symID - d.recBase
+		if diff < 64 {
+			d.recMask |= uint64(1) << diff
+		} else {
+			shift := diff - 63
+			if shift >= 64 {
+				d.recBase = symID
+				d.recMask = 1
+			} else {
+				d.recMask >>= shift
+				d.recBase += shift
+				d.recMask |= uint64(1) << (symID - d.recBase)
+			}
+		}
+		return
+	}
+	// symID < d.recBase: shift mask left if it fits within 64 bits.
+	back := d.recBase - symID
+	if back < 64 && (d.recMask>>(64-back)) == 0 {
+		d.recMask <<= back
+		d.recBase = symID
+		d.recMask |= 1
+	}
+}
+
+// HasPendingRecovered reports whether idempotent recovery bitmask repeats remain to be sent.
+func (d *TrackDecoder) HasPendingRecovered() bool {
+	return d.recRepeatLeft > 0 && d.recMask != 0
+}
+
+// DrainRecovered returns pending FEC-recovered symbol IDs as (baseSym, bitmask).
+// Repeats up to 3 times across outgoing ACKs so reverse-path packet loss does not cause
+// spurious sender retransmissions; sender OnFECRecovered is idempotent.
+func (d *TrackDecoder) DrainRecovered() (baseSym uint64, mask uint64, ok bool) {
+	if d.recRepeatLeft <= 0 || d.recMask == 0 {
+		return 0, 0, false
+	}
+	baseSym, mask, ok = d.recBase, d.recMask, true
+	d.recRepeatLeft--
+	if d.recRepeatLeft == 0 {
+		d.recMask = 0
+	}
+	return baseSym, mask, ok
+}
+
+// OnSourceReceived ingests a normally received source packet payload.
+// Returns isDuplicate=true if symID was already received or recovered by FEC.
+func (d *TrackDecoder) OnSourceReceived(symID uint64, payload []byte) (isDuplicate bool, recovered []RecoveredSymbol) {
+	if _, exists := d.getKnown(symID); exists {
+		return true, nil
+	}
+	if d.hasSym && d.highestSym >= RxSymbolRingSize && symID <= d.highestSym-RxSymbolRingSize {
+		return true, nil
+	}
+	var framed [MaxSymbolSize]byte
+	n := min(len(payload), MaxSymbolSize-2)
+	binary.BigEndian.PutUint16(framed[:2], uint16(n))
+	copy(framed[2:2+n], payload[:n])
+	s := d.storeKnown(symID, framed[:2+n], false)
+	d.pruneOldEquations()
+	if d.activeEqCnt == 0 {
+		return false, nil
+	}
+	recovered = d.substituteKnown(symID, s.data[:s.dataLen], nil)
+	return false, recovered
+}
+
+// OnRepairReceived ingests a sliding-window repair packet and returns any newly
+// reconstructed source symbols in recovery order.
+func (d *TrackDecoder) OnRepairReceived(
+	firstSym uint64, count uint8, seed uint16, repairData []byte,
+) []RecoveredSymbol {
+	if count == 0 || int(count) > MaxWindowSize || len(repairData) < 3 || len(repairData) > MaxSymbolSize {
+		return nil
+	}
+	lastSym := firstSym + uint64(count) - 1
+	if d.hasSym && d.highestSym >= RxSymbolRingSize && lastSym <= d.highestSym-RxSymbolRingSize {
+		return nil
+	}
+
+	var eq decodeEq
+	eq.active = true
+	eq.pivotSym = firstSym
+	eq.spanEnd = firstSym + uint64(count)
+	eq.payloadLen = len(repairData)
+	copy(eq.payload[:eq.payloadLen], repairData)
+
+	for i := range int(count) {
+		sid := firstSym + uint64(i)
+		c := coeffFor(seed, sid)
+		if known, ok := d.getKnown(sid); ok {
+			if known.dataLen > eq.payloadLen {
+				clear(eq.payload[eq.payloadLen:known.dataLen])
+				eq.payloadLen = known.dataLen
+			}
+			gfMulAdd(eq.payload[:known.dataLen], known.data[:known.dataLen], c)
+		} else {
+			eq.coeffs[i] = c
+			eq.numUnknowns++
+		}
+	}
+	if !eq.rebasePivot() {
+		return nil
+	}
+	return d.insertEquation(&eq, nil)
+}
+
+func (d *TrackDecoder) pruneOldEquations() {
+	if !d.hasSym || d.highestSym < RxSymbolRingSize-16 {
+		return
+	}
+	cutoff := d.highestSym - (RxSymbolRingSize - 16)
+	for i := range d.eqs {
+		if d.eqs[i].active && d.eqs[i].pivotSym < cutoff {
+			d.eqs[i].active = false
+			d.activeEqCnt--
+		}
+	}
+}
+
+// combineInto computes dst ^= factor * src (where src.pivotSym >= dst.pivotSym or aligned).
+// Returns false if the combined span would exceed MaxEqSpan.
+func combineInto(dst, src *decodeEq, factor byte) bool {
+	if factor == 0 {
+		return true
+	}
+	newStart := min(dst.pivotSym, src.pivotSym)
+	newEnd := max(dst.spanEnd, src.spanEnd)
+	if newEnd-newStart > MaxEqSpan {
+		return false
+	}
+	if newStart < dst.pivotSym {
+		shift := int(dst.pivotSym - newStart)
+		oldSpan := int(dst.spanEnd - dst.pivotSym)
+		copy(dst.coeffs[shift:shift+oldSpan], dst.coeffs[:oldSpan])
+		clear(dst.coeffs[:shift])
+		dst.pivotSym = newStart
+	}
+	srcOff := int(src.pivotSym - dst.pivotSym)
+	srcSpan := int(src.spanEnd - src.pivotSym)
+	if newEnd > dst.spanEnd {
+		clear(dst.coeffs[int(dst.spanEnd-dst.pivotSym):int(newEnd-dst.pivotSym)])
+		dst.spanEnd = newEnd
+	}
+	gfMulAdd(dst.coeffs[srcOff:srcOff+srcSpan], src.coeffs[:srcSpan], factor)
+	if src.payloadLen > dst.payloadLen {
+		clear(dst.payload[dst.payloadLen:src.payloadLen])
+		dst.payloadLen = src.payloadLen
+	}
+	gfMulAdd(dst.payload[:src.payloadLen], src.payload[:src.payloadLen], factor)
+	return true
+}
+
+func (d *TrackDecoder) insertEquation(eq *decodeEq, out []RecoveredSymbol) []RecoveredSymbol {
+	// Fast path: 1 unknown -> immediate solve without touching matrix.
+	if eq.numUnknowns == 1 {
+		eq.normalize()
+		return d.deliverSolved(eq.pivotSym, eq.payload[:eq.payloadLen], out)
+	}
+
+	// Reduce new equation against existing RREF pivots (each active row used at most once).
+	var used uint32
+	for range MaxActiveEquations {
+		reduced := false
+		for i := range d.eqs {
+			if used&(uint32(1)<<i) != 0 {
+				continue
+			}
+			ex := &d.eqs[i]
+			if !ex.active || ex.coeffs[0] == 0 {
+				continue
+			}
+			if c := eq.coeffAt(ex.pivotSym); c != 0 {
+				used |= uint32(1) << i
+				factor := c
+				if ex.coeffs[0] != 1 {
+					factor = gfMul(c, gfInv[ex.coeffs[0]])
+				}
+				if !combineInto(eq, ex, factor) {
+					return out
+				}
+				if !eq.rebasePivot() {
+					return out // linearly dependent
+				}
+				if eq.numUnknowns == 1 {
+					eq.normalize()
+					return d.deliverSolved(eq.pivotSym, eq.payload[:eq.payloadLen], out)
+				}
+				reduced = true
+				break
+			}
+		}
+		if !reduced {
+			break
+		}
+	}
+
+	eq.normalize()
+
+	// Allocate slot (evict oldest pivot if table is full).
+	slotIdx := -1
+	oldestIdx := 0
+	for i := range d.eqs {
+		if !d.eqs[i].active {
+			slotIdx = i
+			break
+		}
+		if d.eqs[i].pivotSym < d.eqs[oldestIdx].pivotSym {
+			oldestIdx = i
+		}
+	}
+	if slotIdx < 0 {
+		slotIdx = oldestIdx
+		d.activeEqCnt--
+	}
+	d.eqs[slotIdx] = *eq
+	d.activeEqCnt++
+	inserted := &d.eqs[slotIdx]
+
+	// Back-substitute inserted pivot into all other active equations (maintaining RREF).
+	type solvedItem struct {
+		symID uint64
+		data  [MaxSymbolSize]byte
+		n     int
+	}
+	var solved []solvedItem
+	var reinsert []decodeEq
+	for i := range d.eqs {
+		if i == slotIdx || !d.eqs[i].active {
+			continue
+		}
+		other := &d.eqs[i]
+		if c := other.coeffAt(inserted.pivotSym); c != 0 {
+			oldPivot := other.pivotSym
+			if !combineInto(other, inserted, c) {
+				continue
+			}
+			if !other.rebasePivot() {
+				d.activeEqCnt--
+				continue
+			}
+			other.normalize()
+			if other.numUnknowns == 1 {
+				var it solvedItem
+				it.symID = other.pivotSym
+				it.n = other.payloadLen
+				copy(it.data[:it.n], other.payload[:it.n])
+				other.active = false
+				d.activeEqCnt--
+				solved = append(solved, it)
+			} else if other.pivotSym != oldPivot {
+				// Pivot shifted: pop and re-insert so colliding pivots reduce cleanly!
+				cp := *other
+				other.active = false
+				d.activeEqCnt--
+				reinsert = append(reinsert, cp)
+			}
+		}
+	}
+	for i := range solved {
+		out = d.deliverSolved(solved[i].symID, solved[i].data[:solved[i].n], out)
+	}
+	for i := range reinsert {
+		out = d.insertEquation(&reinsert[i], out)
+	}
+	return out
+}
+
+func (d *TrackDecoder) deliverSolved(symID uint64, framed []byte, out []RecoveredSymbol) []RecoveredSymbol {
+	if _, exists := d.getKnown(symID); exists {
+		return out
+	}
+	if len(framed) < 3 {
+		return out
+	}
+	origLen := int(binary.BigEndian.Uint16(framed[:2]))
+	if origLen <= 0 || 2+origLen > len(framed) {
+		return out
+	}
+	s := d.storeKnown(symID, framed[:2+origLen], true)
+	d.noteRecovered(symID)
+	pay := make([]byte, origLen)
+	copy(pay, s.data[2:2+origLen])
+	out = append(out, RecoveredSymbol{Track: d.track, SymID: symID, Payload: pay})
+	return d.substituteKnown(symID, s.data[:s.dataLen], out)
+}
+
+func (d *TrackDecoder) substituteKnown(symID uint64, framed []byte, out []RecoveredSymbol) []RecoveredSymbol {
+	type solvedItem struct {
+		symID uint64
+		data  [MaxSymbolSize]byte
+		n     int
+	}
+	var newlySolved []solvedItem
+	var reinsert []decodeEq
+	for i := range d.eqs {
+		eq := &d.eqs[i]
+		if !eq.active {
+			continue
+		}
+		c := eq.coeffAt(symID)
+		if c == 0 {
+			continue
+		}
+		oldPivot := eq.pivotSym
+		off := symID - eq.pivotSym
+		eq.coeffs[off] = 0
+		if len(framed) > eq.payloadLen {
+			clear(eq.payload[eq.payloadLen:len(framed)])
+			eq.payloadLen = len(framed)
+		}
+		gfMulAdd(eq.payload[:len(framed)], framed, c)
+		if !eq.rebasePivot() {
+			d.activeEqCnt--
+			continue
+		}
+		eq.normalize()
+		if eq.numUnknowns == 1 {
+			var it solvedItem
+			it.symID = eq.pivotSym
+			it.n = eq.payloadLen
+			copy(it.data[:it.n], eq.payload[:it.n])
+			eq.active = false
+			d.activeEqCnt--
+			newlySolved = append(newlySolved, it)
+		} else if eq.pivotSym != oldPivot {
+			// Pivot shifted (e.g. due to jittered source arrival): pop and re-insert
+			// through insertEquation so colliding pivots immediately eliminate and cascade!
+			cp := *eq
+			eq.active = false
+			d.activeEqCnt--
+			reinsert = append(reinsert, cp)
+		}
+	}
+	for i := range newlySolved {
+		out = d.deliverSolved(newlySolved[i].symID, newlySolved[i].data[:newlySolved[i].n], out)
+	}
+	for i := range reinsert {
+		out = d.insertEquation(&reinsert[i], out)
+	}
+	return out
+}

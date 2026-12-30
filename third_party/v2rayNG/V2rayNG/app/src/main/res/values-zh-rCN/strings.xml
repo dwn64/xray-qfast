@@ -46,6 +46,7 @@
     <string name="menu_item_import_config_manually_wireguard">添加 [WireGuard]</string>
     <string name="menu_item_import_config_manually_hysteria2">添加 [Hysteria2]</string>
     <string name="menu_item_import_config_manually_qfast">添加 [QFast]</string>
+    <string name="menu_item_import_config_manually_qfastv2">添加 [QFast V2]</string>
     <string name="qfast_lab_psk">连接密码 (PSK)</string>
     <string name="qfast_lab_priority">模式</string>
     <string name="qfast_lab_cipher">加密算法</string>
@@ -63,6 +64,7 @@
     <string name="qfast_lab_fec_small_threshold">小包阈值 (B)</string>
     <string name="qfast_lab_first_pkt_dup">首包双发</string>
     <string name="qfast_lab_mtu">MTU</string>
+    <string name="qfast_lab_max_mtu">最大 MTU</string>
     <string name="qfast_lab_replay_window">防重放时间窗 (s)</string>
     <string name="qfast_lab_keepalive">心跳间隔 (s)</string>
     <string name="qfast_lab_idle_timeout">空闲超时 (s)</string>
@@ -75,6 +77,7 @@
     <string name="qfast_priority_custom">自定义</string>
     <string name="qfast_btn_reset_advanced">恢复默认</string>
     <string name="qfast_err_invalid_fields">QFast 参数无效</string>
+    <string name="qfastv2_err_invalid_fields">QFast V2 参数无效</string>
     <string name="menu_item_import_config_manually_masque">添加 [MASQUE]</string>
     <string name="confirm_delete_visible_profiles">确定要删除当前显示的所有配置吗？</string>
     <string name="confirm_delete_duplicate_profiles">确定要删除当前显示的所有重复配置吗？</string>

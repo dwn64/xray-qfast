@@ -12,6 +12,18 @@ type packetWithPacketNumber struct {
 	*packet
 }
 
+// FECPacketMeta tags a 1-RTT packet with its native QFAST V2 FEC metadata.
+type FECPacketMeta struct {
+	Track        uint8
+	SymID        uint64
+	FirstSym     uint64
+	Count        uint8
+	IsSource     bool
+	IsRepair     bool
+	IsRepairOnly bool
+	Recovered    bool
+}
+
 // A Packet is a packet
 type packet struct {
 	SendTime        monotime.Time
@@ -25,10 +37,11 @@ type packet struct {
 
 	includedInBytesInFlight bool
 	isPathProbePacket       bool
+	fecMeta                 FECPacketMeta
 }
 
 func (p *packet) Outstanding() bool {
-	return !p.IsPathMTUProbePacket && !p.isPathProbePacket && p.IsAckEliciting()
+	return !p.IsPathMTUProbePacket && !p.isPathProbePacket && !p.fecMeta.IsRepairOnly && !p.fecMeta.Recovered && p.IsAckEliciting()
 }
 
 func (p *packet) IsAckEliciting() bool {
@@ -48,6 +61,7 @@ func getPacket() *packet {
 	p.IsPathMTUProbePacket = false
 	p.includedInBytesInFlight = false
 	p.isPathProbePacket = false
+	p.fecMeta = FECPacketMeta{}
 	return p
 }
 

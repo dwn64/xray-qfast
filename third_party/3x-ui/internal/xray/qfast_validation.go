@@ -48,10 +48,11 @@ type qfastTransportConfig struct {
 }
 
 type qfastStreamConfig struct {
-	Network       string                `json:"network"`
-	Method        string                `json:"method"`
-	Security      string                `json:"security"`
-	QFastSettings *qfastTransportConfig `json:"qfastSettings"`
+	Network         string                `json:"network"`
+	Method          string                `json:"method"`
+	Security        string                `json:"security"`
+	QFastSettings   *qfastTransportConfig `json:"qfastSettings"`
+	QFastV2Settings json.RawMessage       `json:"qfastv2Settings"`
 }
 
 func isQFastConfig(raw []byte) bool {
@@ -219,6 +220,9 @@ func validateQFastStream(stream *qfastStreamConfig) error {
 	security := normQFastOpt(stream.Security)
 	if err := checkQFastOpt("security", stream.Security, security, "", "none"); err != nil {
 		return err
+	}
+	if !isEmptyJSONValue(stream.QFastV2Settings) {
+		return common.NewError("qfast: qfastv2Settings is not supported on qfast (V1); use qfastSettings")
 	}
 	if stream.QFastSettings == nil {
 		return nil

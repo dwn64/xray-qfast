@@ -78,7 +78,25 @@ cat > "$TMP/qfast.json" <<'JSON'
 }
 JSON
 "$XRAY" run -test -c "$TMP/qfast.json" >/dev/null || fail "xray qfast config -test failed"
-ok "xray version + qfast run -test"
+cat > "$TMP/qfastv2.json" <<'JSON'
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [{
+    "listen": "127.0.0.1",
+    "port": 49889,
+    "protocol": "qfastv2",
+    "settings": {"psk": "verify-release-secret"},
+    "streamSettings": {
+      "network": "qfastv2",
+      "security": "none",
+      "qfastv2Settings": {"cipher": "aegis-128l"}
+    }
+  }],
+  "outbounds": [{"protocol": "freedom"}]
+}
+JSON
+"$XRAY" run -test -c "$TMP/qfastv2.json" >/dev/null || fail "xray qfastv2 config -test failed"
+ok "xray version + qfast/qfastv2 run -test"
 
 echo "== 4. 3x-ui tarball"
 tar -tzf "$DIST/xray-qfast-3x-ui-linux-amd64.tar.gz" > "$TMP/xui-list.txt"

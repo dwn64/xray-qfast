@@ -34,6 +34,7 @@ import {
   HYSTERIA_NETWORK_OPTION,
   MASQUE_NETWORK_OPTION,
   QFAST_NETWORK_OPTION,
+  QFASTV2_NETWORK_OPTION,
   networkOptionsFor,
   PROTOCOL_OPTIONS,
   SERVER_PROTOCOLS,
@@ -45,6 +46,7 @@ import {
   hysteriaStreamSlice,
   masqueStreamSlice,
   qfastStreamSlice,
+  qfastV2StreamSlice,
   newProtocolValues,
   newStreamSlice,
   newTlsAlpn,
@@ -75,6 +77,7 @@ import {
   KcpForm,
   MasqueForm,
   QFastForm,
+  QFastV2Form,
   MultiplexForm,
   RawForm,
   SockoptForm,
@@ -267,6 +270,16 @@ export default function OutboundFormModal({
     const existing = (methods.getValues('streamSettings') ?? {}) as Record<string, unknown>;
     const slice = qfastStreamSlice();
     if (existing.qfastSettings) slice.qfastSettings = existing.qfastSettings;
+    if (existing.sockopt) slice.sockopt = existing.sockopt;
+    methods.setValue('streamSettings', slice as StreamValue);
+  }, [protocol, network, security, methods]);
+
+  useEffect(() => {
+    if (protocol !== 'qfastv2') return;
+    if (network === 'qfastv2' && security === 'none') return;
+    const existing = (methods.getValues('streamSettings') ?? {}) as Record<string, unknown>;
+    const slice = qfastV2StreamSlice();
+    if (existing.qfastv2Settings) slice.qfastv2Settings = existing.qfastv2Settings;
     if (existing.sockopt) slice.sockopt = existing.sockopt;
     methods.setValue('streamSettings', slice as StreamValue);
   }, [protocol, network, security, methods]);
@@ -636,7 +649,7 @@ export default function OutboundFormModal({
                       {protocol === 'http' && <HttpFields />}
                       {protocol === 'socks' && <SocksFields />}
                       {protocol === 'masque' && <MasqueFields />}
-                      {protocol === 'qfast' && <QFastFields />}
+                      {(protocol === 'qfast' || protocol === 'qfastv2') && <QFastFields />}
 
                       {protocol === 'loopback' && <LoopbackFields />}
                       {protocol === 'blackhole' && <BlackholeFields />}
@@ -678,7 +691,9 @@ export default function OutboundFormModal({
                                     ? [MASQUE_NETWORK_OPTION]
                                     : protocol === 'qfast'
                                       ? [QFAST_NETWORK_OPTION]
-                                      : networkOptionsFor(protocol)
+                                      : protocol === 'qfastv2'
+                                        ? [QFASTV2_NETWORK_OPTION]
+                                        : networkOptionsFor(protocol)
                               }
                             />
                           </Form.Item>
@@ -702,6 +717,8 @@ export default function OutboundFormModal({
                           {network === 'masque' && <MasqueForm />}
 
                           {network === 'qfast' && <QFastForm />}
+
+                          {network === 'qfastv2' && <QFastV2Form />}
                         </>
                       )}
 
@@ -770,7 +787,7 @@ export default function OutboundFormModal({
                           />
                         )}
 
-                      {protocol !== 'openvpn' && protocol !== 'qfast' && (
+                      {protocol !== 'openvpn' && protocol !== 'qfast' && protocol !== 'qfastv2' && (
                         <Controller
                           control={methods.control}
                           name="streamSettings.finalmask"
@@ -807,7 +824,7 @@ export default function OutboundFormModal({
                       <Input.Search
                         aria-label={t('pages.clients.link')}
                         value={linkInput}
-                        placeholder="vmess:// vless:// trojan:// ss:// socks5:// socks5h:// http:// hysteria2:// wireguard:// masque:// qfast://"
+                        placeholder="vmess:// vless:// trojan:// ss:// socks5:// socks5h:// http:// hysteria2:// wireguard:// masque:// qfast:// qfastv2://"
                         enterButton="Import"
                         loading={importing}
                         onChange={(e) => setLinkInput(e.target.value)}

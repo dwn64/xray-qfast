@@ -21,6 +21,7 @@ public class FmtHandler
                 EConfigType.Anytls => AnytlsFmt.ToUri(item),
                 EConfigType.Naive => NaiveFmt.ToUri(item),
                 EConfigType.QFast => QfastFmt.ToUri(item),
+                EConfigType.QFastV2 => QfastV2Fmt.ToUri(item),
                 _ => null,
             };
 
@@ -89,6 +90,10 @@ public class FmtHandler
             else if (str.StartsWith(Global.ProtocolShares[EConfigType.Anytls]))
             {
                 return AnytlsFmt.Resolve(str, out msg);
+            }
+            else if (str.StartsWith(Global.ProtocolShares[EConfigType.QFastV2]))
+            {
+                return QfastV2Fmt.Resolve(str, out msg);
             }
             else if (str.StartsWith(Global.ProtocolShares[EConfigType.QFast]))
             {

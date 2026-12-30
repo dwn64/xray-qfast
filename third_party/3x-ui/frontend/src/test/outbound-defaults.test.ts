@@ -247,6 +247,7 @@ describe('createDefaultOutboundSettings dispatcher', () => {
     'wireguard',
     'hysteria',
     'qfast',
+    'qfastv2',
     'loopback',
   ];
 

@@ -360,6 +360,15 @@ function qfastFromWire(raw: Raw, streamSettings?: Raw): QFastOutboundFormSetting
   };
 }
 
+function qfastV2FromWire(raw: Raw, streamSettings?: Raw): QFastOutboundFormSettings {
+  const qs = asObject(streamSettings?.qfastv2Settings);
+  return {
+    address: asString(raw.address),
+    port: asPort(raw.port, 443),
+    psk: asString(raw.psk) || asString(qs.psk),
+  };
+}
+
 function freedomFromWire(
   raw: Raw,
   domainStrategy: OutboundDomainStrategy | '',
@@ -689,6 +698,12 @@ export function rawOutboundToFormValues(raw: RawOutboundRow): OutboundFormValues
         settings: qfastFromWire(settings, streamSettings as Raw | undefined),
       };
       break;
+    case 'qfastv2':
+      typed = {
+        protocol: 'qfastv2',
+        settings: qfastV2FromWire(settings, streamSettings as Raw | undefined),
+      };
+      break;
     case 'freedom':
       typed = {
         protocol: 'freedom',
@@ -922,6 +937,7 @@ const STREAM_PROTOCOLS = new Set([
   'hysteria',
   'masque',
   'qfast',
+  'qfastv2',
 ]);
 
 // The core dials these through the whole stream too, but they run fine without one. freedom and dns
@@ -1033,6 +1049,7 @@ export function formValuesToWirePayload(values: OutboundFormValues): WireOutboun
       settings = masqueToWire(values.settings);
       break;
     case 'qfast':
+    case 'qfastv2':
       settings = qfastToWire(values.settings);
       break;
     case 'freedom':

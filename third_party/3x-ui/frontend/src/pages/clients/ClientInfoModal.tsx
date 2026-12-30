@@ -51,6 +51,7 @@ const INBOUND_PROTOCOL_COLORS: Record<string, string> = {
   tunnel: 'orange',
   tuic: 'orange',
   qfast: 'cyan',
+  qfastv2: 'cyan',
 };
 
 const INBOUND_CHIP_LIMIT = 1;

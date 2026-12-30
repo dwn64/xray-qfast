@@ -38,7 +38,17 @@ const (
 
 	FrameTypeDatagramNoLength   FrameType = 0x30
 	FrameTypeDatagramWithLength FrameType = 0x31
+
+	// QFAST V2 native 1-RTT extension frames (1-byte varints, gated by supportsQFastV2).
+	FrameTypeFECSrcMeta    FrameType = 0x3c
+	FrameTypeFECRepair     FrameType = 0x3d
+	FrameTypeQFastFeedback FrameType = 0x3e
+	FrameTypeOWDTS         FrameType = 0x3f
 )
+
+func (t FrameType) IsQFastV2FrameType() bool {
+	return t >= FrameTypeFECSrcMeta && t <= FrameTypeOWDTS
+}
 
 func (t FrameType) IsStreamFrameType() bool {
 	return t >= 0x8 && t <= 0xf

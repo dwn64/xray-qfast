@@ -46,6 +46,7 @@
     <string name="menu_item_import_config_manually_wireguard">Add [WireGuard]</string>
     <string name="menu_item_import_config_manually_hysteria2">Add [Hysteria2]</string>
     <string name="menu_item_import_config_manually_qfast">Add [QFast]</string>
+    <string name="menu_item_import_config_manually_qfastv2">Add [QFast V2]</string>
     <string name="qfast_lab_psk">Password (PSK)</string>
     <string name="qfast_lab_priority">Mode</string>
     <string name="qfast_lab_cipher">Cipher</string>
@@ -63,6 +64,7 @@
     <string name="qfast_lab_fec_small_threshold">Small threshold (B)</string>
     <string name="qfast_lab_first_pkt_dup">First packet duplication</string>
     <string name="qfast_lab_mtu">MTU</string>
+    <string name="qfast_lab_max_mtu">Max MTU</string>
     <string name="qfast_lab_replay_window">Replay window (s)</string>
     <string name="qfast_lab_keepalive">Keep-alive (s)</string>
     <string name="qfast_lab_idle_timeout">Idle timeout (s)</string>
@@ -75,6 +77,7 @@
     <string name="qfast_priority_custom">Custom</string>
     <string name="qfast_btn_reset_advanced">Reset defaults</string>
     <string name="qfast_err_invalid_fields">Invalid QFast parameter</string>
+    <string name="qfastv2_err_invalid_fields">Invalid QFast V2 parameter</string>
     <string name="menu_item_import_config_manually_masque">Add [MASQUE]</string>
     <string name="confirm_delete_visible_profiles">Are you sure you want to delete all profiles currently shown?</string>
     <string name="confirm_delete_duplicate_profiles">Are you sure you want to delete all duplicate profiles currently shown?</string>

@@ -58,6 +58,9 @@ export const MASQUE_NETWORK_OPTION = { value: 'masque', label: 'MASQUE' };
 // QFast pairs only with its own 0-RTT QUIC + adaptive FEC transport.
 export const QFAST_NETWORK_OPTION = { value: 'qfast', label: 'QFast' };
 
+// QFAST V2 pairs only with its own 0-RTT QUIC + native In-QUIC FEC transport.
+export const QFASTV2_NETWORK_OPTION = { value: 'qfastv2', label: 'QFAST V2' };
+
 // Protocols whose form schema carries a flat connect target — these all
 // get the shared "server" sub-block (address + port) at the top of the
 // protocol section. Wireguard has an address but no port. DNS/freedom/
@@ -72,4 +75,5 @@ export const SERVER_PROTOCOLS = new Set<string>([
   'hysteria',
   'masque',
   'qfast',
+  'qfastv2',
 ]);

@@ -821,7 +821,7 @@ func (s *XrayService) buildXrayConfig(db *gorm.DB, requireComplete, redactOpenVP
 				if c.Auth != "" {
 					entry["auth"] = c.Auth
 				}
-			case model.MASQUE, model.QFast:
+			case model.MASQUE, model.QFast, model.QFastV2:
 				if c.Password != "" {
 					entry["password"] = c.Password
 				}
@@ -857,7 +857,7 @@ func (s *XrayService) buildXrayConfig(db *gorm.DB, requireComplete, redactOpenVP
 			}
 			settings["peers"] = wgPeers
 			mutated = true
-		case model.QFast:
+		case model.QFast, model.QFastV2:
 			_, hadClients := settings["clients"]
 			psk, _ := settings["psk"].(string)
 			if hadClients || len(dbClients) > 0 || len(finalClients) > 0 || strings.TrimSpace(psk) == "" {
@@ -946,6 +946,22 @@ func (s *XrayService) buildXrayConfig(db *gorm.DB, requireComplete, redactOpenVP
 				if qs, ok := stream["qfastSettings"].(map[string]any); ok {
 					if mtu, ok := qs["mtu"].(float64); ok && mtu == 0 {
 						delete(qs, "mtu")
+					}
+					if fec, ok := qs["fec"].(map[string]any); ok && len(fec) == 0 {
+						delete(qs, "fec")
+					}
+				}
+			}
+			if inbound.Protocol == model.QFastV2 {
+				if _, ok := stream["network"]; !ok || stream["network"] == "" {
+					stream["network"] = "qfastv2"
+				}
+				if _, ok := stream["security"]; !ok || stream["security"] == "" {
+					stream["security"] = "none"
+				}
+				if qs, ok := stream["qfastv2Settings"].(map[string]any); ok {
+					if maxMTU, ok := qs["maxMTU"].(float64); ok && maxMTU == 0 {
+						delete(qs, "maxMTU")
 					}
 					if fec, ok := qs["fec"].(map[string]any); ok && len(fec) == 0 {
 						delete(qs, "fec")

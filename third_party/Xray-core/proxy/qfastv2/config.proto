@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package xray.proxy.qfastv2;
+option csharp_namespace = "Xray.Proxy.Qfastv2";
+option go_package = "github.com/xtls/xray-core/proxy/qfastv2";
+option java_package = "com.xray.proxy.qfastv2";
+option java_multiple_files = true;
+
+import "common/protocol/server_spec.proto";
+import "common/protocol/user.proto";
+
+message Account {
+  string psk = 1;
+}
+
+message ClientConfig {
+  xray.common.protocol.ServerEndpoint server = 1;
+  string psk = 2;
+}
+
+message ServerConfig {
+  string psk = 1;
+  repeated xray.common.protocol.User users = 2;
+  bool has_users = 3;
+}

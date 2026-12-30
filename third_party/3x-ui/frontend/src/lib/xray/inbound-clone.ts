@@ -91,6 +91,10 @@ function withFreshCredentials(protocol: string, settings: JsonRecord): JsonRecor
       return { ...settings, accounts: settings.accounts.map(() => createDefaultProxyAccount()) };
     case Protocols.QFAST:
       return { ...settings, psk: RandomUtil.randomSeq(32) };
+    case Protocols.QFASTV2:
+      return Array.isArray(settings.clients)
+        ? { ...settings, clients: [] }
+        : { ...settings, psk: RandomUtil.randomSeq(32) };
     default:
       return settings;
   }
@@ -119,7 +123,9 @@ function cloneStreamSettings(value: unknown): string {
 export function buildClonePayload(dbInbound: DBInbound, port: number, nodeId: number | null) {
   const baseSettings = coerceInboundJsonField(dbInbound.settings);
   const raw =
-    dbInbound.protocol === Protocols.QFAST ? { ...baseSettings } : { ...baseSettings, clients: [] };
+    dbInbound.protocol === Protocols.QFAST || dbInbound.protocol === Protocols.QFASTV2
+      ? { ...baseSettings }
+      : { ...baseSettings, clients: [] };
   const clonedSettings = JSON.stringify(withFreshCredentials(dbInbound.protocol, raw));
   const streamSettingsString = cloneStreamSettings(dbInbound.streamSettings);
   const sniffingString =

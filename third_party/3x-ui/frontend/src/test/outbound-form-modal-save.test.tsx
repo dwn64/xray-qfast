@@ -245,6 +245,23 @@ describe('OutboundFormModal: switching the protocol', () => {
       },
     });
   });
+
+  it('drops previous transport/TLS/masks/sockopt when switching to qfastv2 and emits only Xray-core defaults', async () => {
+    const save = await openModal(stored);
+    await switchProtocol('vless', 'qfastv2');
+    setInput('Address', 'qf2.example');
+    setInput('Pre-Shared Key (PSK)', 'secret-v2-psk');
+    expect(await save()).toEqual({
+      tag: 't',
+      protocol: 'qfastv2',
+      settings: { address: 'qf2.example', port: 443, psk: 'secret-v2-psk' },
+      streamSettings: {
+        network: 'qfastv2',
+        security: 'none',
+        qfastv2Settings: { cipher: 'aegis-128l', priority: 'zero-retx' },
+      },
+    });
+  });
 });
 
 describe('OutboundFormModal: DNS', () => {

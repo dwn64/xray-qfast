@@ -18,11 +18,15 @@ type FrameParser struct {
 	supportsDatagrams     bool
 	supportsResetStreamAt bool
 	supportsAckFrequency  bool
+	supportsQFastV2       bool
 
 	// To avoid allocating when parsing, keep a single ACK frame struct.
 	// It is used over and over again.
 	ackFrame *AckFrame
 }
+
+// EnableQFastV2 allows parsing QFAST V2 native FEC and telemetry frames on 1-RTT packets.
+func (p *FrameParser) EnableQFastV2() { p.supportsQFastV2 = true }
 
 // NewFrameParser creates a new frame parser.
 func NewFrameParser(supportsDatagrams, supportsResetStreamAt, supportsAckFrequency bool) *FrameParser {
@@ -55,7 +59,8 @@ func (p *FrameParser) ParseType(b []byte, encLevel protocol.EncryptionLevel) (Fr
 		valid := ft.isValidRFC9000() ||
 			(p.supportsDatagrams && ft.IsDatagramFrameType()) ||
 			(p.supportsResetStreamAt && ft == FrameTypeResetStreamAt) ||
-			(p.supportsAckFrequency && (ft == FrameTypeAckFrequency || ft == FrameTypeImmediateAck))
+			(p.supportsAckFrequency && (ft == FrameTypeAckFrequency || ft == FrameTypeImmediateAck)) ||
+			(p.supportsQFastV2 && ft.IsQFastV2FrameType())
 		if !valid {
 			return 0, parsed, &qerr.TransportError{
 				ErrorCode:    qerr.FrameEncodingError,
@@ -165,6 +170,14 @@ func (p *FrameParser) ParseLessCommonFrame(frameType FrameType, data []byte, v p
 		frame, l, err = parseAckFrequencyFrame(data, v)
 	case FrameTypeImmediateAck:
 		frame = &ImmediateAckFrame{}
+	case FrameTypeFECSrcMeta:
+		frame, l, err = parseFECSrcMetaFrame(data, v)
+	case FrameTypeFECRepair:
+		frame, l, err = parseFECRepairFrame(data, v)
+	case FrameTypeQFastFeedback:
+		frame, l, err = parseQFastFeedbackFrame(data, v)
+	case FrameTypeOWDTS:
+		frame, l, err = parseOWDTSFrame(data, v)
 	default:
 		err = errUnknownFrameType
 	}

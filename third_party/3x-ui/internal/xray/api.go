@@ -504,6 +504,9 @@ func ValidateOutboundConfig(outbound []byte) (err error) {
 	if isQFastConfig(outbound) {
 		return ValidateQFastOutboundConfig(outbound)
 	}
+	if isQFastV2Config(outbound) {
+		return ValidateQFastV2OutboundConfig(outbound)
+	}
 	detour := new(conf.OutboundDetourConfig)
 	if err := json.Unmarshal(outbound, detour); err != nil {
 		return err
@@ -542,6 +545,9 @@ func ValidateInboundConfig(inbound []byte, hosted bool) (err error) {
 	}
 	if isQFastConfig(checked) {
 		return ValidateQFastInboundConfig(checked)
+	}
+	if isQFastV2Config(checked) {
+		return ValidateQFastV2InboundConfig(checked)
 	}
 	detour := new(conf.InboundDetourConfig)
 	if err := json.Unmarshal(checked, detour); err != nil {
@@ -1335,6 +1341,17 @@ func buildUserAccount(protocolName string, user map[string]any) (*serial.TypedMe
 		raw = protowire.AppendString(raw, psk)
 		return &serial.TypedMessage{
 			Type:  "xray.proxy.qfast.Account",
+			Value: raw,
+		}, nil
+	case "qfastv2":
+		psk, err := qfastUserPSK(user)
+		if err != nil {
+			return nil, err
+		}
+		raw := protowire.AppendTag(nil, 1, protowire.BytesType)
+		raw = protowire.AppendString(raw, psk)
+		return &serial.TypedMessage{
+			Type:  "xray.proxy.qfastv2.Account",
 			Value: raw,
 		}, nil
 	case "wireguard":

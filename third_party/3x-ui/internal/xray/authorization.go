@@ -46,7 +46,7 @@ func userAuthorizationKey(protocol string, user map[string]any) (authorizationKe
 		if password, err := masqueUserPassword(user); err == nil && password != "" {
 			return credentialKey(protocol, "password", password), true
 		}
-	case "qfast":
+	case "qfast", "qfastv2":
 		if psk, err := qfastUserPSK(user); err == nil && psk != "" {
 			return credentialKey(protocol, "password", psk), true
 		}

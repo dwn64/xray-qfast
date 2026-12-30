@@ -580,7 +580,7 @@ func (s *InboundService) GetInboundOptions(userId int) ([]InboundOption, error) 
 
 func inboundStreamHints(protocol string, streamSettings string, settings string) (string, string) {
 	p := strings.ToLower(protocol)
-	if p == "wireguard" || p == "amneziawg" || p == "hysteria" || p == "qfast" {
+	if p == "wireguard" || p == "amneziawg" || p == "hysteria" || p == "qfast" || p == "qfastv2" {
 		return "udp", ""
 	}
 	var netHint, secHint string
@@ -836,6 +836,7 @@ func (s *InboundService) normalizeStreamSettings(inbound *model.Inbound) {
 		model.Tunnel:      true,
 		model.MASQUE:      true,
 		model.QFast:       true,
+		model.QFastV2:     true,
 	}
 
 	if !protocolsWithStream[inbound.Protocol] {
@@ -850,6 +851,37 @@ func (s *InboundService) normalizeStreamSettings(inbound *model.Inbound) {
 	if inbound.Protocol == model.QFast {
 		inbound.StreamSettings = normalizeQFastStreamSettings(inbound.StreamSettings)
 	}
+	if inbound.Protocol == model.QFastV2 {
+		inbound.StreamSettings = normalizeQFastV2StreamSettings(inbound.StreamSettings)
+	}
+}
+
+func normalizeQFastV2StreamSettings(streamSettings string) string {
+	stream := map[string]any{}
+	if strings.TrimSpace(streamSettings) != "" {
+		if err := json.Unmarshal([]byte(streamSettings), &stream); err != nil {
+			return streamSettings
+		}
+	}
+	if _, ok := stream["network"]; !ok || stream["network"] == "" {
+		stream["network"] = "qfastv2"
+	}
+	if _, ok := stream["security"]; !ok || stream["security"] == "" {
+		stream["security"] = "none"
+	}
+	if qs, ok := stream["qfastv2Settings"].(map[string]any); ok {
+		if maxMTU, ok := qs["maxMTU"].(float64); ok && maxMTU == 0 {
+			delete(qs, "maxMTU")
+		}
+		if fec, ok := qs["fec"].(map[string]any); ok && len(fec) == 0 {
+			delete(qs, "fec")
+		}
+	}
+	out, err := json.MarshalIndent(stream, "", "  ")
+	if err != nil {
+		return streamSettings
+	}
+	return string(out)
 }
 
 func normalizeQFastStreamSettings(streamSettings string) string {
@@ -2354,7 +2386,7 @@ func validateUpdatedInboundClients(protocol model.Protocol, clients, existing []
 	}
 	for _, client := range clients {
 		switch protocol {
-		case model.Hysteria, model.MASQUE, model.TUIC, model.QFast:
+		case model.Hysteria, model.MASQUE, model.TUIC, model.QFast, model.QFastV2:
 			if err := validateClientProtocolCredentials(protocol, client); err != nil {
 				return err
 			}

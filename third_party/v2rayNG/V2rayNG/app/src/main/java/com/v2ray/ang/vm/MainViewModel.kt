@@ -492,7 +492,8 @@ class MainViewModel(
             profile.remarks.matchesPattern(regex, keyword) ||
                     profile.description.orEmpty().matchesPattern(regex, keyword) ||
                     profile.server.orEmpty().matchesPattern(regex, keyword) ||
-                    profile.configType.name.matchesPattern(regex, keyword)
+                    profile.configType.name.matchesPattern(regex, keyword) ||
+                    profile.configType.protocol.matchesPattern(regex, keyword)
         }
     }
 

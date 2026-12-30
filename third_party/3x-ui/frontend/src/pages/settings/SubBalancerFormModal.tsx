@@ -32,6 +32,7 @@ const MULTI_CLIENT_PROTOCOLS = new Set([
   'wireguard',
   'masque',
   'qfast',
+  'qfastv2',
 ]);
 
 const STRATEGY_LABEL_KEYS: Record<SubBalancerStrategy, string> = {

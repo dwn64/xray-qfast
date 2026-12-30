@@ -151,6 +151,7 @@ const NETWORK_SETTINGS_KEY: Record<string, string> = {
   xdrive: 'xdriveSettings',
   masque: 'masqueSettings',
   qfast: 'qfastSettings',
+  qfastv2: 'qfastv2Settings',
 };
 
 function healStreamNetworkKey(stream: Record<string, unknown>): void {
@@ -305,6 +306,7 @@ function clientSchemaForProtocol(protocol: string): z.ZodType | null {
     case 'masque':
       return MasqueClientSchema;
     case 'qfast':
+    case 'qfastv2':
       return QFastClientSchema;
     default:
       return null;

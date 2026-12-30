@@ -21,6 +21,7 @@ export type ProtocolFlags = {
   isTuic?: boolean;
   isTunnel?: boolean;
   isQFast?: boolean;
+  isQFastV2?: boolean;
 };
 
 export interface DBInboundRecord extends ProtocolFlags {

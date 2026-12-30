@@ -111,6 +111,7 @@ class RealPingWorkerService(
         if (!config.configType.isComplexType()
             && config.configType != EConfigType.HYSTERIA2
             && config.configType != EConfigType.QFAST
+            && config.configType != EConfigType.QFASTV2
             && config.configType != EConfigType.WIREGUARD
             && config.alpn?.startsWith("h3") != true
             && config.server.isNotNullEmpty()
@@ -140,6 +141,7 @@ class RealPingWorkerService(
         if (!config.configType.isComplexType()
             && config.configType != EConfigType.HYSTERIA2
             && config.configType != EConfigType.QFAST
+            && config.configType != EConfigType.QFASTV2
             && config.configType != EConfigType.WIREGUARD
             && config.alpn?.split(',')?.all { it.trim().startsWith("h3") } != true
             && config.server.isNotNullEmpty()

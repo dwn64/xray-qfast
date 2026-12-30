@@ -7,6 +7,7 @@ export { default as XhttpForm } from './xhttp';
 export { default as HysteriaForm } from './hysteria';
 export { default as MasqueForm } from './masque';
 export { default as QFastForm } from './qfast';
+export { default as QFastV2Form } from './qfastv2';
 export { default as SockoptForm } from './sockopt';
 export { default as MultiplexForm } from './multiplex';
 export { default as MuxForm } from './mux';

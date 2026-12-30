@@ -157,6 +157,42 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
     public partial int QfastConnWindowMb { get; set; }
 
     [Reactive]
+    public partial string QfastV2Cipher { get; set; }
+
+    [Reactive]
+    public partial string QfastV2Priority { get; set; }
+
+    [Reactive]
+    public partial bool QfastV2BrutalLossComp { get; set; }
+
+    [Reactive]
+    public partial string QfastV2FecMode { get; set; }
+
+    [Reactive]
+    public partial int QfastV2FecMaxOverhead { get; set; }
+
+    [Reactive]
+    public partial int QfastV2MaxMtu { get; set; }
+
+    [Reactive]
+    public partial int QfastV2ReplayWindowSec { get; set; }
+
+    [Reactive]
+    public partial int QfastV2KeepAliveSec { get; set; }
+
+    [Reactive]
+    public partial int QfastV2IdleTimeoutSec { get; set; }
+
+    [Reactive]
+    public partial int QfastV2UdpIdleTimeoutSec { get; set; }
+
+    [Reactive]
+    public partial int QfastV2StreamWindowMb { get; set; }
+
+    [Reactive]
+    public partial int QfastV2ConnWindowMb { get; set; }
+
+    [Reactive]
     public partial string WarpPublicKey { get; set; }
 
     [Reactive]
@@ -538,9 +574,25 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
         QfastUdpIdleTimeoutSec = QfastFmt.NormalizePositiveRange(protocolExtra.QfastUdpIdleTimeoutSec, QfastFmt.DefaultUdpIdleTimeoutSec, 5, 3600);
         QfastStreamWindowMb = QfastFmt.NormalizeOptionalRange(protocolExtra.QfastStreamWindowMb, 8, 256);
         QfastConnWindowMb = QfastFmt.NormalizeConnWindowMb(protocolExtra.QfastConnWindowMb, QfastStreamWindowMb);
+        QfastV2Cipher = QfastV2Fmt.NormalizeCipher(protocolExtra.QfastV2Cipher);
+        QfastV2Priority = QfastV2Fmt.NormalizePriority(protocolExtra.QfastV2Priority);
+        QfastV2BrutalLossComp = protocolExtra.QfastV2BrutalLossComp == true;
+        QfastV2FecMode = QfastV2Fmt.NormalizeFecMode(protocolExtra.QfastV2FecMode);
+        QfastV2FecMaxOverhead = Math.Clamp(protocolExtra.QfastV2FecMaxOverhead ?? QfastV2Fmt.DefaultFecMaxOverhead, 0, 100);
+        QfastV2MaxMtu = QfastV2Fmt.NormalizeMaxMtu(protocolExtra.QfastV2MaxMtu);
+        QfastV2ReplayWindowSec = Math.Max(0, protocolExtra.QfastV2ReplayWindowSec ?? QfastV2Fmt.DefaultReplayWindowSec);
+        QfastV2KeepAliveSec = Math.Max(0, protocolExtra.QfastV2KeepAliveSec ?? QfastV2Fmt.DefaultKeepAliveSec);
+        QfastV2IdleTimeoutSec = QfastV2Fmt.NormalizePositiveRange(protocolExtra.QfastV2IdleTimeoutSec, QfastV2Fmt.DefaultIdleTimeoutSec, 5, 3600);
+        QfastV2UdpIdleTimeoutSec = QfastV2Fmt.NormalizePositiveRange(protocolExtra.QfastV2UdpIdleTimeoutSec, QfastV2Fmt.DefaultUdpIdleTimeoutSec, 5, 3600);
+        QfastV2StreamWindowMb = QfastV2Fmt.NormalizeOptionalRange(protocolExtra.QfastV2StreamWindowMb, 8, 256);
+        QfastV2ConnWindowMb = QfastV2Fmt.NormalizeConnWindowMb(protocolExtra.QfastV2ConnWindowMb, QfastV2StreamWindowMb);
         if (SelectedSource?.ConfigType == EConfigType.QFast)
         {
             CongestionControl = QfastFmt.NormalizeCongestion(CongestionControl);
+        }
+        else if (SelectedSource?.ConfigType == EConfigType.QFastV2)
+        {
+            CongestionControl = QfastV2Fmt.NormalizeCongestion(CongestionControl);
         }
         WarpPublicKey = protocolExtra.WarpPublicKey ?? string.Empty;
         WarpPrivateKey = protocolExtra.WarpPrivateKey ?? string.Empty;
@@ -643,7 +695,7 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
         }
         if (SelectedSource.ConfigType is not EConfigType.SOCKS and not EConfigType.HTTP and not EConfigType.MASQUE)
         {
-            var emptyPassword = SelectedSource.ConfigType == EConfigType.QFast
+            var emptyPassword = SelectedSource.ConfigType is EConfigType.QFast or EConfigType.QFastV2
                 ? string.IsNullOrEmpty(SelectedSource.Password)
                 : SelectedSource.Password.IsNullOrEmpty();
             if (emptyPassword)
@@ -714,6 +766,47 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
                 return FailSave($"连接接收窗口需在 {Math.Max(20, effSwin)}–512 MiB 之间（0=自动，且不小于单流窗口）");
             }
         }
+        else if (SelectedSource.ConfigType == EConfigType.QFastV2)
+        {
+            if (SelectedSource.Port is <= 0 or > 65535)
+            {
+                return FailSave("QFast V2 端口需在 1–65535 之间");
+            }
+            if ((UpMbps ?? 0) < 0 || (UpMbps ?? 0) > 100000 || (DownMbps ?? 0) < 0 || (DownMbps ?? 0) > 100000)
+            {
+                return FailSave("QFast V2 上下行速率预算需在 0–100000 Mbps 之间");
+            }
+            var normFecMode = QfastV2Fmt.NormalizeFecMode(QfastV2FecMode);
+            if (normFecMode == "auto" && QfastV2FecMaxOverhead is < 0 or > 100)
+            {
+                return FailSave("FEC 最大冗余上限需在 0–100% 之间（0=按模式自动）");
+            }
+            if (QfastV2MaxMtu != 0 && QfastV2MaxMtu is < QfastV2Fmt.MinMaxMtu or > QfastV2Fmt.MaxMaxMtu)
+            {
+                return FailSave($"最大 QUIC 载荷 MTU (maxMTU) 需在 {QfastV2Fmt.MinMaxMtu}–{QfastV2Fmt.MaxMaxMtu} 之间（0=默认 {QfastV2Fmt.DefaultMaxMtuValue}）");
+            }
+            if (QfastV2KeepAliveSec < 0 || QfastV2ReplayWindowSec < 0)
+            {
+                return FailSave("心跳间隔与防重放窗口不能为负数");
+            }
+            if (QfastV2IdleTimeoutSec != 0 && QfastV2IdleTimeoutSec is < 5 or > 3600)
+            {
+                return FailSave("连接空闲超时需在 5–3600 秒之间（0=默认 30）");
+            }
+            if (QfastV2UdpIdleTimeoutSec != 0 && QfastV2UdpIdleTimeoutSec is < 5 or > 3600)
+            {
+                return FailSave("UDP 空闲超时需在 5–3600 秒之间（0=默认 60）");
+            }
+            if (QfastV2StreamWindowMb != 0 && QfastV2StreamWindowMb is < 8 or > 256)
+            {
+                return FailSave("单流接收窗口需在 8–256 MiB 之间（0=动态 BDP 自动 8→64 MiB）");
+            }
+            var effSwin = QfastV2StreamWindowMb >= 8 ? QfastV2StreamWindowMb : 0;
+            if (QfastV2ConnWindowMb != 0 && (QfastV2ConnWindowMb is < 20 or > 512 || (effSwin > 0 && QfastV2ConnWindowMb < effSwin)))
+            {
+                return FailSave($"连接接收窗口需在 {Math.Max(20, effSwin)}–512 MiB 之间（0=自动，且不小于单流窗口）");
+            }
+        }
         HyRealm? realm = null;
         if (!Hy2RealmUrl.IsNullOrEmpty())
         {
@@ -732,11 +825,22 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
         SelectedSource.AllowInsecure = AllowInsecure ? Global.StringTrue : Global.StringFalse;
         SelectedSource.Cert = Cert.IsNullOrEmpty() ? string.Empty : Cert;
         SelectedSource.CertSha = CertSha.IsNullOrEmpty() ? string.Empty : CertSha;
-        if (!Global.Networks.Contains(Network))
+        if (SelectedSource.ConfigType == EConfigType.QFast)
         {
-            Network = Global.DefaultNetwork;
+            SelectedSource.Network = "qfast";
         }
-        SelectedSource.Network = Network;
+        else if (SelectedSource.ConfigType == EConfigType.QFastV2)
+        {
+            SelectedSource.Network = QfastV2Fmt.ProtocolName;
+        }
+        else
+        {
+            if (!Global.Networks.Contains(Network))
+            {
+                Network = Global.DefaultNetwork;
+            }
+            SelectedSource.Network = Network;
+        }
 
         SelectedSource.SetProtocolExtra(SelectedSource.GetProtocolExtra() with
         {
@@ -758,9 +862,12 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
             WgMtu = WgMtu >= 576 ? WgMtu : null,
             WgDns = WgDns.NullIfEmpty(),
             Uot = Uot ? true : null,
-            CongestionControl = SelectedSource.ConfigType == EConfigType.QFast
-                ? QfastFmt.NormalizeCongestion(CongestionControl)
-                : CongestionControl.NullIfEmpty(),
+            CongestionControl = SelectedSource.ConfigType switch
+            {
+                EConfigType.QFast => QfastFmt.NormalizeCongestion(CongestionControl),
+                EConfigType.QFastV2 => QfastV2Fmt.NormalizeCongestion(CongestionControl),
+                _ => CongestionControl.NullIfEmpty(),
+            },
             InsecureConcurrency = InsecureConcurrency > 0 ? InsecureConcurrency : null,
             NaiveQuic = NaiveQuic ? true : null,
             Hy2RealmUrl = realm?.ToUri().NullIfEmpty(),
@@ -786,6 +893,18 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
             QfastUdpIdleTimeoutSec = SelectedSource.ConfigType == EConfigType.QFast ? QfastUdpIdleTimeoutSec : null,
             QfastStreamWindowMb = SelectedSource.ConfigType == EConfigType.QFast ? QfastStreamWindowMb : null,
             QfastConnWindowMb = SelectedSource.ConfigType == EConfigType.QFast ? QfastConnWindowMb : null,
+            QfastV2Cipher = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2Fmt.NormalizeCipher(QfastV2Cipher) : null,
+            QfastV2Priority = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2Fmt.NormalizePriority(QfastV2Priority) : null,
+            QfastV2BrutalLossComp = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2BrutalLossComp : null,
+            QfastV2FecMode = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2Fmt.NormalizeFecMode(QfastV2FecMode) : null,
+            QfastV2FecMaxOverhead = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2FecMaxOverhead : null,
+            QfastV2MaxMtu = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2MaxMtu : null,
+            QfastV2ReplayWindowSec = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2ReplayWindowSec : null,
+            QfastV2KeepAliveSec = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2KeepAliveSec : null,
+            QfastV2IdleTimeoutSec = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2IdleTimeoutSec : null,
+            QfastV2UdpIdleTimeoutSec = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2UdpIdleTimeoutSec : null,
+            QfastV2StreamWindowMb = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2StreamWindowMb : null,
+            QfastV2ConnWindowMb = SelectedSource.ConfigType == EConfigType.QFastV2 ? QfastV2ConnWindowMb : null,
             WarpPublicKey = WarpPublicKey.NullIfEmpty(),
             WarpPrivateKey = WarpPrivateKey.NullIfEmpty(),
             WarpAddress = WarpAddress.NullIfEmpty(),

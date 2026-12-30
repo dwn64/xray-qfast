@@ -57,7 +57,7 @@ jobs:
       - name: Build and test Xray (4 platforms)
         run: bash scripts/build-xray.sh
 
-      - name: Smoke test qfast config
+      - name: Smoke test qfast and qfastv2 configs
         run: |
           cat > /tmp/qfast-ci.json <<'JSON'
           {
@@ -77,6 +77,24 @@ jobs:
           }
           JSON
           ./dist/xray-qfast-linux-amd64 run -test -c /tmp/qfast-ci.json
+          cat > /tmp/qfastv2-ci.json <<'JSON'
+          {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+              "listen": "127.0.0.1",
+              "port": 49889,
+              "protocol": "qfastv2",
+              "settings": {"psk": "ci-smoke-psk"},
+              "streamSettings": {
+                "network": "qfastv2",
+                "security": "none",
+                "qfastv2Settings": {"cipher": "aegis-128l"}
+              }
+            }],
+            "outbounds": [{"protocol": "freedom"}]
+          }
+          JSON
+          ./dist/xray-qfast-linux-amd64 run -test -c /tmp/qfastv2-ci.json
 
       - name: Upload Xray CI artifacts
         uses: actions/upload-artifact@v7.0.2

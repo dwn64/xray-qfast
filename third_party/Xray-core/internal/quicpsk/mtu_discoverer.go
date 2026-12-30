@@ -18,14 +18,15 @@ type mtuDiscoverer interface {
 	CurrentSize() protocol.ByteCount
 	GetPing(now monotime.Time) (ping ackhandler.Frame, datagramSize protocol.ByteCount)
 	Reset(now monotime.Time, start, max protocol.ByteCount)
+	SetMax(max protocol.ByteCount)
 }
 
 const (
 	// At some point, we have to stop searching for a higher MTU.
 	// We're happy to send a packet that's 10 bytes smaller than the actual MTU.
 	maxMTUDiff protocol.ByteCount = 20
-	// send a probe packet every mtuProbeDelay RTTs
-	mtuProbeDelay = 5
+	// send a probe packet every mtuProbeDelay RTTs (fast 2-RTT spacing for QFAST V2 PMTUD)
+	mtuProbeDelay = 2
 	// Once maxLostMTUProbes MTU probe packets larger than a certain size are lost,
 	// MTU discovery won't probe for larger MTUs than this size.
 	// The algorithm used here is resilient to packet loss of (maxLostMTUProbes - 1) packets.
@@ -186,6 +187,26 @@ func (f *mtuFinder) Reset(now monotime.Time, start, max protocol.ByteCount) {
 	f.lastProbeWasLost = false
 	f.inFlight = protocol.InvalidByteCount
 	f.init(start, max)
+}
+
+func (f *mtuFinder) SetMax(capSz protocol.ByteCount) {
+	if capSz < protocol.MinInitialPacketSize {
+		return
+	}
+	if f.min > capSz {
+		f.min = capSz
+	}
+	if f.inFlight != protocol.InvalidByteCount && f.inFlight > capSz {
+		f.generation++
+		f.inFlight = protocol.InvalidByteCount
+		f.lastProbeWasLost = false
+	}
+	if f.max() > capSz {
+		f.lost[0] = capSz
+		for i := 1; i < len(f.lost); i++ {
+			f.lost[i] = protocol.InvalidByteCount
+		}
+	}
 }
 
 type mtuFinderAckHandler struct {

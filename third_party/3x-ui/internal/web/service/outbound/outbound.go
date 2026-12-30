@@ -221,7 +221,7 @@ func probeTCPEndpoint(endpoint string, timeout time.Duration) TestEndpointResult
 // dial neither proves reachability nor measures latency. Such outbounds
 // must go through the real xray handshake probe instead.
 func outboundTransportIsUDP(ob map[string]any) bool {
-	if protocol, _ := ob["protocol"].(string); equalsAnyFold(protocol, "hysteria", "wireguard", "amneziawg", "qfast") {
+	if protocol, _ := ob["protocol"].(string); equalsAnyFold(protocol, "hysteria", "wireguard", "amneziawg", "qfast", "qfastv2") {
 		return true
 	}
 	if protocol, _ := ob["protocol"].(string); equalsAnyFold(protocol, "masque") {
@@ -229,7 +229,7 @@ func outboundTransportIsUDP(ob map[string]any) bool {
 	}
 	if stream, ok := ob["streamSettings"].(map[string]any); ok {
 		// The core resolves "kcp" and "mkcp" to the same mKCP transport.
-		if n, _ := stream["network"].(string); equalsAnyFold(n, "hysteria", "kcp", "mkcp", "quic", "qfast") {
+		if n, _ := stream["network"].(string); equalsAnyFold(n, "hysteria", "kcp", "mkcp", "quic", "qfast", "qfastv2") {
 			return true
 		}
 	}
@@ -278,7 +278,7 @@ func extractOutboundEndpoints(ob map[string]any) []string {
 		}
 	}
 	switch protocol {
-	case "vmess", "vless", "trojan", "shadowsocks", "http", "socks", "hysteria", "masque", "qfast":
+	case "vmess", "vless", "trojan", "shadowsocks", "http", "socks", "hysteria", "masque", "qfast", "qfastv2":
 		addServer(settings["address"], settings["port"])
 	case "wireguard":
 		if peers, ok := settings["peers"].([]any); ok {

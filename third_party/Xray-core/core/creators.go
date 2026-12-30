@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/proxy/loopback"
 	"github.com/xtls/xray-core/proxy/masque"
 	"github.com/xtls/xray-core/proxy/qfast"
+	"github.com/xtls/xray-core/proxy/qfastv2"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	"github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/socks"
@@ -52,6 +53,7 @@ var ProxyInbounds = map[string]ProxyInboundCreator{
 	serial.GetMessageType((*hysteria.ServerConfig)(nil)):                  inboundCreator(hysteria.NewServer),
 	serial.GetMessageType((*masque.ServerConfig)(nil)):                    inboundCreator(masque.NewServer),
 	serial.GetMessageType((*qfast.ServerConfig)(nil)):                     inboundCreator(qfast.NewServer),
+	serial.GetMessageType((*qfastv2.ServerConfig)(nil)):                   inboundCreator(qfastv2.NewServer),
 	serial.GetMessageType((*shadowsocks.ServerConfig)(nil)):               inboundCreator(shadowsocks.NewServer),
 	serial.GetMessageType((*shadowsocks_2022.ServerConfig)(nil)):          inboundCreator(shadowsocks_2022.NewServer),
 	serial.GetMessageType((*shadowsocks_2022.MultiUserServerConfig)(nil)): inboundCreator(shadowsocks_2022.NewMultiServer),
@@ -78,6 +80,7 @@ var ProxyOutbounds = map[string]ProxyOutboundCreator{
 	serial.GetMessageType((*loopback.Config)(nil)):               outboundCreator(loopback.New),
 	serial.GetMessageType((*masque.ClientConfig)(nil)):           outboundCreator(masque.NewClient),
 	serial.GetMessageType((*qfast.ClientConfig)(nil)):            outboundCreator(qfast.NewClient),
+	serial.GetMessageType((*qfastv2.ClientConfig)(nil)):          outboundCreator(qfastv2.NewClient),
 	serial.GetMessageType((*shadowsocks.ClientConfig)(nil)):      outboundCreator(shadowsocks.NewClient),
 	serial.GetMessageType((*shadowsocks_2022.ClientConfig)(nil)): outboundCreator(shadowsocks_2022.NewClient),
 	serial.GetMessageType((*socks.ClientConfig)(nil)):            outboundCreator(socks.NewClient),

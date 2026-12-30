@@ -16,6 +16,7 @@ import (
 
 	"github.com/xtls/xray-core/internal/quicpsk/congestion"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/ackhandler"
+	"github.com/xtls/xray-core/internal/quicpsk/internal/fec"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/handshake"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/monotime"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/protocol"
@@ -166,6 +167,7 @@ type Conn struct {
 	mtuDiscoverer mtuDiscoverer // initialized when the transport parameters are received
 
 	maxPayloadSizeEstimate atomic.Uint32
+	qfastMaxMTUCap         atomic.Uint32
 
 	initialStream       *initialCryptoStream
 	handshakeStream     *cryptoStream
@@ -195,6 +197,7 @@ type Conn struct {
 	handshakeConfirmed  bool
 	pskMode             bool
 	pskIdentity         string
+	qfastFEC            *qfastFECEngine
 	onRemoteAddrChanged atomic.Pointer[func(oldAddr, newAddr net.Addr)]
 
 	receivedRetry       bool
@@ -719,6 +722,9 @@ runLoop:
 				break runLoop
 			}
 		}
+		if c.qfastFEC != nil {
+			c.qfastFEC.CheckTailRepairs(now.ToTime())
+		}
 
 		if keepAliveTime := c.nextKeepAliveTime(); !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
 			// send a PING frame since there is no activity in the connection
@@ -986,6 +992,11 @@ func (c *Conn) maybeResetTimer() {
 
 	if !c.pacingDeadline.IsZero() && c.pacingDeadline.Before(deadline) {
 		deadline = c.pacingDeadline
+	}
+	if c.qfastFEC != nil {
+		if t, ok := c.qfastFEC.NextTailDue(); ok && t.Before(deadline) {
+			deadline = t
+		}
 	}
 	c.timer.Reset(monotime.Until(deadline))
 }
@@ -1895,6 +1906,7 @@ func (c *Conn) handleFrames(
 	handshakeWasComplete := c.handshakeComplete
 	var handleErr error
 	var skipHandling bool
+	var fecRecovered []fec.RecoveredSymbol
 
 	for len(data) > 0 {
 		frameType, l, err := c.frameParser.ParseType(data, encLevel)
@@ -1913,6 +1925,70 @@ func (c *Conn) handleFrames(
 		}
 		if !wire.IsProbingFrameType(frameType) {
 			isNonProbing = true
+		}
+
+		// Fast path for QFAST V2 native FEC/telemetry frames.
+		if frameType == wire.FrameTypeFECSrcMeta {
+			f, l, err := c.frameParser.ParseLessCommonFrame(frameType, data, c.version)
+			if err != nil {
+				return false, false, nil, err
+			}
+			data = data[l:]
+			if !skipHandling && c.qfastFEC != nil {
+				meta := f.(*wire.FECSrcMetaFrame)
+				dup, recs := c.qfastFEC.OnSourceReceived(meta.Track, meta.SymID, data)
+				if len(recs) > 0 {
+					fecRecovered = append(fecRecovered, recs...)
+				}
+				if dup {
+					// Already delivered via FEC recovery: skip duplicate inner frames cleanly.
+					break
+				}
+			}
+			continue
+		}
+		if frameType == wire.FrameTypeFECRepair {
+			f, l, err := c.frameParser.ParseLessCommonFrame(frameType, data, c.version)
+			if err != nil {
+				return false, false, nil, err
+			}
+			data = data[l:]
+			if !skipHandling && c.qfastFEC != nil {
+				rep := f.(*wire.FECRepairFrame)
+				if recs := c.qfastFEC.OnRepairReceived(rep.Track, rep.FirstSym, rep.Count, rep.Seed, rep.Data); len(recs) > 0 {
+					fecRecovered = append(fecRecovered, recs...)
+				}
+			}
+			continue
+		}
+		if frameType == wire.FrameTypeQFastFeedback {
+			f, l, err := c.frameParser.ParseLessCommonFrame(frameType, data, c.version)
+			if err != nil {
+				return false, false, nil, err
+			}
+			data = data[l:]
+			if !skipHandling && c.qfastFEC != nil {
+				fb := f.(*wire.QFastFeedbackFrame)
+				c.qfastFEC.OnPeerFeedback(fb)
+				if fb.StreamRecValid {
+					c.sentPacketHandler.OnFECRecovered(fec.TrackStream, fb.StreamRecBase, fb.StreamRecMask, rcvTime)
+				}
+				if fb.DgramRecValid {
+					c.sentPacketHandler.OnFECRecovered(fec.TrackDatagram, fb.DgramRecBase, fb.DgramRecMask, rcvTime)
+				}
+			}
+			continue
+		}
+		if frameType == wire.FrameTypeOWDTS {
+			f, l, err := c.frameParser.ParseLessCommonFrame(frameType, data, c.version)
+			if err != nil {
+				return false, false, nil, err
+			}
+			data = data[l:]
+			if !skipHandling && c.qfastFEC != nil {
+				c.qfastFEC.OnOWDTimestamp(f.(*wire.OWDTSFrame).SendMonoUs, rcvTime.ToTime())
+			}
+			continue
 		}
 
 		// We're inlining common cases, to avoid using interfaces
@@ -1999,6 +2075,16 @@ func (c *Conn) handleFrames(
 		if handleErr != nil {
 			return false, false, nil, handleErr
 		}
+	}
+
+	// Dispatch any source packets reconstructed by native sliding-window FEC in this packet.
+	if len(fecRecovered) > 0 {
+		for _, rec := range fecRecovered {
+			if _, _, _, rerr := c.handleFrames(rec.Payload, destConnID, protocol.Encryption1RTT, nil, rcvTime); rerr != nil {
+				return false, false, nil, rerr
+			}
+		}
+		c.receivedPacketHandler.ForceQueueAck()
 	}
 
 	// Handle completion of the handshake after processing all the frames.
@@ -2560,6 +2646,9 @@ func (c *Conn) applyTransportParameters() {
 	if params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < maxPacketSize {
 		maxPacketSize = params.MaxUDPPayloadSize
 	}
+	if c.config.MaxPacketSize > 0 && protocol.ByteCount(c.config.MaxPacketSize) < maxPacketSize {
+		maxPacketSize = max(protocol.ByteCount(c.config.InitialPacketSize), protocol.ByteCount(c.config.MaxPacketSize))
+	}
 	c.mtuDiscoverer = newMTUDiscoverer(
 		c.rttStats,
 		protocol.ByteCount(c.config.InitialPacketSize),
@@ -2632,6 +2721,11 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 	// Can't use GSO, since we need to send a single packet that's larger than our current maximum size.
 	// Performance-wise, this doesn't matter, since we only send a very small (<10) number of
 	// MTU probe packets per connection.
+	if c.mtuDiscoverer != nil {
+		if capSz := protocol.ByteCount(c.qfastMaxMTUCap.Load()); capSz >= protocol.MinInitialPacketSize {
+			c.mtuDiscoverer.SetMax(capSz)
+		}
+	}
 	if c.handshakeConfirmed && c.mtuDiscoverer != nil && c.mtuDiscoverer.ShouldSendProbe(now) {
 		ping, size := c.mtuDiscoverer.GetPing(now)
 		p, buf, err := c.packer.PackMTUProbePacket(ping, size, c.version)
@@ -2686,6 +2780,9 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
 			if err == errNothingToPack {
 				buf.Release()
+				if c.qfastFEC != nil {
+					c.qfastFEC.OnQueueDrained(now.ToTime())
+				}
 				return nil
 			}
 			return err
@@ -2726,6 +2823,9 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		if err != nil {
 			if err != errNothingToPack {
 				return err
+			}
+			if c.qfastFEC != nil {
+				c.qfastFEC.OnQueueDrained(now.ToTime())
 			}
 			if buf.Len() == 0 {
 				buf.Release()
@@ -2903,6 +3003,9 @@ func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol
 		p.IsPathMTUProbePacket,
 		false,
 	)
+	if p.FECMeta.IsSource || p.FECMeta.IsRepair {
+		c.sentPacketHandler.TagPacketFEC(p.PacketNumber, p.FECMeta)
+	}
 	c.connIDManager.SentPacket()
 }
 
@@ -3001,7 +3104,24 @@ func (c *Conn) maxPacketSize() protocol.ByteCount {
 		// * If it did, we will have processed the transport parameters and initialized the MTU discoverer.
 		return protocol.MinInitialPacketSize
 	}
-	return c.mtuDiscoverer.CurrentSize()
+	cur := c.mtuDiscoverer.CurrentSize()
+	if capSz := protocol.ByteCount(c.qfastMaxMTUCap.Load()); capSz >= protocol.MinInitialPacketSize && cur > capSz {
+		return capSz
+	}
+	return cur
+}
+
+// SetQFastMaxMTUCap dynamically constrains DPLPMTUD's upper probe bound for this connection
+// (used by QFAST V2 servers to honor a peer's TLV 0x07 MaxMTU cap without disconnecting).
+func (c *Conn) SetQFastMaxMTUCap(maxMTU uint16) {
+	if maxMTU < uint16(protocol.MinInitialPacketSize) {
+		return
+	}
+	if maxMTU > uint16(protocol.MaxPacketBufferSize) {
+		maxMTU = uint16(protocol.MaxPacketBufferSize)
+	}
+	c.qfastMaxMTUCap.Store(uint32(maxMTU))
+	c.scheduleSending()
 }
 
 // AcceptStream returns the next stream opened by the peer, blocking until one is available.
@@ -3155,11 +3275,55 @@ func (c *Conn) MaxDatagramPayloadSize() int {
 		return 0
 	}
 	f := wire.DatagramFrame{DataLenPresent: true}
+	est := protocol.ByteCount(c.maxPayloadSizeEstimate.Load())
+	if c.qfastFEC != nil && est > 24 {
+		// Reserve room for FEC_SRC_META + OWD_TS + FECRepairFrame header so every max-size
+		// DATAGRAM symbol fits cleanly inside a single FECRepairFrame.
+		est -= 24
+	}
 	maxDataLen := min(
 		f.MaxDataLen(c.peerMaxDatagramFrameSize(), c.version),
-		protocol.ByteCount(c.maxPayloadSizeEstimate.Load()),
+		est,
 	)
 	return int(maxDataLen)
+}
+
+// ConfigureQFastFEC updates native In-QUIC FEC settings dynamically (e.g. after reading TLV v2 control stream).
+func (c *Conn) ConfigureQFastFEC(cfg QFastFECConfig) {
+	if c.qfastFEC != nil {
+		c.qfastFEC.Configure(cfg)
+	}
+}
+
+// SetQFastCCHooks couples BBRv3-QFast CC with native In-QUIC FEC and OWD telemetry.
+func (c *Conn) SetQFastCCHooks(
+	inCongTailDrop func() bool,
+	inFastProbe func() bool,
+	onOWDFeedback func(owdDeltaMs uint32),
+) {
+	if c.qfastFEC != nil {
+		c.qfastFEC.SetCCHooks(inCongTailDrop, inFastProbe, onOWDFeedback)
+	}
+}
+
+// SetQFastSafeRateHooks exchanges calibrated ProbeBW safe bandwidth hints for Careful Resume caching.
+func (c *Conn) SetQFastSafeRateHooks(getSafeRate func() uint64, onPeerSafeRate func(safeBps uint64)) {
+	if c.qfastFEC != nil {
+		c.qfastFEC.SetSafeRateHooks(getSafeRate, onPeerSafeRate)
+	}
+}
+
+// QFastFECStats returns live native In-QUIC FEC counters and telemetry.
+func (c *Conn) QFastFECStats() QFastFECStats {
+	if c.qfastFEC != nil {
+		return c.qfastFEC.Stats()
+	}
+	return QFastFECStats{}
+}
+
+// PathMTU returns the current active QUIC max packet size discovered by DPLPMTUD.
+func (c *Conn) PathMTU() uint16 {
+	return uint16(c.maxPacketSize())
 }
 
 // TrySendDatagram enqueues p if datagram queue space is immediately available.
@@ -3169,11 +3333,7 @@ func (c *Conn) TrySendDatagram(p []byte) (bool, error) {
 	if !c.supportsDatagrams() {
 		return false, errors.New("datagram support disabled")
 	}
-	df := wire.DatagramFrame{DataLenPresent: true}
-	maxDataLen := min(
-		df.MaxDataLen(c.peerMaxDatagramFrameSize(), c.version),
-		protocol.ByteCount(c.maxPayloadSizeEstimate.Load()),
-	)
+	maxDataLen := protocol.ByteCount(c.MaxDatagramPayloadSize())
 	if protocol.ByteCount(len(p)) > maxDataLen {
 		return false, &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
 	}
@@ -3207,14 +3367,9 @@ func (c *Conn) SendDatagramContext(ctx context.Context, p []byte) error {
 		}
 	}
 
-	df := wire.DatagramFrame{DataLenPresent: true}
-	maxDatagramFrameSize := c.peerMaxDatagramFrameSize()
 	// The payload size estimate is conservative.
 	// Under many circumstances we could send a few more bytes.
-	maxDataLen := min(
-		df.MaxDataLen(maxDatagramFrameSize, c.version),
-		protocol.ByteCount(c.maxPayloadSizeEstimate.Load()),
-	)
+	maxDataLen := protocol.ByteCount(c.MaxDatagramPayloadSize())
 	if protocol.ByteCount(len(p)) > maxDataLen {
 		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
 	}

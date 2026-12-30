@@ -37,6 +37,7 @@ var (
 		"hysteria":    {"hysteria", "hysteriaSettings", []string{"hysteriaSettings"}},
 		"masque":      {"masque", "masqueSettings", []string{"masqueSettings"}},
 		"qfast":       {"qfast", "qfastSettings", []string{"qfastSettings"}},
+		"qfastv2":     {"qfastv2", "qfastv2Settings", []string{"qfastv2Settings"}},
 		"xdrive":      {"xdrive", "xdriveSettings", []string{"xdriveSettings"}},
 	}
 )

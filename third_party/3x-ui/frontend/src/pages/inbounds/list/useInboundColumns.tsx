@@ -372,7 +372,8 @@ export function useInboundColumns({
             record.isAmneziawg ||
             record.isHysteria ||
             record.isTuic ||
-            record.isQFast
+            record.isQFast ||
+            record.isQFastV2
           ) {
             tags.push(
               <Tag key="n" color="green">

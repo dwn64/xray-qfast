@@ -16,6 +16,7 @@ const LINK_PROTOCOLS: ReadonlySet<string> = new Set([
   Protocols.TUIC,
   Protocols.MASQUE,
   Protocols.QFAST,
+  Protocols.QFASTV2,
 ]);
 
 export function hasShareLink(protocol: string): boolean {
@@ -145,6 +146,10 @@ export function buildInboundInfo(dbInbound: DBInboundLike): InboundInfo {
       qfastSettings:
         stream.qfastSettings && typeof stream.qfastSettings === 'object'
           ? (stream.qfastSettings as Record<string, unknown>)
+          : undefined,
+      qfastv2Settings:
+        stream.qfastv2Settings && typeof stream.qfastv2Settings === 'object'
+          ? (stream.qfastv2Settings as Record<string, unknown>)
           : undefined,
     },
   };

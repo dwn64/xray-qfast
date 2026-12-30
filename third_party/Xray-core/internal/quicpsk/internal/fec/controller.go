@@ -1,0 +1,318 @@
+package fec
+
+import (
+	"math"
+	"time"
+)
+
+// Priority selects the top-level QFAST V2 optimization tendency.
+type Priority uint8
+
+const (
+	PriorityZeroRetx  Priority = 0
+	PriorityBandwidth Priority = 1
+)
+
+// ControllerConfig configures the QFAST V2 sliding-window FEC rate controller.
+type ControllerConfig struct {
+	Enabled         bool
+	Priority        Priority
+	MaxOverheadPct  int // 0 = priority default (60/80 for zero-retx, 35/50 for bandwidth)
+}
+
+const (
+	lossRingBuckets = 8
+)
+
+type lossBucket struct {
+	started time.Time
+	acked   int
+	lost    int
+	runs    int
+}
+
+type lossWindow struct {
+	buckets   [lossRingBuckets]lossBucket
+	cur       int
+	bucketDur time.Duration
+	maxAge    time.Duration
+}
+
+func newLossWindow(bucketDur time.Duration) lossWindow {
+	return lossWindow{
+		bucketDur: bucketDur,
+		maxAge:    bucketDur * lossRingBuckets,
+	}
+}
+
+func (w *lossWindow) add(now time.Time, acked, lost, runs int) {
+	b := &w.buckets[w.cur]
+	if b.started.IsZero() {
+		b.started = now
+	} else if now.Sub(b.started) >= w.bucketDur {
+		w.cur = (w.cur + 1) % lossRingBuckets
+		b = &w.buckets[w.cur]
+		*b = lossBucket{started: now}
+	}
+	b.acked += acked
+	b.lost += lost
+	b.runs += runs
+}
+
+func (w *lossWindow) totals(now time.Time) (acked, lost, runs int) {
+	for i := range w.buckets {
+		b := &w.buckets[i]
+		if b.started.IsZero() || now.Sub(b.started) > w.maxAge {
+			continue
+		}
+		acked += b.acked
+		lost += b.lost
+		runs += b.runs
+	}
+	return
+}
+
+// Controller computes monotonic, closed-form sliding-window FEC redundancy rates for
+// TrackStream and TrackDatagram from true wire packet outcomes (including repair packets).
+type Controller struct {
+	cfg ControllerConfig
+
+	shortWin lossWindow // ~200ms..2*RTT responsive burst window
+	medWin   lossWindow // ~2s steady-state window
+
+	ewmaBurst        float64
+	baselinePhysLoss float64
+	lastLossAt       time.Time
+	totalObserved    uint64
+	nonCongObserved  uint64
+}
+
+func NewController(cfg ControllerConfig) *Controller {
+	return &Controller{
+		cfg:       cfg,
+		shortWin:  newLossWindow(30 * time.Millisecond),
+		medWin:    newLossWindow(250 * time.Millisecond),
+		ewmaBurst: 1.0,
+	}
+}
+
+func (c *Controller) SetConfig(cfg ControllerConfig) {
+	c.cfg = cfg
+}
+
+func (c *Controller) Enabled() bool { return c.cfg.Enabled }
+
+// OnWireOutcomes updates wire loss and burst estimators from real QUIC ACK outcomes.
+// When inCongestionTailDrop is true (CC detected queue >= targetQ + loss), excess loss
+// above the pre-congestion baselinePhysLoss is ignored so congestion drops do not inflate
+// physical FEC — while NEVER freezing or stripping the established physical loss floor.
+func (c *Controller) OnWireOutcomes(
+	now time.Time, acked, lost, lossRuns int, inCongestionTailDrop bool, srtt time.Duration,
+) {
+	if acked <= 0 && lost <= 0 {
+		return
+	}
+	c.totalObserved += uint64(acked + lost)
+
+	// Scale short window bucket duration gently with RTT (~max(240ms, 2*srtt)).
+	if srtt > 0 {
+		want := max(30*time.Millisecond, min(srtt/4, 100*time.Millisecond))
+		c.shortWin.bucketDur = want
+		c.shortWin.maxAge = want * lossRingBuckets
+	}
+
+	effLost, effRuns := lost, lossRuns
+	if inCongestionTailDrop && lost > 0 && (c.nonCongObserved >= 32 || c.baselinePhysLoss > 0) {
+		tot := acked + lost
+		allowed := int(math.Round(float64(tot) * c.baselinePhysLoss))
+		if effLost > allowed {
+			if effRuns > 0 && effLost > 0 {
+				effRuns = max(1, (allowed*effRuns+effLost/2)/effLost)
+			}
+			effLost = allowed
+			if effLost == 0 {
+				effRuns = 0
+			}
+		}
+	}
+
+	c.shortWin.add(now, acked, effLost, effRuns)
+	c.medWin.add(now, acked, effLost, effRuns)
+
+	if effLost > 0 {
+		c.lastLossAt = now
+		if effRuns > 0 {
+			obsB := clampFloat(float64(effLost)/float64(effRuns), 1.0, 12.0)
+			alpha := 0.18
+			if obsB > c.ewmaBurst {
+				alpha = 0.45
+			}
+			c.ewmaBurst = alpha*obsB + (1-alpha)*c.ewmaBurst
+		}
+	} else if c.ewmaBurst > 1.0 && !c.lastLossAt.IsZero() && now.Sub(c.lastLossAt) >= 2*time.Second {
+		// Only decay burst-length memory after 2+ seconds of completely clean traffic;
+		// never decay it between normal 1-2% bursts (which have ~50 clean packets between bursts).
+		c.ewmaBurst = max(1.0, c.ewmaBurst-0.05)
+	}
+
+	if !inCongestionTailDrop {
+		c.nonCongObserved += uint64(acked + lost)
+		sa, sl, _ := c.shortWin.totals(now)
+		ma, ml, _ := c.medWin.totals(now)
+		p := 0.0
+		if sa+sl >= 16 {
+			p = max(p, float64(sl)/float64(sa+sl))
+		}
+		if ma+ml >= 32 {
+			p = max(p, float64(ml)/float64(ma+ml))
+		}
+		alpha := 0.25
+		if p > c.baselinePhysLoss {
+			alpha = 0.50
+		}
+		c.baselinePhysLoss = clampFloat(alpha*p+(1-alpha)*c.baselinePhysLoss, 0, 0.85)
+	}
+}
+
+// EstimatedLoss returns the conservative Wilson upper-bound physical loss rate and mean burst length.
+func (c *Controller) EstimatedLoss(now time.Time) (pEst, meanBurst float64) {
+	z := 1.65
+	if c.cfg.Priority == PriorityBandwidth {
+		z = 1.0
+	}
+	sa, sl, _ := c.shortWin.totals(now)
+	ma, ml, _ := c.medWin.totals(now)
+
+	wilson := func(acked, lost int) float64 {
+		n := acked + lost
+		if n <= 0 || lost <= 0 {
+			return 0
+		}
+		p := float64(lost) / float64(n)
+		return clampFloat(p+z*math.Sqrt(p*(1.0-p)/float64(n+1)), 0, 0.85)
+	}
+	pShort := wilson(sa, sl)
+	pMed := wilson(ma, ml)
+	if sa >= 64 && sl == 0 {
+		// Short window has 64+ consecutive clean packets with zero loss (e.g. post-Policer lock):
+		// allow redundancy to decay cleanly instead of pinning stale Startup drops for 2s.
+		pEst = min(pMed*0.20, c.baselinePhysLoss*0.5)
+	} else {
+		pEst = max(pShort, pMed)
+	}
+	if pEst == 0 && !c.lastLossAt.IsZero() && now.Sub(c.lastLossAt) < 1500*time.Millisecond {
+		pEst = c.baselinePhysLoss * 0.5
+	}
+	return pEst, clampFloat(c.ewmaBurst, 1.0, 12.0)
+}
+
+// Redundancy computes the target sliding-window redundancy ratio r, target window size W,
+// and tail repair count for the given track (TrackStream or TrackDatagram).
+func (c *Controller) Redundancy(
+	track uint8, now time.Time, sinceIdleSources uint64,
+) (r float64, windowW int, tailCount int, coldEscort bool) {
+	if !c.cfg.Enabled {
+		return 0, DefaultWindowSize, 0, false
+	}
+
+	windowW = DefaultWindowSize
+	pEst, meanBurst := c.EstimatedLoss(now)
+
+	var k, rMax, dgramFloor, coldFloor float64
+	if c.cfg.Priority == PriorityBandwidth {
+		if track == TrackDatagram {
+			k, rMax, dgramFloor, coldFloor = 2.2, 0.50, 0.05, 0.12
+		} else {
+			k, rMax, dgramFloor, coldFloor = 1.2, 0.35, 0.0, 0.10
+		}
+	} else {
+		if track == TrackDatagram {
+			k, rMax, dgramFloor, coldFloor = 3.0, 0.80, 0.15, 0.20
+		} else {
+			k, rMax, dgramFloor, coldFloor = 2.2, 0.60, 0.0, 0.18
+		}
+	}
+	if c.cfg.MaxOverheadPct > 0 {
+		capR := clampFloat(float64(c.cfg.MaxOverheadPct)/100.0, 0, 1.0)
+		if track == TrackStream || capR < rMax {
+			rMax = capR
+		}
+	}
+
+	r = solveClosedFormRedundancy(pEst, meanBurst, windowW, k, rMax)
+
+	// Cold-start proactive escort covers the full 64-packet RTT #1 server flight (webpage
+	// HTML/CSS/JS first-screen) before RTT #1 ACK telemetry arrives.
+	if sinceIdleSources < 64 {
+		coldEscort = true
+		if r < coldFloor {
+			r = min(coldFloor, rMax)
+		}
+	}
+
+	// Independent Datagram floor in zero-retx (or when loss detected in bandwidth mode)
+	// so unreliable UDP is protected from packet #1 regardless of clean TCP history.
+	if track == TrackDatagram && dgramFloor > 0 {
+		if c.cfg.Priority == PriorityZeroRetx || pEst > 0 || coldEscort {
+			if r < dgramFloor {
+				r = min(dgramFloor, rMax)
+			}
+		}
+	}
+
+	// Tail repair count: protect final packets of webpage resources & sparse UDP bursts.
+	if r > 0 {
+		tailCount = 1
+		if pEst >= 0.03 || meanBurst >= 2.0 || (track == TrackDatagram && pEst >= 0.015) {
+			tailCount = 2
+		}
+	}
+	return r, windowW, tailCount, coldEscort
+}
+
+// solveClosedFormRedundancy computes the monotonic sliding-window repair ratio:
+//
+//	N = W + R,  mu = N * p,  sigma = sqrt(N * p * (1-p) * VIF)
+//	R = max(mu + k * sigma, ceil(B) when p >= 0.2% and B >= 1.5)
+//	r = min(R / W, rMax)
+//
+// Guarantees strict monotonicity in both p and B (never collapses to 0 on heavy bursts).
+func solveClosedFormRedundancy(p, meanBurst float64, W int, k, rMax float64) float64 {
+	if p <= 0 || W <= 0 || rMax <= 0 {
+		return 0
+	}
+	p = clampFloat(p, 0, 0.85)
+	B := clampFloat(meanBurst, 1.0, 12.0)
+
+	// Two-state Gilbert-Elliott asymptotic variance inflation factor (1 + rho) / (1 - rho).
+	rho := 0.0
+	if B > 1.0/(1.0-p)+1e-6 {
+		p10 := clampFloat(1.0/B, 0.05, 1.0-p)
+		p01 := clampFloat(p10*p/(1.0-p), 0, 0.95)
+		rho = clampFloat(1.0-p01-p10, 0, 0.96)
+	}
+	vif := (1.0 + rho) / max(1.0-rho, 0.05)
+
+	wf := float64(W)
+	R := wf * p / max(1.0-p, 0.15)
+	for range 3 {
+		N := wf + R
+		mu := N * p
+		sigma := math.Sqrt(N * p * (1.0 - p) * vif)
+		R = mu + k*sigma
+		if p >= 0.002 && B >= 1.5 {
+			R = max(R, math.Ceil(B))
+		}
+	}
+	return min(R/wf, rMax)
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

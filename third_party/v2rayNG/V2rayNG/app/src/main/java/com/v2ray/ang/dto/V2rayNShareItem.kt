@@ -1,6 +1,8 @@
 package com.v2ray.ang.dto
 
 import com.v2ray.ang.dto.entities.ProfileItem
+import com.v2ray.ang.dto.entities.QfastConfig
+import com.v2ray.ang.dto.entities.QfastV2Config
 import com.v2ray.ang.enums.BalancerStrategyType
 import com.v2ray.ang.enums.EConfigType
 import com.v2ray.ang.enums.NetworkType
@@ -41,6 +43,7 @@ data class V2rayNShareItem(
 ) {
     data class V2rayNProtocolExtraShareItem(
         val AlterId: Int?,
+        val CongestionControl: String?,
         val VmessSecurity: String?,
         val Flow: String?,
         val VlessEncryption: String?,
@@ -55,6 +58,36 @@ data class V2rayNShareItem(
         val DownMbps: Int?,
         val Ports: String?,
         val HopInterval: String?,
+        val QfastCipher: String?,
+        val QfastBbrProfile: String?,
+        val QfastBrutalLossComp: Boolean?,
+        val QfastFecMode: String?,
+        val QfastFecProfile: String?,
+        val QfastFecMaxOverhead: Int?,
+        val QfastFecDataShards: Int?,
+        val QfastFecParityShards: Int?,
+        val QfastFecFlushMs: Int?,
+        val QfastFecSmallThreshold: Int?,
+        val QfastFirstPktDup: Boolean?,
+        val QfastMtu: Int?,
+        val QfastReplayWindowSec: Int?,
+        val QfastKeepAliveSec: Int?,
+        val QfastIdleTimeoutSec: Int?,
+        val QfastUdpIdleTimeoutSec: Int?,
+        val QfastStreamWindowMb: Int?,
+        val QfastConnWindowMb: Int?,
+        val QfastV2Cipher: String?,
+        val QfastV2Priority: String?,
+        val QfastV2BrutalLossComp: Boolean?,
+        val QfastV2FecMode: String?,
+        val QfastV2FecMaxOverhead: Int?,
+        val QfastV2MaxMtu: Int?,
+        val QfastV2ReplayWindowSec: Int?,
+        val QfastV2KeepAliveSec: Int?,
+        val QfastV2IdleTimeoutSec: Int?,
+        val QfastV2UdpIdleTimeoutSec: Int?,
+        val QfastV2StreamWindowMb: Int?,
+        val QfastV2ConnWindowMb: Int?,
         val GroupType: String?,
         val ChildItems: String?,
         val SubChildItems: String?,
@@ -107,11 +140,13 @@ data class V2rayNShareItem(
             101 -> EConfigType.POLICYGROUP
             102 -> EConfigType.PROXYCHAIN
             901 -> EConfigType.QFAST
+            902 -> EConfigType.QFASTV2
             else -> return null
         }
         val network = when (configType) {
             EConfigType.HYSTERIA2 -> "hysteria"
-            EConfigType.QFAST -> "qfast"
+            EConfigType.QFAST -> NetworkType.QFAST.type
+            EConfigType.QFASTV2 -> NetworkType.QFASTV2.type
             else -> when (Network) {
                 "raw" -> "tcp"
                 else -> NetworkType.fromString(Network).type
@@ -159,7 +194,7 @@ data class V2rayNShareItem(
             xhttpMode = TransportExtraObj?.XhttpMode,
             xhttpExtra = TransportExtraObj?.XhttpExtra,
             finalMask = Finalmask,
-            security = StreamSecurity,
+            security = if (configType == EConfigType.QFAST || configType == EConfigType.QFASTV2) "none" else StreamSecurity,
             sni = Sni,
             alpn = Alpn,
             fingerPrint = Fingerprint,
@@ -179,8 +214,64 @@ data class V2rayNShareItem(
             obfsPassword = ProtoExtraObj?.SalamanderPass,
             portHopping = ProtoExtraObj?.Ports,
             portHoppingInterval = ProtoExtraObj?.HopInterval,
-            bandwidthDown = ProtoExtraObj?.DownMbps?.takeIf { it > 0 }?.let { "${it}Mbps" },
-            bandwidthUp = ProtoExtraObj?.UpMbps?.takeIf { it > 0 }?.let { "${it}Mbps" },
+            bandwidthDown = if (configType == EConfigType.QFAST || configType == EConfigType.QFASTV2) {
+                null
+            } else {
+                ProtoExtraObj?.DownMbps?.takeIf { it > 0 }?.let { "${it}Mbps" }
+            },
+            bandwidthUp = if (configType == EConfigType.QFAST || configType == EConfigType.QFASTV2) {
+                null
+            } else {
+                ProtoExtraObj?.UpMbps?.takeIf { it > 0 }?.let { "${it}Mbps" }
+            },
+            qfast = if (configType == EConfigType.QFAST) {
+                QfastConfig(
+                    cipher = ProtoExtraObj?.QfastCipher ?: QfastConfig.DEFAULT_CIPHER,
+                    congestion = ProtoExtraObj?.CongestionControl ?: QfastConfig.DEFAULT_CONGESTION,
+                    bbrProfile = ProtoExtraObj?.QfastBbrProfile ?: QfastConfig.DEFAULT_BBR_PROFILE,
+                    upMbps = ProtoExtraObj?.UpMbps ?: 0,
+                    downMbps = ProtoExtraObj?.DownMbps ?: 0,
+                    brutalLossComp = ProtoExtraObj?.QfastBrutalLossComp ?: false,
+                    fecMode = ProtoExtraObj?.QfastFecMode ?: QfastConfig.DEFAULT_FEC_MODE,
+                    fecProfile = ProtoExtraObj?.QfastFecProfile ?: QfastConfig.DEFAULT_FEC_PROFILE,
+                    fecMaxOverhead = ProtoExtraObj?.QfastFecMaxOverhead ?: QfastConfig.DEFAULT_FEC_MAX_OVERHEAD,
+                    fecDataShards = ProtoExtraObj?.QfastFecDataShards ?: QfastConfig.DEFAULT_FEC_DATA_SHARDS,
+                    fecParityShards = ProtoExtraObj?.QfastFecParityShards ?: QfastConfig.DEFAULT_FEC_PARITY_SHARDS,
+                    fecFlushMs = ProtoExtraObj?.QfastFecFlushMs ?: QfastConfig.DEFAULT_FEC_FLUSH_MS,
+                    fecSmallThreshold = ProtoExtraObj?.QfastFecSmallThreshold ?: QfastConfig.DEFAULT_FEC_SMALL_THRESHOLD,
+                    firstPktDup = ProtoExtraObj?.QfastFirstPktDup ?: true,
+                    mtu = ProtoExtraObj?.QfastMtu ?: QfastConfig.DEFAULT_MTU,
+                    replayWindowSec = ProtoExtraObj?.QfastReplayWindowSec ?: QfastConfig.DEFAULT_REPLAY_WINDOW_SEC,
+                    keepAliveSec = ProtoExtraObj?.QfastKeepAliveSec ?: QfastConfig.DEFAULT_KEEP_ALIVE_SEC,
+                    idleTimeoutSec = ProtoExtraObj?.QfastIdleTimeoutSec ?: QfastConfig.DEFAULT_IDLE_TIMEOUT_SEC,
+                    udpIdleTimeoutSec = ProtoExtraObj?.QfastUdpIdleTimeoutSec ?: QfastConfig.DEFAULT_UDP_IDLE_TIMEOUT_SEC,
+                    streamReceiveWindowMb = ProtoExtraObj?.QfastStreamWindowMb ?: QfastConfig.DEFAULT_STREAM_WINDOW_MB,
+                    connReceiveWindowMb = ProtoExtraObj?.QfastConnWindowMb ?: QfastConfig.DEFAULT_CONN_WINDOW_MB,
+                ).normalized()
+            } else {
+                null
+            },
+            qfastv2 = if (configType == EConfigType.QFASTV2) {
+                QfastV2Config(
+                    cipher = ProtoExtraObj?.QfastV2Cipher ?: QfastV2Config.DEFAULT_CIPHER,
+                    priority = ProtoExtraObj?.QfastV2Priority ?: QfastV2Config.DEFAULT_PRIORITY,
+                    maxMtu = ProtoExtraObj?.QfastV2MaxMtu ?: QfastV2Config.DEFAULT_MAX_MTU_UNSET,
+                    congestion = ProtoExtraObj?.CongestionControl ?: QfastV2Config.DEFAULT_CONGESTION,
+                    upMbps = ProtoExtraObj?.UpMbps ?: 0,
+                    downMbps = ProtoExtraObj?.DownMbps ?: 0,
+                    brutalLossComp = ProtoExtraObj?.QfastV2BrutalLossComp ?: false,
+                    fecMode = ProtoExtraObj?.QfastV2FecMode ?: QfastV2Config.DEFAULT_FEC_MODE,
+                    fecMaxOverhead = ProtoExtraObj?.QfastV2FecMaxOverhead ?: QfastV2Config.DEFAULT_FEC_MAX_OVERHEAD,
+                    replayWindowSec = ProtoExtraObj?.QfastV2ReplayWindowSec ?: QfastV2Config.DEFAULT_REPLAY_WINDOW_SEC,
+                    keepAliveSec = ProtoExtraObj?.QfastV2KeepAliveSec ?: QfastV2Config.DEFAULT_KEEP_ALIVE_SEC,
+                    idleTimeoutSec = ProtoExtraObj?.QfastV2IdleTimeoutSec ?: QfastV2Config.DEFAULT_IDLE_TIMEOUT_SEC,
+                    udpIdleTimeoutSec = ProtoExtraObj?.QfastV2UdpIdleTimeoutSec ?: QfastV2Config.DEFAULT_UDP_IDLE_TIMEOUT_SEC,
+                    streamReceiveWindowMb = ProtoExtraObj?.QfastV2StreamWindowMb ?: QfastV2Config.DEFAULT_STREAM_WINDOW_MB,
+                    connReceiveWindowMb = ProtoExtraObj?.QfastV2ConnWindowMb ?: QfastV2Config.DEFAULT_CONN_WINDOW_MB,
+                ).normalized()
+            } else {
+                null
+            },
             // Keep the previous value on ordinary profiles: duplicateIdentity includes this field.
             policyGroupType = if (configType == EConfigType.POLICYGROUP) strategy.policyGroupTypeValue else strategy.policyGroupType,
             // NOTE: not safe, suggest converting and rewriting

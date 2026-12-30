@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/proxy/hysteria"
 	"github.com/xtls/xray-core/proxy/masque"
 	"github.com/xtls/xray-core/proxy/qfast"
+	"github.com/xtls/xray-core/proxy/qfastv2"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
 	"github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/trojan"
@@ -96,6 +97,8 @@ func extractInboundUsers(inb *core.InboundHandlerConfig) []*protocol.User {
 	case *hysteria.ServerConfig:
 		return ty.Users
 	case *qfast.ServerConfig:
+		return ty.Users
+	case *qfastv2.ServerConfig:
 		return ty.Users
 	default:
 		fmt.Println("unsupported inbound type")

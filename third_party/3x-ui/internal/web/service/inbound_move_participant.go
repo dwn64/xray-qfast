@@ -62,7 +62,7 @@ func ReserveInboundMoveParticipant(ctx context.Context, p inboundmove.Participan
 func moveSupportsProtocol(protocol model.Protocol) bool {
 	switch protocol {
 	case model.VLESS, model.VMESS, model.Trojan, model.Shadowsocks, model.HTTP, model.Mixed,
-		model.Tunnel, model.WireGuard, model.Hysteria, model.MASQUE, model.QFast, "tun":
+		model.Tunnel, model.WireGuard, model.Hysteria, model.MASQUE, model.QFast, model.QFastV2, "tun":
 		return true
 	default:
 		return false

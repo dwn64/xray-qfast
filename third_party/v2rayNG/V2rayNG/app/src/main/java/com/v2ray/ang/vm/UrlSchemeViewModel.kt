@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.lifecycle.viewModelScope
 import com.v2ray.ang.AppConfig
 import com.v2ray.ang.R
+import com.v2ray.ang.enums.EConfigType
 import com.v2ray.ang.handler.AngConfigManager
 import com.v2ray.ang.util.LogUtil
 import kotlinx.coroutines.Dispatchers
@@ -22,10 +23,16 @@ class UrlSchemeViewModel(application: Application) : BaseViewModel(application) 
     fun importFromIntent(source: Intent) {
         viewModelScope.launch {
             val uri = source.data
+            var directImport = false
             val text = when (source.action) {
                 Intent.ACTION_SEND -> source.getStringExtra(Intent.EXTRA_TEXT).takeIf { source.type == "text/plain" }
-                Intent.ACTION_VIEW -> when (uri?.host) {
-                    "install-config", "install-sub" -> uri.getQueryParameter("url")
+                Intent.ACTION_VIEW -> when {
+                    uri?.scheme.equals(EConfigType.QFAST.protocol, ignoreCase = true) ||
+                        uri?.scheme.equals(EConfigType.QFASTV2.protocol, ignoreCase = true) -> {
+                        directImport = true
+                        uri?.toString()
+                    }
+                    uri?.host == "install-config" || uri?.host == "install-sub" -> uri.getQueryParameter("url")
                     else -> {
                         toastError(R.string.toast_failure)
                         _viewModelEvent.send(UrlSchemeViewModelEvent.ImportFinished(false))
@@ -41,16 +48,25 @@ class UrlSchemeViewModel(application: Application) : BaseViewModel(application) 
             }
 
             val imported = withContext(Dispatchers.IO) {
-                val decoded = try {
-                    URLDecoder.decode(text, "UTF-8")
-                } catch (e: IllegalArgumentException) {
-                    LogUtil.e(AppConfig.TAG, "Malformed encoding in external import", e)
-                    return@withContext false
+                val config = if (directImport) {
+                    val schemePrefix = uri?.scheme?.lowercase()
+                    if (schemePrefix != null && text.startsWith("$schemePrefix://", ignoreCase = true)) {
+                        schemePrefix + text.substring(schemePrefix.length)
+                    } else {
+                        text
+                    }
+                } else {
+                    val decoded = try {
+                        URLDecoder.decode(text, "UTF-8")
+                    } catch (e: IllegalArgumentException) {
+                        LogUtil.e(AppConfig.TAG, "Malformed encoding in external import", e)
+                        return@withContext false
+                    }
+                    val fragment = uri?.fragment.takeIf { source.action == Intent.ACTION_VIEW }
+                    if (!fragment.isNullOrEmpty() && Uri.parse(decoded).fragment.isNullOrEmpty()) {
+                        "$decoded#$fragment"
+                    } else decoded
                 }
-                val fragment = uri?.fragment.takeIf { source.action == Intent.ACTION_VIEW }
-                val config = if (!fragment.isNullOrEmpty() && Uri.parse(decoded).fragment.isNullOrEmpty()) {
-                    "$decoded#$fragment"
-                } else decoded
                 val (profiles, subscriptions) = AngConfigManager.importBatchConfig(config, "", false)
                 profiles > 0 || subscriptions > 0
             }

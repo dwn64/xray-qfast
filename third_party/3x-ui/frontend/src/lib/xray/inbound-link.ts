@@ -19,6 +19,13 @@ export {
   type GenQFastLinksInput,
   type QFastEndpointLink,
 } from './qfast-link';
+export {
+  buildQFastV2URI,
+  genQFastV2InboundLinks,
+  type BuildQFastV2URIInput,
+  type GenQFastV2LinksInput,
+  type QFastV2EndpointLink,
+} from './qfastv2-link';
 
 // WireGuard and AmneziaWG peer links and configs, built per page of peers; every
 // other share link comes from the subscription generator (/panel/api/.../links).

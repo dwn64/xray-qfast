@@ -22,6 +22,7 @@ export const OutboundProtocols = Object.freeze({
   Hysteria: 'hysteria',
   Masque: 'masque',
   QFast: 'qfast',
+  QFastV2: 'qfastv2',
   Socks: 'socks',
   HTTP: 'http',
   Loopback: 'loopback',

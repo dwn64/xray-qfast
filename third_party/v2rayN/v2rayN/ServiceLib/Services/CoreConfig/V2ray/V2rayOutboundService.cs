@@ -182,6 +182,7 @@ public partial class CoreConfigV2rayService
                         break;
                     }
                 case EConfigType.QFast:
+                case EConfigType.QFastV2:
                     {
                         outboundSettings.address = _node.Address;
                         outboundSettings.port = _node.Port;
@@ -279,6 +280,10 @@ public partial class CoreConfigV2rayService
             else if (_node.ConfigType == EConfigType.QFast)
             {
                 network = "qfast";
+            }
+            else if (_node.ConfigType == EConfigType.QFastV2)
+            {
+                network = QfastV2Fmt.ProtocolName;
             }
             streamSettings.network = network;
             var transport = _node.GetTransportExtra();
@@ -722,6 +727,50 @@ public partial class CoreConfigV2rayService
                         udpIdleTimeoutSec = qUdpIdle != QfastFmt.DefaultUdpIdleTimeoutSec ? qUdpIdle : null,
                         streamReceiveWindow = qSwinMb > 0 ? qSwinMb * 1024L * 1024L : null,
                         connReceiveWindow = qCwinMb > 0 ? qCwinMb * 1024L * 1024L : null,
+                    };
+                    break;
+
+                case QfastV2Fmt.ProtocolName:
+                    var q2Cipher = QfastV2Fmt.NormalizeCipher(protocolExtra?.QfastV2Cipher);
+                    var q2Priority = QfastV2Fmt.NormalizePriority(protocolExtra?.QfastV2Priority);
+                    var q2Cc = QfastV2Fmt.NormalizeCongestion(protocolExtra?.CongestionControl);
+                    var q2Up = Math.Max(0, protocolExtra?.UpMbps ?? 0);
+                    var q2Down = Math.Max(0, protocolExtra?.DownMbps ?? 0);
+                    var q2LossComp = q2Cc == "brutal" && protocolExtra?.QfastV2BrutalLossComp == true;
+                    var q2FecMode = QfastV2Fmt.NormalizeFecMode(protocolExtra?.QfastV2FecMode);
+                    var q2MaxOh = Math.Clamp(protocolExtra?.QfastV2FecMaxOverhead ?? QfastV2Fmt.DefaultFecMaxOverhead, 0, 100);
+                    var q2MaxMtu = QfastV2Fmt.NormalizeMaxMtu(protocolExtra?.QfastV2MaxMtu);
+                    var q2Replay = Math.Max(0, protocolExtra?.QfastV2ReplayWindowSec ?? QfastV2Fmt.DefaultReplayWindowSec);
+                    var q2Idle = QfastV2Fmt.NormalizePositiveRange(protocolExtra?.QfastV2IdleTimeoutSec, QfastV2Fmt.DefaultIdleTimeoutSec, 5, 3600);
+                    var q2KeepAlive = Math.Max(0, protocolExtra?.QfastV2KeepAliveSec ?? QfastV2Fmt.DefaultKeepAliveSec);
+                    var q2UdpIdle = QfastV2Fmt.NormalizePositiveRange(protocolExtra?.QfastV2UdpIdleTimeoutSec, QfastV2Fmt.DefaultUdpIdleTimeoutSec, 5, 3600);
+                    var q2SwinMb = QfastV2Fmt.NormalizeOptionalRange(protocolExtra?.QfastV2StreamWindowMb, 8, 256);
+                    var q2CwinMb = QfastV2Fmt.NormalizeConnWindowMb(protocolExtra?.QfastV2ConnWindowMb, q2SwinMb);
+                    // Client core auto-tunes receive windows up to 64/160 MiB; only lift conn window if stream override exceeds 160 MiB.
+                    if (q2SwinMb > 160 && q2CwinMb == 0)
+                    {
+                        q2CwinMb = q2SwinMb;
+                    }
+                    var q2Fec = q2FecMode == "off"
+                        ? new QfastV2Fec4Ray { mode = "off" }
+                        : (q2MaxOh > 0 ? new QfastV2Fec4Ray { mode = "auto", maxOverhead = q2MaxOh } : null);
+                    streamSettings.security = "none";
+                    streamSettings.qfastv2Settings = new QfastV2Settings4Ray
+                    {
+                        cipher = q2Cipher,
+                        priority = q2Priority,
+                        maxMTU = q2MaxMtu > 0 && q2MaxMtu != QfastV2Fmt.DefaultMaxMtuValue ? q2MaxMtu : null,
+                        congestion = q2Cc != QfastV2Fmt.DefaultCongestion ? q2Cc : null,
+                        upMbps = q2Up > 0 ? q2Up : null,
+                        downMbps = q2Down > 0 ? q2Down : null,
+                        brutalLossComp = q2LossComp ? true : null,
+                        fec = q2Fec,
+                        replayWindowSec = q2Replay != QfastV2Fmt.DefaultReplayWindowSec ? q2Replay : null,
+                        idleTimeoutSec = q2Idle != QfastV2Fmt.DefaultIdleTimeoutSec ? q2Idle : null,
+                        keepAliveSec = q2KeepAlive != QfastV2Fmt.DefaultKeepAliveSec ? q2KeepAlive : null,
+                        udpIdleTimeoutSec = q2UdpIdle != QfastV2Fmt.DefaultUdpIdleTimeoutSec ? q2UdpIdle : null,
+                        streamReceiveWindow = q2SwinMb > 0 ? q2SwinMb * 1024L * 1024L : null,
+                        connReceiveWindow = q2CwinMb > 0 ? q2CwinMb * 1024L * 1024L : null,
                     };
                     break;
 

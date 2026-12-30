@@ -13,6 +13,7 @@ const FORM_KEYS: Readonly<Record<string, readonly string[]>> = {
   hysteria: ['address', 'port', 'version'],
   masque: ['address', 'port', 'remoteDNS'],
   qfast: ['address', 'port', 'psk'],
+  qfastv2: ['address', 'port', 'psk'],
   freedom: [
     'redirect',
     'userLevel',

@@ -61,6 +61,7 @@ export const InboundSettingsSchema = z.preprocess(
     z.object({ protocol: z.literal('tuic'), settings: TuicInboundSettingsSchema }),
     z.object({ protocol: z.literal('masque'), settings: MasqueInboundSettingsSchema }),
     z.object({ protocol: z.literal('qfast'), settings: QFastInboundSettingsSchema }),
+    z.object({ protocol: z.literal('qfastv2'), settings: QFastInboundSettingsSchema }),
   ]),
 );
 export type InboundSettings = z.infer<typeof InboundSettingsSchema>;

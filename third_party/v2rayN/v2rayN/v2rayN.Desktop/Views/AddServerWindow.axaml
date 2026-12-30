@@ -1105,6 +1105,259 @@
                     </Grid>
 
                     <Grid
+                        x:Name="gridQFastV2"
+                        Grid.Row="2"
+                        IsVisible="False"
+                        RowDefinitions="Auto,Auto,Auto">
+                        <Grid
+                            Grid.Row="0"
+                            ColumnDefinitions="220,*"
+                            RowDefinitions="Auto,Auto,Auto">
+                            <TextBlock
+                                Grid.Row="0"
+                                Grid.Column="0"
+                                Classes="FormLabel"
+                                Text="连接密码 (PSK)" />
+                            <TextBox
+                                x:Name="txtQfastV2Psk"
+                                Grid.Row="0"
+                                Grid.Column="1"
+                                Margin="{StaticResource Margin4}" />
+
+                            <TextBlock
+                                Grid.Row="1"
+                                Grid.Column="0"
+                                Classes="FormLabel"
+                                Text="模式" />
+                            <ComboBox
+                                x:Name="cmbQfastV2Priority"
+                                Grid.Row="1"
+                                Grid.Column="1"
+                                Width="220"
+                                Margin="{StaticResource Margin4}"
+                                HorizontalAlignment="Left" />
+
+                            <TextBlock
+                                Grid.Row="2"
+                                Grid.Column="0"
+                                Classes="FormLabel"
+                                Text="加密算法" />
+                            <ComboBox
+                                x:Name="cmbQfastV2Cipher"
+                                Grid.Row="2"
+                                Grid.Column="1"
+                                Width="220"
+                                Margin="{StaticResource Margin4}"
+                                HorizontalAlignment="Left" />
+                        </Grid>
+
+                        <Separator Grid.Row="1" Margin="{StaticResource MarginTb8}" />
+
+                        <Expander
+                            x:Name="expQfastV2Advanced"
+                            Grid.Row="2"
+                            Padding="0,4,0,0"
+                            HorizontalAlignment="Stretch"
+                            IsExpanded="False">
+                            <Expander.Header>
+                                <TextBlock FontWeight="Normal" Text="高级设置" />
+                            </Expander.Header>
+                            <StackPanel>
+                                <Grid ColumnDefinitions="220,*" RowDefinitions="Auto,Auto,Auto">
+                                    <TextBlock
+                                        Grid.Row="0"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="拥塞控制" />
+                                    <ComboBox
+                                        x:Name="cmbQfastV2Congestion"
+                                        Grid.Row="0"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left" />
+
+                                    <TextBlock
+                                        Grid.Row="1"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="带宽 (Mbps)" />
+                                    <StackPanel
+                                        Grid.Row="1"
+                                        Grid.Column="1"
+                                        Orientation="Horizontal">
+                                        <TextBox
+                                            x:Name="txtQfastV2UpMbps"
+                                            Width="104"
+                                            Margin="{StaticResource Margin4}"
+                                            PlaceholderText="Up" />
+                                        <TextBox
+                                            x:Name="txtQfastV2DownMbps"
+                                            Width="104"
+                                            Margin="{StaticResource Margin4}"
+                                            PlaceholderText="Down" />
+                                    </StackPanel>
+
+                                    <TextBlock
+                                        x:Name="lblQfastV2LossComp"
+                                        Grid.Row="2"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="Brutal 丢包补偿" />
+                                    <ToggleSwitch
+                                        x:Name="togQfastV2LossComp"
+                                        Grid.Row="2"
+                                        Grid.Column="1"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left" />
+                                </Grid>
+
+                                <Grid ColumnDefinitions="220,*" RowDefinitions="Auto">
+                                    <TextBlock
+                                        Grid.Row="0"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="FEC 模式" />
+                                    <ComboBox
+                                        x:Name="cmbQfastV2FecMode"
+                                        Grid.Row="0"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left" />
+                                </Grid>
+
+                                <Grid
+                                    x:Name="pnlQfastV2FecAuto"
+                                    ColumnDefinitions="220,*"
+                                    RowDefinitions="Auto">
+                                    <TextBlock
+                                        Grid.Row="0"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="FEC 最大冗余 (%)" />
+                                    <TextBox
+                                        x:Name="txtQfastV2FecMaxOverhead"
+                                        Grid.Row="0"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        PlaceholderText="0" />
+                                </Grid>
+
+                                <Grid ColumnDefinitions="220,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto">
+                                    <TextBlock
+                                        Grid.Row="0"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="最大 MTU (maxMTU)" />
+                                    <TextBox
+                                        x:Name="txtQfastV2MaxMtu"
+                                        Grid.Row="0"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        PlaceholderText="1452" />
+
+                                    <TextBlock
+                                        Grid.Row="1"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="心跳间隔 (s)" />
+                                    <TextBox
+                                        x:Name="txtQfastV2KeepAlive"
+                                        Grid.Row="1"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        PlaceholderText="10" />
+
+                                    <TextBlock
+                                        Grid.Row="2"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="空闲超时 (s)" />
+                                    <TextBox
+                                        x:Name="txtQfastV2IdleTimeout"
+                                        Grid.Row="2"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        PlaceholderText="30" />
+
+                                    <TextBlock
+                                        Grid.Row="3"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="UDP 超时 (s)" />
+                                    <TextBox
+                                        x:Name="txtQfastV2UdpIdleTimeout"
+                                        Grid.Row="3"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        PlaceholderText="60" />
+
+                                    <TextBlock
+                                        Grid.Row="4"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="单流窗口 (MiB)" />
+                                    <TextBox
+                                        x:Name="txtQfastV2StreamWin"
+                                        Grid.Row="4"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        PlaceholderText="0" />
+
+                                    <TextBlock
+                                        Grid.Row="5"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="连接窗口 (MiB)" />
+                                    <TextBox
+                                        x:Name="txtQfastV2ConnWin"
+                                        Grid.Row="5"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        PlaceholderText="0" />
+
+                                    <TextBlock
+                                        Grid.Row="6"
+                                        Grid.Column="0"
+                                        Classes="FormLabel"
+                                        Text="防重放时间窗 (s)" />
+                                    <TextBox
+                                        x:Name="txtQfastV2ReplayWindow"
+                                        Grid.Row="6"
+                                        Grid.Column="1"
+                                        Width="220"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        PlaceholderText="300" />
+
+                                    <Button
+                                        x:Name="btnQfastV2ResetAdvanced"
+                                        Grid.Row="7"
+                                        Grid.Column="1"
+                                        Margin="{StaticResource Margin4}"
+                                        HorizontalAlignment="Left"
+                                        Content="恢复默认" />
+                                </Grid>
+                            </StackPanel>
+                        </Expander>
+                    </Grid>
+
+                    <Grid
                         x:Name="gridMux"
                         Grid.Row="3"
                         ColumnDefinitions="220,*">

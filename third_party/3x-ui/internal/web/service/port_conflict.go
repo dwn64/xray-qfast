@@ -27,7 +27,7 @@ const (
 func inboundTransports(protocol model.Protocol, streamSettings, settings string) transportBits {
 	// protocols that ignore streamSettings entirely.
 	switch protocol {
-	case model.Hysteria, model.WireGuard, model.AmneziaWG, model.TUIC, model.QFast:
+	case model.Hysteria, model.WireGuard, model.AmneziaWG, model.TUIC, model.QFast, model.QFastV2:
 		return transportUDP
 	case model.MTProto:
 		return transportTCP
@@ -50,7 +50,7 @@ func inboundTransports(protocol model.Protocol, streamSettings, settings string)
 		}
 	}
 	switch network {
-	case "kcp", "quic", "qfast":
+	case "kcp", "quic", "qfast", "qfastv2":
 		bits |= transportUDP
 	default:
 		bits |= transportTCP

@@ -71,6 +71,7 @@ const MULTI_CLIENT_PROTOCOLS = new Set([
   'tuic',
   'masque',
   'qfast',
+  'qfastv2',
 ]);
 
 const CLIENT_FORM_MODAL_Z_INDEX = 1000;

@@ -13,6 +13,7 @@ export const SHARE_LINK_SCHEMES = [
   'wg',
   'masque',
   'qfast',
+  'qfastv2',
   'vpn',
 ] as const;
 

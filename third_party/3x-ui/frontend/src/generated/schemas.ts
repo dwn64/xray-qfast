@@ -4696,7 +4696,8 @@ export const SCHEMAS: Record<string, unknown> = {
           "amneziawg",
           "tuic",
           "masque",
-          "qfast"
+          "qfast",
+          "qfastv2"
         ],
         "example": "vless",
         "type": "string"

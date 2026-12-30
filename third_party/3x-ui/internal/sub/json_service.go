@@ -158,7 +158,7 @@ func (s *SubJsonService) getJSON(subId, host string, alwaysReturnArray bool, obs
 	var hidden []subConfigEntry
 	// Prepare Inbounds
 	for _, inbound := range inbounds {
-		if subReq.isLegacySinglePSKQFast(inbound) {
+		if subReq.isLegacySinglePSKQFastAny(inbound) {
 			if inbound.ExcludeFromSub {
 				continue
 			}
@@ -836,6 +836,12 @@ func (s *SubJsonService) getConfig(subReq *SubService, inbound *model.Inbound, c
 			} else {
 				continue
 			}
+		case "qfastv2":
+			if qfastV2Ob := s.genQFastV2(subReq, inbound, newStream, client); qfastV2Ob != nil {
+				newOutbounds = append(newOutbounds, qfastV2Ob)
+			} else {
+				continue
+			}
 		case "wireguard":
 			wgOutbound := s.genWireguard(subReq, inbound, newStream, client)
 			if wgOutbound == nil {
@@ -1272,6 +1278,58 @@ func (s *SubJsonService) genQFast(subReq *SubService, inbound *model.Inbound, ne
 	}
 	outbound := Outbound{
 		Protocol: "qfast",
+		Tag:      "proxy",
+		Settings: map[string]any{
+			"address": inbound.Listen,
+			"port":    inbound.Port,
+			"psk":     psk,
+		},
+	}
+	outbound.StreamSettings, _ = json.MarshalIndent(streamOut, "", "  ")
+	result, _ := json.MarshalIndent(outbound, "", "  ")
+	return result
+}
+
+func (s *SubJsonService) genQFastV2(subReq *SubService, inbound *model.Inbound, newStream map[string]any, client model.Client) json_util.RawMessage {
+	psk := client.Password
+	qs, _ := newStream["qfastv2Settings"].(map[string]any)
+	if psk == "" && client.Email == "" && subReq.isLegacySinglePSKQFastV2(inbound) {
+		settings := subReq.linkSettings(inbound)
+		psk, _ = settings["psk"].(string)
+		if psk == "" && qs != nil {
+			psk, _ = qs["psk"].(string)
+		}
+	}
+	if psk == "" {
+		return nil
+	}
+	clientQS := map[string]any{}
+	for k, v := range qs {
+		switch k {
+		case "psk", "strictAntiAmplification", "maxIncomingStreams":
+			continue
+		case "maxMTU":
+			if f, ok := v.(float64); ok && f == 0 {
+				continue
+			}
+		}
+		clientQS[k] = v
+	}
+	if _, ok := clientQS["cipher"]; !ok || clientQS["cipher"] == "" {
+		clientQS["cipher"] = "aegis-128l"
+	}
+	if _, ok := clientQS["priority"]; !ok || clientQS["priority"] == "" {
+		if _, hasCC := clientQS["congestion"]; !hasCC {
+			clientQS["priority"] = "zero-retx"
+		}
+	}
+	streamOut := map[string]any{
+		"network":         "qfastv2",
+		"security":        "none",
+		"qfastv2Settings": clientQS,
+	}
+	outbound := Outbound{
+		Protocol: "qfastv2",
 		Tag:      "proxy",
 		Settings: map[string]any{
 			"address": inbound.Listen,

@@ -1,0 +1,35 @@
+{
+  "link": "qfastv2://user:sec%2Bret@[2001:db8::1]:8443?cipher=aes-128-gcm&priority=bandwidth&cc=brutal&up=50&down=200&loss_comp=1&fec=auto&fec_max=40&max_mtu=1360&rw=0&keepalive=0&idle=60&udp_idle=120&swin=32&cwin=64#Full-V2",
+  "outbound": {
+    "protocol": "qfastv2",
+    "tag": "Full-V2",
+    "settings": {
+      "address": "2001:db8::1",
+      "port": 8443,
+      "psk": "user:sec+ret"
+    },
+    "streamSettings": {
+      "network": "qfastv2",
+      "security": "none",
+      "qfastv2Settings": {
+        "cipher": "aes-128-gcm",
+        "priority": "bandwidth",
+        "congestion": "brutal",
+        "upMbps": 50,
+        "downMbps": 200,
+        "brutalLossComp": true,
+        "fec": {
+          "mode": "auto",
+          "maxOverhead": 40
+        },
+        "maxMTU": 1360,
+        "replayWindowSec": 0,
+        "keepAliveSec": 0,
+        "idleTimeoutSec": 60,
+        "udpIdleTimeoutSec": 120,
+        "streamReceiveWindow": 33554432,
+        "connReceiveWindow": 67108864
+      }
+    }
+  }
+}

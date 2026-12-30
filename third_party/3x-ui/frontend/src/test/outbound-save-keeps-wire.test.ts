@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { formValuesToWirePayload, rawOutboundToFormValues } from '@/lib/xray/outbound-form-adapter';
-import { normalizeQFastForWire } from '@/lib/xray/stream-wire-normalize';
+import { normalizeQFastForWire, normalizeQFastV2ForWire } from '@/lib/xray/stream-wire-normalize';
 
 type Raw = Record<string, unknown>;
 
@@ -244,6 +244,35 @@ describe('outbound save: qfast defaults', () => {
             flushMs: null,
             smallThreshold: 0,
             firstPktDup: undefined,
+          },
+        },
+        'outbound',
+      ),
+    ).toEqual({ cipher: 'aegis-128l', priority: 'zero-retx' });
+  });
+
+  it('omits all unset or default advanced qfastv2 fields so Xray-core defaults govern', () => {
+    expect(
+      normalizeQFastV2ForWire(
+        {
+          cipher: 'aegis-128l',
+          priority: 'zero-retx',
+          maxMTU: 0,
+          congestion: '',
+          upMbps: 0,
+          downMbps: null,
+          brutalLossComp: false,
+          replayWindowSec: null,
+          keepAliveSec: undefined,
+          idleTimeoutSec: 0,
+          udpIdleTimeoutSec: null,
+          streamReceiveWindow: 0,
+          connReceiveWindow: 0,
+          maxIncomingStreams: 2048,
+          strictAntiAmplification: true,
+          fec: {
+            mode: '',
+            maxOverhead: 0,
           },
         },
         'outbound',

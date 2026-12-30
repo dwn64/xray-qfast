@@ -11,18 +11,22 @@ import (
 )
 
 const (
-	maxDatagramSendQueueLen = 32
-	maxDatagramRcvQueueLen  = 128
+	maxDatagramSendQueueLen   = 32
+	maxDatagramRcvQueueLen    = 128
+	qfastV2DatagramSendQueue  = 256
+	qfastV2DatagramRcvQueue   = 1024
 )
 
 type datagramQueue struct {
-	sendMx    sync.Mutex
-	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
-	sent      chan struct{} // used to notify Add that a datagram was dequeued
+	sendMx     sync.Mutex
+	sendQueue  ringbuffer.RingBuffer[*wire.DatagramFrame]
+	maxSendLen int
+	sent       chan struct{} // used to notify Add that a datagram was dequeued
 
-	rcvMx    sync.Mutex
-	rcvQueue ringbuffer.RingBuffer[[]byte]
-	rcvd     chan struct{} // used to notify Receive that a new datagram was received
+	rcvMx     sync.Mutex
+	rcvQueue  ringbuffer.RingBuffer[[]byte]
+	maxRcvLen int
+	rcvd      chan struct{} // used to notify Receive that a new datagram was received
 
 	closeErr error
 	closed   chan struct{}
@@ -34,11 +38,26 @@ type datagramQueue struct {
 
 func newDatagramQueue(hasData func(), logger utils.Logger) *datagramQueue {
 	return &datagramQueue{
-		hasData: hasData,
-		rcvd:    make(chan struct{}, 1),
-		sent:    make(chan struct{}, 1),
-		closed:  make(chan struct{}),
-		logger:  logger,
+		maxSendLen: maxDatagramSendQueueLen,
+		maxRcvLen:  maxDatagramRcvQueueLen,
+		hasData:    hasData,
+		rcvd:       make(chan struct{}, 1),
+		sent:       make(chan struct{}, 1),
+		closed:     make(chan struct{}),
+		logger:     logger,
+	}
+}
+
+func (h *datagramQueue) SetLimits(sendLen, rcvLen int) {
+	if sendLen > 0 {
+		h.sendMx.Lock()
+		h.maxSendLen = sendLen
+		h.sendMx.Unlock()
+	}
+	if rcvLen > 0 {
+		h.rcvMx.Lock()
+		h.maxRcvLen = rcvLen
+		h.rcvMx.Unlock()
 	}
 }
 
@@ -52,9 +71,9 @@ func (h *datagramQueue) TryAdd(f *wire.DatagramFrame) (bool, error) {
 		return false, h.closeErr
 	default:
 	}
-	if h.sendQueue.Len() < maxDatagramSendQueueLen {
+	if h.sendQueue.Len() < h.maxSendLen {
 		h.sendQueue.PushBack(f)
-		if h.sendQueue.Len() < maxDatagramSendQueueLen {
+		if h.sendQueue.Len() < h.maxSendLen {
 			select {
 			case h.sent <- struct{}{}:
 			default:
@@ -81,11 +100,11 @@ func (h *datagramQueue) TryAddBytes(p []byte) (bool, error) {
 		return false, h.closeErr
 	default:
 	}
-	if h.sendQueue.Len() < maxDatagramSendQueueLen {
+	if h.sendQueue.Len() < h.maxSendLen {
 		data := make([]byte, len(p))
 		copy(data, p)
 		h.sendQueue.PushBack(&wire.DatagramFrame{DataLenPresent: true, Data: data})
-		if h.sendQueue.Len() < maxDatagramSendQueueLen {
+		if h.sendQueue.Len() < h.maxSendLen {
 			select {
 			case h.sent <- struct{}{}:
 			default:
@@ -106,7 +125,7 @@ func (h *datagramQueue) TryAddBytes(p []byte) (bool, error) {
 // NotifySpaceIfAvailable re-signals a waiting sender if sendQueue currently has free capacity.
 func (h *datagramQueue) NotifySpaceIfAvailable() {
 	h.sendMx.Lock()
-	hasSpace := h.sendQueue.Len() < maxDatagramSendQueueLen
+	hasSpace := h.sendQueue.Len() < h.maxSendLen
 	h.sendMx.Unlock()
 	if hasSpace {
 		select {
@@ -128,7 +147,7 @@ func (h *datagramQueue) WaitSpace(
 		return 1
 	default:
 	}
-	hasSpace := h.sendQueue.Len() < maxDatagramSendQueueLen
+	hasSpace := h.sendQueue.Len() < h.maxSendLen
 	h.sendMx.Unlock()
 	if hasSpace {
 		return 0
@@ -178,7 +197,7 @@ func (h *datagramQueue) AddContext(ctx context.Context, f *wire.DatagramFrame) e
 		if ctx != nil {
 			select {
 			case <-ctx.Done():
-				if h.sendQueue.Len() < maxDatagramSendQueueLen {
+				if h.sendQueue.Len() < h.maxSendLen {
 					select {
 					case h.sent <- struct{}{}:
 					default:
@@ -189,9 +208,9 @@ func (h *datagramQueue) AddContext(ctx context.Context, f *wire.DatagramFrame) e
 			default:
 			}
 		}
-		if h.sendQueue.Len() < maxDatagramSendQueueLen {
+		if h.sendQueue.Len() < h.maxSendLen {
 			h.sendQueue.PushBack(f)
-			if h.sendQueue.Len() < maxDatagramSendQueueLen {
+			if h.sendQueue.Len() < h.maxSendLen {
 				select {
 				case h.sent <- struct{}{}:
 				default:
@@ -250,7 +269,7 @@ func (h *datagramQueue) Pop() {
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	var queued bool
 	h.rcvMx.Lock()
-	if h.rcvQueue.Len() < maxDatagramRcvQueueLen {
+	if h.rcvQueue.Len() < h.maxRcvLen {
 		data := make([]byte, len(f.Data))
 		copy(data, f.Data)
 		h.rcvQueue.PushBack(data)

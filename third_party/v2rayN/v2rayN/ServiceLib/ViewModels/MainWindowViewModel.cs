@@ -35,6 +35,7 @@ public partial class MainWindowViewModel : MyReactiveObject
     public ReactiveCommand<RxVoid, RxVoid> AddNaiveServerCmd { get; }
     public ReactiveCommand<RxVoid, RxVoid> AddMasqueServerCmd { get; }
     public ReactiveCommand<RxVoid, RxVoid> AddQFastServerCmd { get; }
+    public ReactiveCommand<RxVoid, RxVoid> AddQFastV2ServerCmd { get; }
     public ReactiveCommand<RxVoid, RxVoid> AddCustomServerCmd { get; }
     public ReactiveCommand<RxVoid, RxVoid> AddCustomOutboundServerCmd { get; }
     public ReactiveCommand<RxVoid, RxVoid> AddPolicyGroupServerCmd { get; }
@@ -155,6 +156,10 @@ public partial class MainWindowViewModel : MyReactiveObject
         AddQFastServerCmd = ReactiveCommand.CreateFromTask(async () =>
         {
             await AddServerAsync(EConfigType.QFast);
+        });
+        AddQFastV2ServerCmd = ReactiveCommand.CreateFromTask(async () =>
+        {
+            await AddServerAsync(EConfigType.QFastV2);
         });
         AddCustomServerCmd = ReactiveCommand.CreateFromTask(async () =>
         {

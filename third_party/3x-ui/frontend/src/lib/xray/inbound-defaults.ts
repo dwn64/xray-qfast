@@ -434,6 +434,7 @@ export function createDefaultInboundSettings(protocol: string): AnyInboundSettin
     case 'masque':
       return createDefaultMasqueInboundSettings();
     case 'qfast':
+    case 'qfastv2':
       return createDefaultQFastInboundSettings();
     default:
       return null;

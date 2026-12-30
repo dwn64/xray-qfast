@@ -70,6 +70,11 @@ func (h *ReceivedPacketHandler) SetReorderThreshold(pktThreshold int) {
 	h.appDataPackets.SetReorderThreshold(pktThreshold)
 }
 
+// ForceQueueAck ensures an ACK (and any piggybacked QFAST_FEEDBACK) is queued immediately.
+func (h *ReceivedPacketHandler) ForceQueueAck() {
+	h.appDataPackets.ForceQueueAck()
+}
+
 func (h *ReceivedPacketHandler) DropPackets(encLevel protocol.EncryptionLevel) {
 	//nolint:exhaustive // 1-RTT packet number space is never dropped.
 	switch encLevel {

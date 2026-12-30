@@ -68,16 +68,26 @@ type PSKIdentity struct {
 	hasResetKey bool
 }
 
-// NewPSKIdentity constructs a PSKIdentity with precomputed HKDF IKM, AES CID-tag block cipher,
+// NewPSKIdentity constructs a V1 PSKIdentity with precomputed HKDF IKM, AES CID-tag block cipher,
 // and StatelessResetKey so multi-user 0-RTT probing locates users in O(1)-speed hardware AES.
 func NewPSKIdentity(id string, key []byte) PSKIdentity {
+	return NewPSKIdentityForVersion(id, key, 1)
+}
+
+// NewPSKIdentityV2 constructs an isolated QFAST V2 PSKIdentity using the v2 HKDF domain.
+func NewPSKIdentityV2(id string, key []byte) PSKIdentity {
+	return NewPSKIdentityForVersion(id, key, 2)
+}
+
+// NewPSKIdentityForVersion constructs a PSKIdentity scoped to protocol version ver (1 or 2).
+func NewPSKIdentityForVersion(id string, key []byte, ver uint8) PSKIdentity {
 	k := append([]byte(nil), key...)
 	return PSKIdentity{
 		ID:          id,
 		Key:         k,
-		ikm:         handshake.PrecomputePSKIKM(k),
-		tagCipher:   handshake.DerivePSKCIDTagCipher(k),
-		resetKey:    DerivePSKStatelessResetKey(k),
+		ikm:         handshake.PrecomputePSKIKMForVersion(k, ver),
+		tagCipher:   handshake.DerivePSKCIDTagCipherForVersion(k, ver),
+		resetKey:    DerivePSKStatelessResetKeyForVersion(k, ver),
 		hasResetKey: true,
 	}
 }
@@ -92,15 +102,20 @@ func (p PSKIdentity) MatchCIDTagScratch(cid, scratch []byte) bool {
 	return handshake.MatchPSKCIDTagScratch(p.tagCipher, cid, scratch)
 }
 
-func (p PSKIdentity) statelessResetKey() StatelessResetKey {
+func (p PSKIdentity) statelessResetKeyForVersion(ver uint8) StatelessResetKey {
 	if p.hasResetKey {
 		return p.resetKey
 	}
-	return DerivePSKStatelessResetKey(p.Key)
+	return DerivePSKStatelessResetKeyForVersion(p.Key, ver)
 }
 
 // PSKConfig configures handshake-less 0-RTT PSK mode.
 type PSKConfig struct {
+	// ProtocolVersion selects the cryptographically isolated wire protocol domain:
+	// 0 or 1 = QFAST V1 (legacy v1 HKDF labels, no native In-QUIC FEC frames, PMTUD disabled);
+	// 2      = QFAST V2 (isolated v2 HKDF labels, native In-QUIC sliding-window FEC, DPLPMTUD).
+	// V1 and V2 are strictly incompatible on the wire.
+	ProtocolVersion uint8
 	// Key is the pre-shared password/key bytes (required for DialPSK and single-key ListenPSK).
 	Key []byte
 	// KeyRing, when non-nil on ListenPSK, enables multi-user 0-RTT PSK authentication.
@@ -132,6 +147,12 @@ func normalizePSKConfig(c *PSKConfig) (*PSKConfig, error) {
 		return nil, errors.New("quicpsk: PSK key is required")
 	}
 	cp := *c
+	if cp.ProtocolVersion == 0 {
+		cp.ProtocolVersion = 1
+	}
+	if cp.ProtocolVersion != 1 && cp.ProtocolVersion != 2 {
+		return nil, errors.New("quicpsk: unsupported protocol version")
+	}
 	if len(c.Key) > 0 {
 		cp.Key = append([]byte(nil), c.Key...)
 	}
@@ -152,9 +173,14 @@ func normalizePSKConfig(c *PSKConfig) (*PSKConfig, error) {
 	return &cp, nil
 }
 
-// DerivePSKStatelessResetKey returns the deterministic StatelessResetKey derived from psk.
+// DerivePSKStatelessResetKey returns the deterministic StatelessResetKey derived from psk (V1 domain).
 func DerivePSKStatelessResetKey(psk []byte) StatelessResetKey {
-	return StatelessResetKey(handshake.DerivePSKResetKey(psk))
+	return DerivePSKStatelessResetKeyForVersion(psk, 1)
+}
+
+// DerivePSKStatelessResetKeyForVersion returns the domain-separated StatelessResetKey for version ver (1 or 2).
+func DerivePSKStatelessResetKeyForVersion(psk []byte, ver uint8) StatelessResetKey {
+	return StatelessResetKey(handshake.DerivePSKResetKeyForVersion(psk, ver))
 }
 
 // GeneratePSKConnID generates a stateless 20-byte connection ID:
@@ -346,7 +372,7 @@ func newPSKConnWithLogger(
 	s.receivedPacketHandler.EnableAdaptiveAck()
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
 	peerParams := staticPSKPeerParams(cid, conf, resetToken)
-	cs := handshake.NewPSKCryptoSetup(
+	cs := handshake.NewPSKCryptoSetupForVersion(
 		pskConf.Key,
 		cid,
 		pskConf.CipherSuite,
@@ -355,6 +381,7 @@ func newPSKConnWithLogger(
 		s.rttStats,
 		s.logger,
 		v,
+		pskConf.ProtocolVersion,
 	)
 	s.cryptoStreamHandler = cs
 	s.cryptoStreamManager = newCryptoStreamManager(s.initialStream, s.handshakeStream, s.oneRTTStream)
@@ -373,6 +400,20 @@ func newPSKConnWithLogger(
 		s.perspective,
 		false,
 	)
+	if pskConf.ProtocolVersion == 2 {
+		// Enable native QFAST V2 In-QUIC sliding-window FEC, expanded datagram queues & telemetry frames exclusively for V2.
+		s.datagramQueue.SetLimits(qfastV2DatagramSendQueue, qfastV2DatagramRcvQueue)
+		fecCfg := QFastFECConfig{Enabled: true, Priority: QFastPriorityZeroRetx}
+		if s.config.QFastFEC != nil {
+			fecCfg = *s.config.QFastFEC
+		}
+		s.qfastFEC = newQFastFECEngine(fecCfg)
+		s.frameParser.EnableQFastV2()
+		s.sentPacketHandler.SetFECHooks(s.qfastFEC)
+		if pp, ok := s.packer.(*packetPacker); ok {
+			pp.SetQFastFEC(s.qfastFEC)
+		}
+	}
 	if s.config.InitialConnectionReceiveWindow > pskStaticConnWindow {
 		// In 0-RTT PSK mode (no TLS transport parameters handshake), the remote peer starts
 		// with static InitialMaxData = pskStaticConnWindow (20 MiB). Advertise any larger local
@@ -404,14 +445,16 @@ func (t *Transport) DialPSK(ctx context.Context, addr net.Addr, pskConf *PSKConf
 	}
 	popConf := populateConfig(conf)
 	applyPSKLocalTransportFloors(popConf)
-	popConf.DisablePathMTUDiscovery = true
+	if normPSK.ProtocolVersion != 2 {
+		popConf.DisablePathMTUDiscovery = true
+	}
 	popConf.EnableDatagrams = true
 	popConf.DisablePathManager = true
 
 	t.mutex.Lock()
 	t.ConnectionIDLength = PSKConnIDLen
 	if t.StatelessResetKey == nil && len(normPSK.Key) > 0 && normPSK.KeyRing == nil {
-		rk := DerivePSKStatelessResetKey(normPSK.Key)
+		rk := DerivePSKStatelessResetKeyForVersion(normPSK.Key, normPSK.ProtocolVersion)
 		t.StatelessResetKey = &rk
 	}
 	t.mutex.Unlock()
@@ -421,7 +464,7 @@ func (t *Transport) DialPSK(ctx context.Context, addr net.Addr, pskConf *PSKConf
 
 	var cid protocol.ConnectionID
 	var conn *wrappedConn
-	tagCipher := handshake.DerivePSKCIDTagCipher(normPSK.Key)
+	tagCipher := handshake.DerivePSKCIDTagCipherForVersion(normPSK.Key, normPSK.ProtocolVersion)
 	connCtx, connCancel := context.WithCancelCause(context.Background())
 	for attempt := 0; attempt < 4; attempt++ {
 		cid, err = generatePSKConnIDWithTagCipher(time.Now(), tagCipher)
@@ -512,14 +555,16 @@ func (t *Transport) ListenPSK(pskConf *PSKConfig, conf *Config) (*PSKListener, e
 	}
 	popConf := populateConfig(conf)
 	applyPSKLocalTransportFloors(popConf)
-	popConf.DisablePathMTUDiscovery = true
+	if normPSK.ProtocolVersion != 2 {
+		popConf.DisablePathMTUDiscovery = true
+	}
 	popConf.EnableDatagrams = true
 	popConf.DisablePathManager = true
 
 	t.mutex.Lock()
 	t.ConnectionIDLength = PSKConnIDLen
 	if t.StatelessResetKey == nil && len(normPSK.Key) > 0 && normPSK.KeyRing == nil {
-		rk := DerivePSKStatelessResetKey(normPSK.Key)
+		rk := DerivePSKStatelessResetKeyForVersion(normPSK.Key, normPSK.ProtocolVersion)
 		t.StatelessResetKey = &rk
 	}
 	t.mutex.Unlock()
@@ -800,8 +845,8 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 				return false, false
 			}
 			probed++
-			pn, coldStartOK, decrypted := handshake.ProbePSKShortHeaderWithMidstate(
-				mid, cand.ikm, cand.Key, cid, s.pskConf.CipherSuite, p.data, probeBuf[:], true,
+			pn, coldStartOK, decrypted := handshake.ProbePSKShortHeaderWithMidstateForVersion(
+				mid, cand.ikm, cand.Key, cid, s.pskConf.CipherSuite, p.data, probeBuf[:], true, s.pskConf.ProtocolVersion,
 			)
 			if !decrypted {
 				return false, false
@@ -809,7 +854,7 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 			if !staleTS && !alreadySeen && coldStartOK && pn >= 0 && int64(pn) < s.pskConf.InitPNWindow {
 				matchedKey = cand.Key
 				matchedID = cand.ID
-				matchedResetKey = cand.statelessResetKey()
+				matchedResetKey = cand.statelessResetKeyForVersion(s.pskConf.ProtocolVersion)
 				hasMatchedResetKey = true
 				return true, false
 			}
@@ -817,7 +862,7 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 			// past the cold-start PN/KeyPhase window (e.g. after server restart): emit a
 			// per-user stateless reset so the client reconnects in 1 RTT without reflecting
 			// to unauthenticated attackers.
-			s.tr.sendStatelessResetWithKey(p, cand.statelessResetKey())
+			s.tr.sendStatelessResetWithKey(p, cand.statelessResetKeyForVersion(s.pskConf.ProtocolVersion))
 			return false, true
 		}
 
@@ -921,8 +966,8 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 		if staleTS || alreadySeen {
 			return false
 		}
-		pn, coldStartOK, decrypted := handshake.ProbePSKShortHeader(
-			nil, s.pskConf.Key, cid, s.pskConf.CipherSuite, p.data, probeBuf[:], false,
+		pn, coldStartOK, decrypted := handshake.ProbePSKShortHeaderWithMidstateForVersion(
+			nil, nil, s.pskConf.Key, cid, s.pskConf.CipherSuite, p.data, probeBuf[:], false, s.pskConf.ProtocolVersion,
 		)
 		if !decrypted || !coldStartOK || pn < 0 || int64(pn) >= s.pskConf.InitPNWindow {
 			return false
@@ -949,7 +994,7 @@ func (s *pskServer) handleUnknownShortHeader(p receivedPacket, cid protocol.Conn
 	if s.pskConf.KeyRing != nil {
 		rk := matchedResetKey
 		if !hasMatchedResetKey {
-			rk = DerivePSKStatelessResetKey(matchedKey)
+			rk = DerivePSKStatelessResetKeyForVersion(matchedKey, s.pskConf.ProtocolVersion)
 		}
 		connResetter = newStatelessResetter(&rk)
 	}

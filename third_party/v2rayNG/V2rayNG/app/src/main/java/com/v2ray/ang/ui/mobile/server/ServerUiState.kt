@@ -17,6 +17,7 @@ import com.v2ray.ang.AppConfig.WIREGUARD_LOCAL_REMOTE_DNS
 import com.v2ray.ang.AppConfig.XDRIVE_SERVICE_GOOGLE_DRIVE
 import com.v2ray.ang.dto.entities.ProfileItem
 import com.v2ray.ang.dto.entities.QfastConfig
+import com.v2ray.ang.dto.entities.QfastV2Config
 import com.v2ray.ang.enums.EConfigType
 import com.v2ray.ang.enums.NetworkType
 import com.v2ray.ang.extension.nullIfBlank
@@ -84,6 +85,7 @@ class ServerUiState(
     verifyPeerCertByName: String = "",
     pinnedCA256: String = "",
     qfast: QfastConfig? = null,
+    qfastv2: QfastV2Config? = null,
     isFetchingCert: Boolean = false
 ) {
     var configType by mutableStateOf(configType)
@@ -147,6 +149,7 @@ class ServerUiState(
     var verifyPeerCertByName by mutableStateOf(verifyPeerCertByName)
     var pinnedCA256 by mutableStateOf(pinnedCA256)
     var qfast by mutableStateOf(qfast ?: QfastConfig.default())
+    var qfastv2 by mutableStateOf(qfastv2 ?: QfastV2Config.default())
     var isFetchingCert by mutableStateOf(isFetchingCert)
 
     var isRemarksError by mutableStateOf(false)
@@ -235,7 +238,8 @@ class ServerUiState(
             echConfigList = echConfigList,
             verifyPeerCertByName = verifyPeerCertByName,
             pinnedCA256 = pinnedCA256,
-            qfast = if (configType == EConfigType.QFAST) qfast.normalized() else null
+            qfast = if (configType == EConfigType.QFAST) qfast.normalized() else null,
+            qfastv2 = if (configType == EConfigType.QFASTV2) qfastv2.normalized() else null
         )
     }
 
@@ -315,7 +319,8 @@ class ServerUiState(
                 echConfigList = initialConfig.echConfigList ?: "",
                 verifyPeerCertByName = initialConfig.verifyPeerCertByName ?: "",
                 pinnedCA256 = initialConfig.pinnedCA256 ?: "",
-                qfast = initialConfig.qfast?.normalized()
+                qfast = initialConfig.qfast?.normalized(),
+                qfastv2 = initialConfig.qfastv2?.normalized()
             )
 
         fun from(

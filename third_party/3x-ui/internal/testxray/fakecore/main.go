@@ -227,7 +227,7 @@ func serveTCPForward(ctx context.Context, ln net.Listener, target string) {
 
 func inboundProtoTransports(protocol string, settingsRaw, streamRaw json.RawMessage) (tcp, udp bool) {
 	switch strings.ToLower(protocol) {
-	case "wireguard", "hysteria", "masque", "qfast":
+	case "wireguard", "hysteria", "masque", "qfast", "qfastv2":
 		return false, true
 	case "socks", "mixed":
 		return true, false
@@ -257,7 +257,7 @@ func inboundProtoTransports(protocol string, settingsRaw, streamRaw json.RawMess
 		}
 		if json.Unmarshal(streamRaw, &st) == nil {
 			switch strings.ToLower(st.Network) {
-			case "kcp", "mkcp", "quic", "hysteria", "qfast":
+			case "kcp", "mkcp", "quic", "hysteria", "qfast", "qfastv2":
 				return false, true
 			case "xhttp", "splithttp":
 				if strings.EqualFold(st.Security, "tls") && len(st.TLSSettings.ALPN) == 1 && st.TLSSettings.ALPN[0] == "h3" {

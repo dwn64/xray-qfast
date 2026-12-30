@@ -59,7 +59,7 @@ test: ## 运行全量单元测试
 	cd '$(ROOT)/third_party/Xray-core'; \
 	go build ./...; \
 	echo "==> cd third_party/Xray-core && go test"; \
-	go test -count=1 ./transport/internet ./main/ ./app/dns/fakedns/... ./internal/quicpsk/... ./transport/internet/qfast/... ./proxy/qfast/... ./proxy/tun/...; \
+	go test -count=1 ./transport/internet ./main/ ./infra/conf/... ./app/dns/fakedns/... ./internal/quicpsk/... ./transport/internet/qfast/... ./transport/internet/qfastv2/... ./proxy/qfast/... ./proxy/qfastv2/... ./proxy/tun/...; \
 	cd '$(ROOT)/third_party/AndroidLibXrayLite'; \
 	echo "==> cd third_party/AndroidLibXrayLite && go test ./..."; \
 	go test -count=1 ./...; \
@@ -67,7 +67,7 @@ test: ## 运行全量单元测试
 		cd '$(ROOT)/third_party/3x-ui'; \
 		mkdir -p internal/web/dist && touch internal/web/dist/.gitkeep; \
 		echo "==> cd third_party/3x-ui && go test (qfast & core packages)"; \
-		go test -count=1 ./internal/database/model/... ./internal/sub/... ./internal/xray/...; \
+		go test -count=1 ./internal/database/model/... ./internal/sub/... ./internal/util/link/... ./internal/xray/...; \
 	fi; \
 	DOTNET_BIN="$$(source '$(ROOT)/scripts/lib.sh' && find_dotnet || true)"; \
 	if [ -n "$$DOTNET_BIN" ] && [ -f '$(ROOT)/third_party/v2rayN/v2rayN/ServiceLib.Tests/ServiceLib.Tests.csproj' ]; then \

@@ -42,6 +42,7 @@ const MULTI_CLIENT_PROTOCOLS = new Set([
   'tuic',
   'masque',
   'qfast',
+  'qfastv2',
 ]);
 
 const EMPTY: ClientBulkAddFormValues = {

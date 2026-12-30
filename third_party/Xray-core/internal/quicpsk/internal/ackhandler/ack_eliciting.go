@@ -10,6 +10,8 @@ func IsFrameTypeAckEliciting(t wire.FrameType) bool {
 		return false
 	case wire.FrameTypeConnectionClose, wire.FrameTypeApplicationClose:
 		return false
+	case wire.FrameTypeQFastFeedback, wire.FrameTypeOWDTS:
+		return false
 	default:
 		return true
 	}
@@ -17,9 +19,12 @@ func IsFrameTypeAckEliciting(t wire.FrameType) bool {
 
 // IsFrameAckEliciting returns true if the frame is ack-eliciting.
 func IsFrameAckEliciting(f wire.Frame) bool {
-	_, isAck := f.(*wire.AckFrame)
-	_, isConnectionClose := f.(*wire.ConnectionCloseFrame)
-	return !isAck && !isConnectionClose
+	switch f.(type) {
+	case *wire.AckFrame, *wire.ConnectionCloseFrame, *wire.QFastFeedbackFrame, *wire.OWDTSFrame:
+		return false
+	default:
+		return true
+	}
 }
 
 // HasAckElicitingFrames returns true if at least one frame is ack-eliciting.

@@ -87,6 +87,8 @@ import {
   MtprotoFields,
   QFastSettingsFields,
   QFastStreamFields,
+  QFastV2SettingsFields,
+  QFastV2StreamFields,
   ShadowsocksFields,
   TuicFields,
   TunFields,
@@ -309,7 +311,12 @@ export default function InboundFormModal({
     settings: typeof ssMethod === 'string' ? { method: ssMethod } : {},
   });
   const isLegacyQFastInbound = useMemo(() => {
-    if (protocol !== Protocols.QFAST || mode !== 'edit' || !dbInbound) return false;
+    if (
+      (protocol !== Protocols.QFAST && protocol !== Protocols.QFASTV2) ||
+      mode !== 'edit' ||
+      !dbInbound
+    )
+      return false;
     const raw =
       typeof dbInbound.settings === 'string'
         ? (() => {
@@ -341,6 +348,7 @@ export default function InboundFormModal({
     protocol !== Protocols.HYSTERIA &&
     protocol !== Protocols.MASQUE &&
     protocol !== Protocols.QFAST &&
+    protocol !== Protocols.QFASTV2 &&
     protocol !== Protocols.WIREGUARD &&
     protocol !== Protocols.TUNNEL &&
     protocol !== Protocols.TUIC;
@@ -618,6 +626,15 @@ export default function InboundFormModal({
             priority: 'zero-retx',
           },
         });
+      } else if (next === Protocols.QFASTV2) {
+        setV('streamSettings', {
+          network: 'qfastv2',
+          security: 'none',
+          qfastv2Settings: {
+            cipher: 'aegis-128l',
+            priority: 'zero-retx',
+          },
+        });
       } else if (next === Protocols.WIREGUARD || next === Protocols.TUNNEL) {
         setV('streamSettings', { security: 'none' });
       } else if (isProxyInbound(next)) {
@@ -628,6 +645,7 @@ export default function InboundFormModal({
           current?.network === 'hysteria' ||
           current?.network === 'masque' ||
           current?.network === 'qfast' ||
+          current?.network === 'qfastv2' ||
           !current?.network
         ) {
           setV('streamSettings', { network: 'tcp', security: 'none', tcpSettings: {} });
@@ -963,6 +981,8 @@ export default function InboundFormModal({
 
       {protocol === Protocols.QFAST && isLegacyQFastInbound && <QFastSettingsFields />}
 
+      {protocol === Protocols.QFASTV2 && isLegacyQFastInbound && <QFastV2SettingsFields />}
+
       {protocol === Protocols.TUN && <TunFields />}
 
       {protocol === Protocols.TUNNEL && <TunnelFields />}
@@ -1113,6 +1133,8 @@ export default function InboundFormModal({
 
       {protocol === Protocols.QFAST && <QFastStreamFields />}
 
+      {protocol === Protocols.QFASTV2 && <QFastV2StreamFields />}
+
       {hasSelectableTransport && (
         <>
           {network === 'tcp' && <RawForm />}
@@ -1139,23 +1161,26 @@ export default function InboundFormModal({
 
       {/* Transport masks don't apply to tunnel (a transparent forwarder), so
           its stream tab is just sockopt + TProxy. No proxy client applies one either. */}
-      {protocol !== Protocols.TUNNEL && protocol !== Protocols.QFAST && !proxyInbound && (
-        <Controller
-          control={control}
-          name="streamSettings.finalmask"
-          render={({ field }) => (
-            <FinalMaskField
-              key={`${protocol}:${network}`}
-              value={field.value}
-              onChange={field.onChange}
-              network={network}
-              protocol={protocol}
-              side="server"
-              onKcpMtu={(mtu) => setV('streamSettings.kcpSettings.mtu', mtu)}
-            />
-          )}
-        />
-      )}
+      {protocol !== Protocols.TUNNEL &&
+        protocol !== Protocols.QFAST &&
+        protocol !== Protocols.QFASTV2 &&
+        !proxyInbound && (
+          <Controller
+            control={control}
+            name="streamSettings.finalmask"
+            render={({ field }) => (
+              <FinalMaskField
+                key={`${protocol}:${network}`}
+                value={field.value}
+                onChange={field.onChange}
+                network={network}
+                protocol={protocol}
+                side="server"
+                onKcpMtu={(mtu) => setV('streamSettings.kcpSettings.mtu', mtu)}
+              />
+            )}
+          />
+        )}
     </>
   );
 
@@ -1405,7 +1430,8 @@ export default function InboundFormModal({
                       },
                       ...(protocol !== Protocols.WIREGUARD &&
                       protocol !== Protocols.TUNNEL &&
-                      protocol !== Protocols.QFAST
+                      protocol !== Protocols.QFAST &&
+                      protocol !== Protocols.QFASTV2
                         ? [
                             {
                               key: 'security',

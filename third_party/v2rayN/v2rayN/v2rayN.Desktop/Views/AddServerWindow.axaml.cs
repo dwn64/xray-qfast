@@ -17,6 +17,7 @@ public partial class AddServerWindow : WindowBase<AddServerViewModel>
         btnGUID.Click += btnGUID_Click;
         btnGUID5.Click += btnGUID_Click;
         WireQfastUiEvents();
+        WireQfastV2UiEvents();
 
         cmbCoreType.ItemsSource = Global.CoreTypes.AppendEmpty();
         cmbNetwork.ItemsSource = Global.Networks;
@@ -176,6 +177,26 @@ public partial class AddServerWindow : WindowBase<AddServerViewModel>
                             this.Bind(ViewModel, vm => vm.QfastStreamWindowMb, v => v.txtQfastStreamWin.Text).DisposeWith(currentTypeDisposables);
                             this.Bind(ViewModel, vm => vm.QfastConnWindowMb, v => v.txtQfastConnWin.Text).DisposeWith(currentTypeDisposables);
                             UpdateQfastUiState();
+                            break;
+
+                        case EConfigType.QFastV2:
+                            this.Bind(ViewModel, vm => vm.SelectedSource.Password, v => v.txtQfastV2Psk.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2Priority, v => v.cmbQfastV2Priority.SelectedValue).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2Cipher, v => v.cmbQfastV2Cipher.SelectedValue).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.CongestionControl, v => v.cmbQfastV2Congestion.SelectedValue).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.UpMbps, v => v.txtQfastV2UpMbps.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.DownMbps, v => v.txtQfastV2DownMbps.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2BrutalLossComp, v => v.togQfastV2LossComp.IsChecked).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2FecMode, v => v.cmbQfastV2FecMode.SelectedValue).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2FecMaxOverhead, v => v.txtQfastV2FecMaxOverhead.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2MaxMtu, v => v.txtQfastV2MaxMtu.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2ReplayWindowSec, v => v.txtQfastV2ReplayWindow.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2KeepAliveSec, v => v.txtQfastV2KeepAlive.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2IdleTimeoutSec, v => v.txtQfastV2IdleTimeout.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2UdpIdleTimeoutSec, v => v.txtQfastV2UdpIdleTimeout.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2StreamWindowMb, v => v.txtQfastV2StreamWin.Text).DisposeWith(currentTypeDisposables);
+                            this.Bind(ViewModel, vm => vm.QfastV2ConnWindowMb, v => v.txtQfastV2ConnWin.Text).DisposeWith(currentTypeDisposables);
+                            UpdateQfastV2UiState();
                             break;
                     }
                 })
@@ -400,6 +421,34 @@ public partial class AddServerWindow : WindowBase<AddServerViewModel>
                     || ViewModel.QfastConnWindowMb > 0
                     || ViewModel.QfastReplayWindowSec != QfastFmt.DefaultReplayWindowSec);
                 UpdateQfastUiState();
+                break;
+
+            case EConfigType.QFastV2:
+                gridQFastV2.IsVisible = true;
+                sepa2.IsVisible = false;
+                gridTransport.IsVisible = false;
+                gridTls.IsVisible = false;
+                gridFinalmask.IsVisible = false;
+                cmbCoreType.IsEnabled = false;
+                cmbQfastV2Priority.ItemsSource = Global.QfastV2Priorities;
+                cmbQfastV2Cipher.ItemsSource = Global.QfastV2Ciphers;
+                cmbQfastV2Congestion.ItemsSource = Global.QfastV2CongestionControls;
+                cmbQfastV2FecMode.ItemsSource = Global.QfastV2FecModes;
+                expQfastV2Advanced.IsExpanded = ViewModel is not null && (
+                    QfastV2Fmt.NormalizeCongestion(ViewModel.CongestionControl) != QfastV2Fmt.DefaultCongestion
+                    || (ViewModel.UpMbps ?? 0) > 0
+                    || (ViewModel.DownMbps ?? 0) > 0
+                    || (QfastV2Fmt.NormalizeCongestion(ViewModel.CongestionControl) == "brutal" && ViewModel.QfastV2BrutalLossComp)
+                    || QfastV2Fmt.NormalizeFecMode(ViewModel.QfastV2FecMode) != QfastV2Fmt.DefaultFecMode
+                    || ViewModel.QfastV2FecMaxOverhead > 0
+                    || (ViewModel.QfastV2MaxMtu != QfastV2Fmt.DefaultMaxMtu && ViewModel.QfastV2MaxMtu != QfastV2Fmt.DefaultMaxMtuValue)
+                    || ViewModel.QfastV2KeepAliveSec != QfastV2Fmt.DefaultKeepAliveSec
+                    || ViewModel.QfastV2IdleTimeoutSec != QfastV2Fmt.DefaultIdleTimeoutSec
+                    || ViewModel.QfastV2UdpIdleTimeoutSec != QfastV2Fmt.DefaultUdpIdleTimeoutSec
+                    || ViewModel.QfastV2StreamWindowMb > 0
+                    || ViewModel.QfastV2ConnWindowMb > 0
+                    || ViewModel.QfastV2ReplayWindowSec != QfastV2Fmt.DefaultReplayWindowSec);
+                UpdateQfastV2UiState();
                 break;
         }
 
@@ -655,5 +704,45 @@ public partial class AddServerWindow : WindowBase<AddServerViewModel>
         {
             _suppressQfastPrioritySync = false;
         }
+    }
+
+    private void WireQfastV2UiEvents()
+    {
+        cmbQfastV2Congestion.SelectionChanged += (_, _) => UpdateQfastV2UiState();
+        cmbQfastV2FecMode.SelectionChanged += (_, _) => UpdateQfastV2UiState();
+
+        btnQfastV2ResetAdvanced.Click += (_, _) =>
+        {
+            if (ViewModel is null)
+            {
+                return;
+            }
+            ViewModel.CongestionControl = QfastV2Fmt.DefaultCongestion;
+            ViewModel.UpMbps = 0;
+            ViewModel.DownMbps = 0;
+            ViewModel.QfastV2BrutalLossComp = false;
+            ViewModel.QfastV2FecMode = QfastV2Fmt.DefaultFecMode;
+            ViewModel.QfastV2FecMaxOverhead = QfastV2Fmt.DefaultFecMaxOverhead;
+            ViewModel.QfastV2MaxMtu = QfastV2Fmt.DefaultMaxMtu;
+            ViewModel.QfastV2KeepAliveSec = QfastV2Fmt.DefaultKeepAliveSec;
+            ViewModel.QfastV2IdleTimeoutSec = QfastV2Fmt.DefaultIdleTimeoutSec;
+            ViewModel.QfastV2UdpIdleTimeoutSec = QfastV2Fmt.DefaultUdpIdleTimeoutSec;
+            ViewModel.QfastV2StreamWindowMb = QfastV2Fmt.DefaultStreamWindowMb;
+            ViewModel.QfastV2ConnWindowMb = QfastV2Fmt.DefaultConnWindowMb;
+            ViewModel.QfastV2ReplayWindowSec = QfastV2Fmt.DefaultReplayWindowSec;
+            UpdateQfastV2UiState();
+        };
+    }
+
+    private void UpdateQfastV2UiState()
+    {
+        var cc = QfastV2Fmt.NormalizeCongestion(cmbQfastV2Congestion.SelectedItem?.ToString() ?? ViewModel?.CongestionControl);
+        var fecMode = QfastV2Fmt.NormalizeFecMode(cmbQfastV2FecMode.SelectedItem?.ToString() ?? ViewModel?.QfastV2FecMode);
+
+        var isBrutal = cc == "brutal";
+        lblQfastV2LossComp.IsVisible = isBrutal;
+        togQfastV2LossComp.IsVisible = isBrutal;
+
+        pnlQfastV2FecAuto.IsVisible = fecMode == "auto";
     }
 }

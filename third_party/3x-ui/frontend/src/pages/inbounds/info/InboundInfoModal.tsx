@@ -10,6 +10,7 @@ import { InfinityIcon } from '@/components/ui';
 import { useDatepicker } from '@/hooks/useDatepicker';
 import {
   genQFastInboundLinks,
+  genQFastV2InboundLinks,
   wireguardServerPublicKey,
   type QFastEndpointLink,
 } from '@/lib/xray/inbound-link';
@@ -174,7 +175,13 @@ export default function InboundInfoModal({
             clientPassword: clientSet?.password,
             clientEmail: clientSet?.email,
           })
-        : [],
+        : input && info.protocol === Protocols.QFASTV2
+          ? genQFastV2InboundLinks({
+              ...input,
+              clientPassword: clientSet?.password,
+              clientEmail: clientSet?.email,
+            })
+          : [],
     );
 
     if (clientSet?.subId) {
@@ -496,34 +503,43 @@ export default function InboundInfoModal({
         </>
       )}
 
-      {inbound.protocol === Protocols.QFAST && clientSettings && qfastLinks.length > 0 && (
-        <>
-          <Divider>{t('pages.inbounds.copyLink')}</Divider>
-          {qfastLinks.map((item, idx) => (
-            <Fragment key={`qfast-client-link-${idx}`}>
-              <QrPanel
-                value={item.link}
-                remark={item.remark || clientSettings.email || dbInbound.remark || 'QFast'}
-                size={260}
-              />
-              <div className="link-panel">
-                <div className="link-panel-header">
-                  <Tag color="cyan">QFast</Tag>
-                  <Tooltip title={t('copy')}>
-                    <Button
-                      size="small"
-                      icon={<CopyOutlined aria-hidden />}
-                      aria-label={t('copy')}
-                      onClick={() => copyText(item.link, t)}
-                    />
-                  </Tooltip>
+      {(inbound.protocol === Protocols.QFAST || inbound.protocol === Protocols.QFASTV2) &&
+        clientSettings &&
+        qfastLinks.length > 0 && (
+          <>
+            <Divider>{t('pages.inbounds.copyLink')}</Divider>
+            {qfastLinks.map((item, idx) => (
+              <Fragment key={`qfast-client-link-${idx}`}>
+                <QrPanel
+                  value={item.link}
+                  remark={
+                    item.remark ||
+                    clientSettings.email ||
+                    dbInbound.remark ||
+                    (inbound.protocol === Protocols.QFASTV2 ? 'QFAST V2' : 'QFast')
+                  }
+                  size={260}
+                />
+                <div className="link-panel">
+                  <div className="link-panel-header">
+                    <Tag color="cyan">
+                      {inbound.protocol === Protocols.QFASTV2 ? 'QFAST V2' : 'QFast'}
+                    </Tag>
+                    <Tooltip title={t('copy')}>
+                      <Button
+                        size="small"
+                        icon={<CopyOutlined aria-hidden />}
+                        aria-label={t('copy')}
+                        onClick={() => copyText(item.link, t)}
+                      />
+                    </Tooltip>
+                  </div>
+                  <code className="link-panel-text">{item.link}</code>
                 </div>
-                <code className="link-panel-text">{item.link}</code>
-              </div>
-            </Fragment>
-          ))}
-        </>
-      )}
+              </Fragment>
+            ))}
+          </>
+        )}
 
       {showSubscriptionTab && (
         <>
@@ -1028,6 +1044,85 @@ export default function InboundInfoModal({
                   <div className="link-panel">
                     <div className="link-panel-header">
                       <Tag color="cyan">QFast</Tag>
+                      <Tooltip title={t('copy')}>
+                        <Button
+                          size="small"
+                          icon={<CopyOutlined aria-hidden />}
+                          aria-label={t('copy')}
+                          onClick={() => copyText(item.link, t)}
+                        />
+                      </Tooltip>
+                    </div>
+                    <code className="link-panel-text">{item.link}</code>
+                  </div>
+                </Fragment>
+              ))}
+            </>
+          )}
+        </>
+      )}
+
+      {inbound.protocol === Protocols.QFASTV2 && inbound.settings && (
+        <>
+          <dl className="info-list info-list-block">
+            {inbound.clients.length === 0 && Boolean(inbound.settings.psk) && (
+              <div className="info-row">
+                <dt>{t('pages.inbounds.form.qfastv2.psk')}</dt>
+                <dd className="value-block">
+                  <code className="value-code">{String(inbound.settings.psk ?? '')}</code>
+                  <Tooltip title={t('copy')}>
+                    <Button
+                      size="small"
+                      className="value-copy"
+                      icon={<CopyOutlined aria-hidden />}
+                      aria-label={t('copy')}
+                      onClick={() => copyText(inbound.settings.psk, t)}
+                    />
+                  </Tooltip>
+                </dd>
+              </div>
+            )}
+            <div className="info-row">
+              <dt>{t('pages.inbounds.form.qfastv2.cipher')}</dt>
+              <dd>
+                <Tag color="green">
+                  {String(inbound.stream.qfastv2Settings?.cipher || 'aegis-128l')}
+                </Tag>
+              </dd>
+            </div>
+            <div className="info-row">
+              <dt>{t('pages.inbounds.form.qfastv2.priority')}</dt>
+              <dd>
+                <Tag color="blue">
+                  {String(inbound.stream.qfastv2Settings?.priority || 'zero-retx')}
+                </Tag>
+              </dd>
+            </div>
+            <div className="info-row">
+              <dt>{t('pages.inbounds.form.qfastv2.maxMtu')}</dt>
+              <dd>
+                <Tag>
+                  {typeof inbound.stream.qfastv2Settings?.maxMTU === 'number' &&
+                  inbound.stream.qfastv2Settings.maxMTU > 0
+                    ? inbound.stream.qfastv2Settings.maxMTU
+                    : '1452'}
+                </Tag>
+              </dd>
+            </div>
+          </dl>
+          {!clientSettings && inbound.clients.length === 0 && qfastLinks.length > 0 && (
+            <>
+              <Divider>{t('pages.inbounds.copyLink')}</Divider>
+              {qfastLinks.map((item, idx) => (
+                <Fragment key={`qfastv2-link-${idx}`}>
+                  <QrPanel
+                    value={item.link}
+                    remark={item.remark || dbInbound.remark || 'QFAST V2'}
+                    size={260}
+                  />
+                  <div className="link-panel">
+                    <div className="link-panel-header">
+                      <Tag color="cyan">QFAST V2</Tag>
                       <Tooltip title={t('copy')}>
                         <Button
                           size="small"

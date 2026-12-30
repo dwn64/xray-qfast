@@ -1086,8 +1086,9 @@ func (e *inboundClientValidationError) Error() string { return e.cause.Error() }
 func (e *inboundClientValidationError) Unwrap() error { return e.cause }
 
 var (
-	errTuicDuplicateUUID = errors.New("TUIC: duplicate client UUID within inbound")
-	errQFastDuplicatePSK = errors.New("QFast: duplicate client password/PSK within inbound")
+	errTuicDuplicateUUID   = errors.New("TUIC: duplicate client UUID within inbound")
+	errQFastDuplicatePSK   = errors.New("QFast: duplicate client password/PSK within inbound")
+	errQFastV2DuplicatePSK = errors.New("QFAST V2: duplicate client password/PSK within inbound")
 )
 
 // validateProtocolClients runs inside the write every path linking clients to an inbound
@@ -1101,12 +1102,14 @@ func (s *ClientService) validateProtocolClients(tx *gorm.DB, protocol model.Prot
 			return &inboundClientValidationError{inboundID, err}
 		}
 	case model.QFast:
-		return s.validateQFastIdentities(tx, inboundID, changed, detached, prune)
+		return s.validateQFastIdentities(tx, inboundID, changed, detached, prune, errQFastDuplicatePSK)
+	case model.QFastV2:
+		return s.validateQFastIdentities(tx, inboundID, changed, detached, prune, errQFastV2DuplicatePSK)
 	}
 	return nil
 }
 
-func (s *ClientService) validateQFastIdentities(tx *gorm.DB, inboundID int, changed []model.Client, detached []string, prune bool) error {
+func (s *ClientService) validateQFastIdentities(tx *gorm.DB, inboundID int, changed []model.Client, detached []string, prune bool, dupErr error) error {
 	candidates := append([]model.Client(nil), changed...)
 	if !prune {
 		current, err := s.ListForInbound(tx, inboundID)
@@ -1133,7 +1136,7 @@ func (s *ClientService) validateQFastIdentities(tx *gorm.DB, inboundID int, chan
 		}
 		emailKey := strings.ToLower(strings.TrimSpace(client.Email))
 		if owner, exists := seen[client.Password]; exists && owner != emailKey {
-			return &inboundClientValidationError{inboundID, errQFastDuplicatePSK}
+			return &inboundClientValidationError{inboundID, dupErr}
 		}
 		seen[client.Password] = emailKey
 	}

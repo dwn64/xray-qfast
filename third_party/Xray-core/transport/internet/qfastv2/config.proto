@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package xray.transport.internet.qfastv2;
+option csharp_namespace = "Xray.Transport.Internet.Qfastv2";
+option go_package = "github.com/xtls/xray-core/transport/internet/qfastv2";
+option java_package = "com.xray.transport.internet.qfastv2";
+option java_multiple_files = true;
+
+message FECConfig {
+  string mode = 1;         // "auto" (default), "off"
+  uint32 max_overhead = 2; // max redundancy percent (0=priority default, 1..100)
+}
+
+message Config {
+  string psk = 1;                    // optional fallback if not supplied via proxy settings
+  string cipher = 2;                 // "aegis-128l" (default), "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"
+  string priority = 3;               // "zero-retx" (default), "bandwidth"
+  uint32 max_mtu = 4;                // optional QUIC/UDP max payload size ceiling for DPLPMTUD (0=1452, or 1200..1452)
+  string congestion = 5;             // "auto" (default BBRv3-QFast), "brutal", "reno"
+  uint64 up_mbps = 6;                // optional uplink wire cap / Brutal target (Mbps)
+  uint64 down_mbps = 7;              // optional downlink wire cap / Brutal target sent in TLV v2 (Mbps)
+  bool brutal_loss_comp = 8;         // optional Brutal loss compensation
+  FECConfig fec = 9;
+  int32 replay_window_sec = 10;      // default 300; <0 disables timestamp check
+  bool disable_replay_timestamp = 11;
+  uint32 idle_timeout_sec = 12;      // default 30
+  uint32 keep_alive_sec = 13;        // default 10 (0 if disable_keep_alive)
+  bool disable_keep_alive = 14;
+  uint32 udp_idle_timeout_sec = 15;  // default 60
+  uint64 stream_receive_window = 16; // default 8 MiB
+  uint64 conn_receive_window = 17;   // default 20 MiB
+  int64 max_incoming_streams = 18;   // default 2048
+  bool strict_anti_amplification = 19;
+}

@@ -19,14 +19,16 @@ function inboundTransports(
     protocol === 'wireguard' ||
     protocol === 'amneziawg' ||
     protocol === 'tuic' ||
-    protocol === 'qfast'
+    protocol === 'qfast' ||
+    protocol === 'qfastv2'
   )
     return UDP;
   if (protocol === 'masque') return masqueTransports(streamSettings);
 
   let bits: TransportBits = 0;
   const network = asString(streamSettings?.network);
-  if (network === 'kcp' || network === 'quic' || network === 'qfast') bits |= UDP;
+  if (network === 'kcp' || network === 'quic' || network === 'qfast' || network === 'qfastv2')
+    bits |= UDP;
   else bits |= TCP;
 
   if (settings) {

@@ -193,7 +193,7 @@ public sealed class AppManager
 
     public ECoreType GetCoreType(ProfileItem? profileItem, EConfigType eConfigType)
     {
-        if (eConfigType == EConfigType.QFast)
+        if (eConfigType is EConfigType.QFast or EConfigType.QFastV2)
         {
             return ECoreType.Xray;
         }

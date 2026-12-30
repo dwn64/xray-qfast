@@ -19,6 +19,7 @@ const STREAM_PROTOCOLS = [
   'tunnel',
   'masque',
   'qfast',
+  'qfastv2',
 ];
 // The core dials an upstream HTTP or SOCKS proxy through the outbound's stream, TLS included.
 // Outbound only: what an inbound of these protocols may have is decided by the lists above.
@@ -58,7 +59,7 @@ export function canEnableOutboundTls(values: CapabilityProtocolSlice): boolean {
 // xray-core dials hysteria over QUIC, and masque too unless its ALPN offers h2 without h3
 // (transport/internet/masque/dialer.go usesHTTP2).
 export function dialsOverQuic(network: string | undefined, alpn: readonly string[] = []): boolean {
-  if (network === 'hysteria' || network === 'qfast') return true;
+  if (network === 'hysteria' || network === 'qfast' || network === 'qfastv2') return true;
   return network === 'masque' && !(alpn.includes('h2') && !alpn.includes('h3'));
 }
 

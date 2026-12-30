@@ -20,6 +20,7 @@ var usersKey = map[model.Protocol]string{
 	model.Hysteria:    "clients",
 	model.MASQUE:      "clients",
 	model.QFast:       "clients",
+	model.QFastV2:     "clients",
 }
 
 // canonicalizeSettingsUsers stores a posted "users" list under the panel's own name. As in the core,

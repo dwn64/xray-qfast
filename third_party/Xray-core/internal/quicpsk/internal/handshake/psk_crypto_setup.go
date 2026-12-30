@@ -24,39 +24,68 @@ import (
 	"github.com/xtls/xray-core/internal/quicpsk/internal/wire"
 )
 
-const (
-	pskIKMPrefix   = "qfast-psk-v1|"
-	pskClientLabel = "qfast-c2s-v1"
-	pskServerLabel = "qfast-s2c-v1"
-	pskResetLabel  = "qfast-reset-key-v1"
-	pskCIDTagLabel = "qfast-cid-tag-v1"
-)
+type pskDomain struct {
+	ikmPrefix       string
+	clientLabel     string
+	serverLabel     string
+	resetLabel      string
+	cidTagLabel     string
+	clientLabelByte []byte
+	cidTagLabelByte []byte
+}
 
 var (
-	pskClientLabelBytes = []byte(pskClientLabel)
-	pskCIDTagLabelBytes = []byte(pskCIDTagLabel)
+	pskDomainV1 = pskDomain{
+		ikmPrefix:       "qfast-psk-v1|",
+		clientLabel:     "qfast-c2s-v1",
+		serverLabel:     "qfast-s2c-v1",
+		resetLabel:      "qfast-reset-key-v1",
+		cidTagLabel:     "qfast-cid-tag-v1",
+		clientLabelByte: []byte("qfast-c2s-v1"),
+		cidTagLabelByte: []byte("qfast-cid-tag-v1"),
+	}
+	pskDomainV2 = pskDomain{
+		ikmPrefix:       "qfast-psk-v2|",
+		clientLabel:     "qfast-c2s-v2",
+		serverLabel:     "qfast-s2c-v2",
+		resetLabel:      "qfast-reset-key-v2",
+		cidTagLabel:     "qfast-cid-tag-v2",
+		clientLabelByte: []byte("qfast-c2s-v2"),
+		cidTagLabelByte: []byte("qfast-cid-tag-v2"),
+	}
 )
 
-// DerivePSKCIDTagCipher pre-derives and expands an AES-128 block cipher used to stamp and
+func pskDomainForVersion(ver uint8) *pskDomain {
+	if ver == 2 {
+		return &pskDomainV2
+	}
+	return &pskDomainV1
+}
+
+// DerivePSKCIDTagCipher pre-derives and expands an AES-128 block cipher (QFAST V1 domain) used to stamp and
 // verify a 4-byte PRF-blinded user hint in ConnID[16:20] = AES(tagKey, ConnID[0:16])[:4].
-// Indistinguishable from uniform random bytes to observers without psk, while letting multi-user
-// servers locate the matching user in ~2ns via hardware AES instructions.
 func DerivePSKCIDTagCipher(psk []byte) cipher.Block {
+	return DerivePSKCIDTagCipherForVersion(psk, 1)
+}
+
+// DerivePSKCIDTagCipherForVersion derives the CID-tag AES-128 cipher for protocol version ver (1 or 2).
+func DerivePSKCIDTagCipherForVersion(psk []byte, ver uint8) cipher.Block {
 	if len(psk) == 0 {
 		return nil
 	}
+	dom := pskDomainForVersion(ver)
 	var ikmStack [128]byte
 	var ikm []byte
-	if need := len(pskIKMPrefix) + len(psk); need <= len(ikmStack) {
-		copy(ikmStack[:], pskIKMPrefix)
-		copy(ikmStack[len(pskIKMPrefix):], psk)
+	if need := len(dom.ikmPrefix) + len(psk); need <= len(ikmStack) {
+		copy(ikmStack[:], dom.ikmPrefix)
+		copy(ikmStack[len(dom.ikmPrefix):], psk)
 		ikm = ikmStack[:need]
 	} else {
-		ikm = PrecomputePSKIKM(psk)
+		ikm = PrecomputePSKIKMForVersion(psk, ver)
 	}
-	prk := hkdf.Extract(sha256.New, ikm, pskCIDTagLabelBytes)
+	prk := hkdf.Extract(sha256.New, ikm, dom.cidTagLabelByte)
 	var tagKey [16]byte
-	hkdfExpandSingleBlock(crypto.SHA256, prk, pskCIDTagLabelBytes, tagKey[:])
+	hkdfExpandSingleBlock(crypto.SHA256, prk, dom.cidTagLabelByte, tagKey[:])
 	blk, err := aes.NewCipher(tagKey[:])
 	if err != nil {
 		return nil
@@ -247,9 +276,15 @@ func (m *PSKProbeMidstate) expandLabelInto(secret []byte, label string, dst []by
 // PrecomputePSKIKM builds the immutable HKDF input keying material ("qfast-psk-v1|" || psk)
 // once per user so multi-user probing avoids repeated per-packet allocations.
 func PrecomputePSKIKM(psk []byte) []byte {
-	ikm := make([]byte, len(pskIKMPrefix)+len(psk))
-	copy(ikm, pskIKMPrefix)
-	copy(ikm[len(pskIKMPrefix):], psk)
+	return PrecomputePSKIKMForVersion(psk, 1)
+}
+
+// PrecomputePSKIKMForVersion builds domain-separated HKDF input keying material for version ver (1 or 2).
+func PrecomputePSKIKMForVersion(psk []byte, ver uint8) []byte {
+	dom := pskDomainForVersion(ver)
+	ikm := make([]byte, len(dom.ikmPrefix)+len(psk))
+	copy(ikm, dom.ikmPrefix)
+	copy(ikm[len(dom.ikmPrefix):], psk)
 	return ikm
 }
 
@@ -350,12 +385,11 @@ func ProbePSKShortHeader(
 	raw, scratch []byte,
 	allowPhase1Reset bool,
 ) (pn protocol.PacketNumber, coldStartOK, decrypted bool) {
-	return ProbePSKShortHeaderWithMidstate(nil, ikm, psk, cid, cipherSuiteID, raw, scratch, allowPhase1Reset)
+	return ProbePSKShortHeaderWithMidstateForVersion(nil, ikm, psk, cid, cipherSuiteID, raw, scratch, allowPhase1Reset, 1)
 }
 
-// ProbePSKShortHeaderWithMidstate authenticates an unknown short-header packet against one PSK candidate,
-// optionally reusing a precomputed per-packet cid HMAC midstate to avoid per-user hash allocations and
-// redundant ipad/opad block compressions.
+// ProbePSKShortHeaderWithMidstate authenticates an unknown short-header packet against one V1 PSK candidate,
+// optionally reusing a precomputed per-packet cid HMAC midstate.
 func ProbePSKShortHeaderWithMidstate(
 	mid *PSKProbeMidstate,
 	ikm, psk []byte,
@@ -364,40 +398,55 @@ func ProbePSKShortHeaderWithMidstate(
 	raw, scratch []byte,
 	allowPhase1Reset bool,
 ) (pn protocol.PacketNumber, coldStartOK, decrypted bool) {
+	return ProbePSKShortHeaderWithMidstateForVersion(mid, ikm, psk, cid, cipherSuiteID, raw, scratch, allowPhase1Reset, 1)
+}
+
+// ProbePSKShortHeaderWithMidstateForVersion authenticates an unknown short-header packet against one PSK candidate
+// under the specified domain-separated protocol version ver (1 or 2).
+func ProbePSKShortHeaderWithMidstateForVersion(
+	mid *PSKProbeMidstate,
+	ikm, psk []byte,
+	cid protocol.ConnectionID,
+	cipherSuiteID uint16,
+	raw, scratch []byte,
+	allowPhase1Reset bool,
+	ver uint8,
+) (pn protocol.PacketNumber, coldStartOK, decrypted bool) {
 	cidLen := cid.Len()
 	hdrLen := 1 + cidLen
 	if len(raw) < hdrLen+4+16 {
 		return 0, false, false
 	}
+	dom := pskDomainForVersion(ver)
 	suite := getCipherSuite(cipherSuiteID)
 	hashLen := suite.Hash.Size()
 
 	var ikmStack [128]byte
 	if len(ikm) == 0 {
-		need := len(pskIKMPrefix) + len(psk)
+		need := len(dom.ikmPrefix) + len(psk)
 		if need <= len(ikmStack) {
-			copy(ikmStack[:], pskIKMPrefix)
-			copy(ikmStack[len(pskIKMPrefix):], psk)
+			copy(ikmStack[:], dom.ikmPrefix)
+			copy(ikmStack[len(dom.ikmPrefix):], psk)
 			ikm = ikmStack[:need]
 		} else {
-			ikm = PrecomputePSKIKM(psk)
+			ikm = PrecomputePSKIKMForVersion(psk, ver)
 		}
 	}
 
-	// HKDF-Extract(salt=cid, ikm) + HKDF-Expand(prk, "qfast-c2s-v1", hashLen).
+	// HKDF-Extract(salt=cid, ikm) + HKDF-Expand(prk, dom.clientLabel, hashLen).
 	var prkBuf, secretBuf [64]byte
 	var prk, clientSecret []byte
 	var hpKeyBuf [32]byte
 	var hpKey []byte
 	if mid != nil && mid.hash == suite.Hash {
 		prk = mid.extractPRK(cid.Bytes(), ikm, prkBuf[:0])
-		clientSecret = mid.expandSingleBlock(prk, pskClientLabelBytes, secretBuf[:hashLen])
+		clientSecret = mid.expandSingleBlock(prk, dom.clientLabelByte, secretBuf[:hashLen])
 		hpKey = mid.expandLabelInto(clientSecret, "quic hp", hpKeyBuf[:suite.KeyLen])
 	} else {
 		ext := hmac.New(suite.Hash.New, cid.Bytes())
 		ext.Write(ikm)
 		prk = ext.Sum(prkBuf[:0])
-		clientSecret = hkdfExpandSingleBlock(suite.Hash, prk, pskClientLabelBytes, secretBuf[:hashLen])
+		clientSecret = hkdfExpandSingleBlock(suite.Hash, prk, dom.clientLabelByte, secretBuf[:hashLen])
 		hpKey = hkdfExpandLabelInto(suite.Hash, clientSecret, "quic hp", hpKeyBuf[:suite.KeyLen])
 	}
 	mask, ok := computeHPMask(suite, hpKey, raw[hdrLen+4:hdrLen+20])
@@ -452,55 +501,71 @@ func ProbePSKShortHeaderWithMidstate(
 }
 
 // DerivePSKSecrets derives independent client-to-server and server-to-client
-// 1-RTT QUIC traffic secrets from a pre-shared key and 20-byte connection ID.
+// 1-RTT QUIC traffic secrets (QFAST V1 domain).
 func DerivePSKSecrets(psk []byte, connID protocol.ConnectionID, cipherSuiteID uint16) (clientSecret, serverSecret []byte) {
+	return DerivePSKSecretsForVersion(psk, connID, cipherSuiteID, 1)
+}
+
+// DerivePSKSecretsForVersion derives domain-separated 1-RTT QUIC traffic secrets for version ver (1 or 2).
+func DerivePSKSecretsForVersion(psk []byte, connID protocol.ConnectionID, cipherSuiteID uint16, ver uint8) (clientSecret, serverSecret []byte) {
+	dom := pskDomainForVersion(ver)
 	suite := getCipherSuite(cipherSuiteID)
 	secretLen := suite.Hash.Size()
 
-	ikm := make([]byte, len(pskIKMPrefix)+len(psk))
-	copy(ikm, pskIKMPrefix)
-	copy(ikm[len(pskIKMPrefix):], psk)
+	ikm := make([]byte, len(dom.ikmPrefix)+len(psk))
+	copy(ikm, dom.ikmPrefix)
+	copy(ikm[len(dom.ikmPrefix):], psk)
 
 	prk := hkdf.Extract(suite.Hash.New, ikm, connID.Bytes())
 	clientSecret = make([]byte, secretLen)
 	serverSecret = make([]byte, secretLen)
-	if _, err := io.ReadFull(hkdf.Expand(suite.Hash.New, prk, []byte(pskClientLabel)), clientSecret); err != nil {
+	if _, err := io.ReadFull(hkdf.Expand(suite.Hash.New, prk, []byte(dom.clientLabel)), clientSecret); err != nil {
 		panic(err)
 	}
-	if _, err := io.ReadFull(hkdf.Expand(suite.Hash.New, prk, []byte(pskServerLabel)), serverSecret); err != nil {
+	if _, err := io.ReadFull(hkdf.Expand(suite.Hash.New, prk, []byte(dom.serverLabel)), serverSecret); err != nil {
 		panic(err)
 	}
 	return clientSecret, serverSecret
 }
 
-// DerivePSKResetKey derives a deterministic 32-byte stateless reset key from PSK
-// so server restarts can immediately reset stale client connections.
+// DerivePSKResetKey derives a deterministic 32-byte stateless reset key from PSK (QFAST V1 domain).
 func DerivePSKResetKey(psk []byte) [32]byte {
-	ikm := make([]byte, len(pskIKMPrefix)+len(psk))
-	copy(ikm, pskIKMPrefix)
-	copy(ikm[len(pskIKMPrefix):], psk)
+	return DerivePSKResetKeyForVersion(psk, 1)
+}
 
-	prk := hkdf.Extract(sha256.New, ikm, []byte(pskResetLabel))
+// DerivePSKResetKeyForVersion derives a domain-separated 32-byte stateless reset key for version ver (1 or 2).
+func DerivePSKResetKeyForVersion(psk []byte, ver uint8) [32]byte {
+	dom := pskDomainForVersion(ver)
+	ikm := make([]byte, len(dom.ikmPrefix)+len(psk))
+	copy(ikm, dom.ikmPrefix)
+	copy(ikm[len(dom.ikmPrefix):], psk)
+
+	prk := hkdf.Extract(sha256.New, ikm, []byte(dom.resetLabel))
 	var out [32]byte
-	if _, err := io.ReadFull(hkdf.Expand(sha256.New, prk, []byte(pskResetLabel)), out[:]); err != nil {
+	if _, err := io.ReadFull(hkdf.Expand(sha256.New, prk, []byte(dom.resetLabel)), out[:]); err != nil {
 		panic(err)
 	}
 	return out
 }
 
-// DerivePSKClientSecret derives only the client-to-server 1-RTT traffic secret
-// (used by NewPSKClientOpener to probe unknown short-header packets with half the HKDF work).
+// DerivePSKClientSecret derives only the client-to-server 1-RTT traffic secret (QFAST V1 domain).
 func DerivePSKClientSecret(psk []byte, connID protocol.ConnectionID, cipherSuiteID uint16) []byte {
+	return DerivePSKClientSecretForVersion(psk, connID, cipherSuiteID, 1)
+}
+
+// DerivePSKClientSecretForVersion derives the client-to-server 1-RTT traffic secret for version ver (1 or 2).
+func DerivePSKClientSecretForVersion(psk []byte, connID protocol.ConnectionID, cipherSuiteID uint16, ver uint8) []byte {
+	dom := pskDomainForVersion(ver)
 	suite := getCipherSuite(cipherSuiteID)
 	secretLen := suite.Hash.Size()
 
-	ikm := make([]byte, len(pskIKMPrefix)+len(psk))
-	copy(ikm, pskIKMPrefix)
-	copy(ikm[len(pskIKMPrefix):], psk)
+	ikm := make([]byte, len(dom.ikmPrefix)+len(psk))
+	copy(ikm, dom.ikmPrefix)
+	copy(ikm[len(dom.ikmPrefix):], psk)
 
 	prk := hkdf.Extract(suite.Hash.New, ikm, connID.Bytes())
 	clientSecret := make([]byte, secretLen)
-	if _, err := io.ReadFull(hkdf.Expand(suite.Hash.New, prk, []byte(pskClientLabel)), clientSecret); err != nil {
+	if _, err := io.ReadFull(hkdf.Expand(suite.Hash.New, prk, []byte(dom.clientLabel)), clientSecret); err != nil {
 		panic(err)
 	}
 	return clientSecret
@@ -550,7 +615,7 @@ type pskCryptoSetup struct {
 var _ CryptoSetup = &pskCryptoSetup{}
 
 // NewPSKCryptoSetup creates a handshake-less 1-RTT CryptoSetup driven by a
-// pre-shared key and static peer transport parameters.
+// pre-shared key and static peer transport parameters (QFAST V1 domain).
 func NewPSKCryptoSetup(
 	psk []byte,
 	connID protocol.ConnectionID,
@@ -561,8 +626,23 @@ func NewPSKCryptoSetup(
 	logger utils.Logger,
 	v protocol.Version,
 ) CryptoSetup {
+	return NewPSKCryptoSetupForVersion(psk, connID, cipherSuiteID, perspective, peerParams, rttStats, logger, v, 1)
+}
+
+// NewPSKCryptoSetupForVersion creates a domain-separated handshake-less 1-RTT CryptoSetup for version ver (1 or 2).
+func NewPSKCryptoSetupForVersion(
+	psk []byte,
+	connID protocol.ConnectionID,
+	cipherSuiteID uint16,
+	perspective protocol.Perspective,
+	peerParams *wire.TransportParameters,
+	rttStats *utils.RTTStats,
+	logger utils.Logger,
+	v protocol.Version,
+	ver uint8,
+) CryptoSetup {
 	suite := getCipherSuite(cipherSuiteID)
-	clientSecret, serverSecret := DerivePSKSecrets(psk, connID, cipherSuiteID)
+	clientSecret, serverSecret := DerivePSKSecretsForVersion(psk, connID, cipherSuiteID, ver)
 	aead := newUpdatableAEAD(rttStats, nil, logger, v)
 	// Respect updatableAEAD key installation order documented on SetReadKey/SetWriteKey.
 	if perspective == protocol.PerspectiveClient {

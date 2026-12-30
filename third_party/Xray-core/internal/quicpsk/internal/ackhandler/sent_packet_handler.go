@@ -113,6 +113,11 @@ type sentPacketHandler struct {
 	adaptiveReorderTime   time.Duration
 	adaptiveReorderTimeAt monotime.Time
 
+	fecHooks        FECHooks
+	fecSrcBySym     [2]map[uint64]protocol.PacketNumber
+	lastLostCount   int
+	lastLostRuns    int
+
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
 	ptoMode  SendMode
@@ -488,13 +493,24 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		h.detectLostPathProbes(rcvTime)
 	}
 	var acked1RTTPacket bool
+	wireAcked := 0
 	for _, p := range ackedPackets {
 		if p.includedInBytesInFlight {
+			wireAcked++
 			cc.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
 			h.ackedPacketsInfo = append(h.ackedPacketsInfo, congestionExt.AckedPacketInfo{
 				PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
 				BytesAcked:   congestionExt.ByteCount(p.Length),
+				ReceivedTime: rcvTime,
 			})
+		}
+		if encLevel == protocol.Encryption1RTT && h.fecHooks != nil {
+			if p.fecMeta.IsSource && p.fecMeta.Track < 2 {
+				delete(h.fecSrcBySym[p.fecMeta.Track], p.fecMeta.SymID)
+				h.fecHooks.MarkConfirmed(p.fecMeta.Track, p.fecMeta.SymID)
+			} else if p.fecMeta.IsRepair {
+				h.fecHooks.MarkRepairOutcome(p.fecMeta.Track, uint64(p.PacketNumber), true)
+			}
 		}
 		if p.EncryptionLevel == protocol.Encryption1RTT {
 			acked1RTTPacket = true
@@ -503,6 +519,10 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		if !p.isPathProbePacket {
 			putPacket(p.packet)
 		}
+	}
+
+	if encLevel == protocol.Encryption1RTT && h.fecHooks != nil && (wireAcked > 0 || h.lastLostCount > 0) {
+		h.fecHooks.OnWireOutcomes(rcvTime.ToTime(), wireAcked, h.lastLostCount, h.lastLostRuns, h.rttStats.SmoothedRTT())
 	}
 
 	if cex, ok := h.getCongestionControl().(congestion.SendAlgorithmEx); ok &&
@@ -685,14 +705,16 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 			h.ignorePacketsBelow(p.LargestAcked + 1)
 		}
 
-		for _, f := range p.Frames {
-			if f.Handler != nil {
-				f.Handler.OnAcked(f.Frame)
+		if !p.fecMeta.Recovered {
+			for _, f := range p.Frames {
+				if f.Handler != nil {
+					f.Handler.OnAcked(f.Frame)
+				}
 			}
-		}
-		for _, f := range p.StreamFrames {
-			if f.Handler != nil {
-				f.Handler.OnAcked(f.Frame)
+			for _, f := range p.StreamFrames {
+				if f.Handler != nil {
+					f.Handler.OnAcked(f.Frame)
+				}
 			}
 		}
 		if err := pnSpace.history.Remove(p.PacketNumber); err != nil {
@@ -872,6 +894,92 @@ func (h *sentPacketHandler) detectLostPathProbes(now monotime.Time) {
 	}
 }
 
+func (h *sentPacketHandler) SetFECHooks(hooks FECHooks) {
+	h.fecHooks = hooks
+	if hooks != nil {
+		// Enable RACK-style verified-spurious-loss reordering adaptation so jittered paths
+		// where bandwidth*jitter > 3*MTU do not fabricate false wire loss into FEC/BBRv3.
+		h.reorderAdaptEnabled.Store(true)
+		if h.fecSrcBySym[0] == nil {
+			h.fecSrcBySym[0] = make(map[uint64]protocol.PacketNumber, 64)
+		}
+		if h.fecSrcBySym[1] == nil {
+			h.fecSrcBySym[1] = make(map[uint64]protocol.PacketNumber, 64)
+		}
+	}
+}
+
+func (h *sentPacketHandler) TagPacketFEC(pn protocol.PacketNumber, meta FECPacketMeta) {
+	if h.appDataPackets == nil {
+		return
+	}
+	p := h.appDataPackets.history.Get(pn)
+	if p == nil {
+		return
+	}
+	wasOut := p.Outstanding()
+	p.fecMeta = meta
+	if wasOut && !p.Outstanding() && h.appDataPackets.history.numOutstanding > 0 {
+		h.appDataPackets.history.numOutstanding--
+	}
+	if meta.IsSource && meta.Track < 2 && h.fecSrcBySym[meta.Track] != nil {
+		h.fecSrcBySym[meta.Track][meta.SymID] = pn
+	}
+}
+
+func (h *sentPacketHandler) OnFECRecovered(track uint8, baseSym, mask uint64, now monotime.Time) {
+	if h.fecHooks == nil || track >= 2 || mask == 0 || h.appDataPackets == nil {
+		return
+	}
+	m := h.fecSrcBySym[track]
+	changed := false
+	for i := range uint64(64) {
+		if mask&(uint64(1)<<i) == 0 {
+			continue
+		}
+		symID := baseSym + i
+		h.fecHooks.MarkConfirmed(track, symID)
+		if m == nil {
+			continue
+		}
+		pn, ok := m[symID]
+		if !ok {
+			continue
+		}
+		delete(m, symID)
+		p := h.appDataPackets.history.Get(pn)
+		if p == nil {
+			h.lostPackets.Delete(pn)
+			continue
+		}
+		if p.fecMeta.Recovered {
+			continue
+		}
+		// Immediately confirm all inner frames (canceling retransmissions and freeing stream
+		// send buffers), while keeping pn in sentPacketHistory so true wire outcome (jittered
+		// late ACK vs genuine wire drop) is measured accurately without fake loss inflation.
+		for _, f := range p.Frames {
+			if f.Handler != nil {
+				f.Handler.OnAcked(f.Frame)
+			}
+		}
+		for _, f := range p.StreamFrames {
+			if f.Handler != nil {
+				f.Handler.OnAcked(f.Frame)
+			}
+		}
+		wasOut := p.Outstanding()
+		p.fecMeta.Recovered = true
+		if wasOut && h.appDataPackets.history.numOutstanding > 0 {
+			h.appDataPackets.history.numOutstanding--
+		}
+		changed = true
+	}
+	if changed {
+		h.setLossDetectionTimer(now)
+	}
+}
+
 func (h *sentPacketHandler) SetReorderThreshold(pktThreshold int64, lossDelayOffset time.Duration) {
 	if pktThreshold < packetThreshold {
 		pktThreshold = packetThreshold
@@ -894,6 +1002,7 @@ func (h *sentPacketHandler) DisablePacketNumberSkipping() {
 
 func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protocol.EncryptionLevel) {
 	h.lostPacketsInfo = h.lostPacketsInfo[:0]
+	h.lastLostCount, h.lastLostRuns = 0, 0
 	pnSpace := h.getPacketNumberSpace(encLevel)
 	pnSpace.lossTime = 0
 
@@ -940,6 +1049,26 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 	cc := h.getCongestionControl()
 
 	priorInFlight := h.bytesInFlight
+	prevLostPN := protocol.InvalidPacketNumber
+	nowWall := now.ToTime()
+	fecMaxWait := h.rttStats.SmoothedRTT() + h.rttStats.MaxAckDelay() + 12*time.Millisecond
+	if fecMaxWait < 25*time.Millisecond {
+		fecMaxWait = 25 * time.Millisecond
+	}
+	if h.rttStats.SmoothedRTT() <= 0 {
+		fecMaxWait = 120 * time.Millisecond
+	}
+	isMissingFn := func(otherPN uint64) bool {
+		opn := protocol.PacketNumber(otherPN)
+		if opn >= pnSpace.largestAcked {
+			return false
+		}
+		op := pnSpace.history.Get(opn)
+		if op == nil || op.fecMeta.Recovered {
+			return false
+		}
+		return !op.SendTime.After(lostSendTime) || int64(pnSpace.history.Difference(pnSpace.largestAcked, opn)) >= pktThreshold
+	}
 	for pn, p := range pnSpace.history.Packets() {
 		if pn > pnSpace.largestAcked {
 			break
@@ -986,17 +1115,41 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 			}
 			pnSpace.lossTime = lossTime
 		}
+		if packetLost && encLevel == protocol.Encryption1RTT && h.fecHooks != nil && p.fecMeta.IsSource && !p.fecMeta.Recovered {
+			if hold, dl := h.fecHooks.CanStillRecover(p.fecMeta.Track, p.fecMeta.SymID, nowWall, fecMaxWait, isMissingFn); hold {
+				rem := max(dl.Sub(nowWall), time.Millisecond)
+				holdUntil := now.Add(rem)
+				if pnSpace.lossTime.IsZero() || holdUntil.Before(pnSpace.lossTime) {
+					pnSpace.lossTime = holdUntil
+				}
+				continue
+			}
+		}
 		if packetLost {
 			if encLevel == protocol.Encryption0RTT || encLevel == protocol.Encryption1RTT {
 				h.lostPackets.Add(pn, p.SendTime)
+			}
+			if encLevel == protocol.Encryption1RTT && h.fecHooks != nil {
+				if p.fecMeta.IsSource && p.fecMeta.Track < 2 {
+					delete(h.fecSrcBySym[p.fecMeta.Track], p.fecMeta.SymID)
+				} else if p.fecMeta.IsRepair {
+					h.fecHooks.MarkRepairOutcome(p.fecMeta.Track, uint64(pn), false)
+				}
 			}
 			pnSpace.history.DeclareLost(pn)
 			if !p.isPathProbePacket && p.IsAckEliciting() {
 				// the bytes in flight need to be reduced no matter if the frames in this packet will be retransmitted
 				h.removeFromBytesInFlight(p)
-				h.queueFramesForRetransmission(p)
+				if !p.fecMeta.Recovered {
+					h.queueFramesForRetransmission(p)
+				}
 				if !p.IsPathMTUProbePacket {
 					cc.OnCongestionEvent(pn, p.Length, priorInFlight)
+					h.lastLostCount++
+					if prevLostPN == protocol.InvalidPacketNumber || pn != prevLostPN+1 {
+						h.lastLostRuns++
+					}
+					prevLostPN = pn
 				}
 				h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
 					PacketNumber: congestionExt.PacketNumber(pn),
@@ -1032,6 +1185,9 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		}
 		// Early retransmit or time loss detection
 		h.detectLostPackets(now, encLevel)
+		if encLevel == protocol.Encryption1RTT && h.fecHooks != nil && h.lastLostCount > 0 {
+			h.fecHooks.OnWireOutcomes(now.ToTime(), 0, h.lastLostCount, h.lastLostRuns, h.rttStats.SmoothedRTT())
+		}
 
 		if cex, ok := h.getCongestionControl().(congestion.SendAlgorithmEx); ok &&
 			len(h.lostPacketsInfo) != 0 {

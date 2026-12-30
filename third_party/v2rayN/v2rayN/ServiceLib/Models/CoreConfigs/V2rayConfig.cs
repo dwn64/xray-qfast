@@ -324,6 +324,7 @@ public class StreamSettings4Ray
 
     public HysteriaSettings4Ray? hysteriaSettings { get; set; }
     public QfastSettings4Ray? qfastSettings { get; set; }
+    public QfastV2Settings4Ray? qfastv2Settings { get; set; }
 
     public MasqueSettings4Ray? masqueSettings { get; set; }
     public XdriveSettings4Ray? xdriveSettings { get; set; }
@@ -484,6 +485,31 @@ public class QfastSettings4Ray
     public int? downMbps { get; set; }
     public bool? brutalLossComp { get; set; }
     public QfastFec4Ray? fec { get; set; }
+    public int? replayWindowSec { get; set; }
+    public int? idleTimeoutSec { get; set; }
+    public int? keepAliveSec { get; set; }
+    public int? udpIdleTimeoutSec { get; set; }
+    public long? streamReceiveWindow { get; set; }
+    public long? connReceiveWindow { get; set; }
+}
+
+public class QfastV2Fec4Ray
+{
+    public string? mode { get; set; }
+    public int? maxOverhead { get; set; }
+}
+
+public class QfastV2Settings4Ray
+{
+    public string? psk { get; set; }
+    public string? cipher { get; set; }
+    public string? priority { get; set; }
+    public int? maxMTU { get; set; }
+    public string? congestion { get; set; }
+    public int? upMbps { get; set; }
+    public int? downMbps { get; set; }
+    public bool? brutalLossComp { get; set; }
+    public QfastV2Fec4Ray? fec { get; set; }
     public int? replayWindowSec { get; set; }
     public int? idleTimeoutSec { get; set; }
     public int? keepAliveSec { get; set; }

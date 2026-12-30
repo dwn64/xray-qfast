@@ -32,6 +32,7 @@ object CoreOutboundBuilder {
             EConfigType.WIREGUARD -> toOutboundWireguard(profileItem)
             EConfigType.HYSTERIA2 -> toOutboundHysteria2(profileItem)
             EConfigType.QFAST -> toOutboundQfast(profileItem)
+            EConfigType.QFASTV2 -> toOutboundQfastV2(profileItem)
             EConfigType.MASQUE -> toOutboundMasque(profileItem)
             EConfigType.HTTP -> toOutboundHttp(profileItem)
             else -> null
@@ -127,6 +128,12 @@ object CoreOutboundBuilder {
 
             EConfigType.QFAST -> OutboundBean(
                 protocol = NetworkType.QFAST.type,
+                settings = OutboundBean.OutSettingsBean(),
+                streamSettings = OutboundBean.StreamSettingsBean()
+            )
+
+            EConfigType.QFASTV2 -> OutboundBean(
+                protocol = EConfigType.QFASTV2.protocol,
                 settings = OutboundBean.OutSettingsBean(),
                 streamSettings = OutboundBean.StreamSettingsBean()
             )
@@ -385,6 +392,59 @@ object CoreOutboundBuilder {
                         },
                     )
                 },
+                replayWindowSec = qf.replayWindowSec.takeIf { it != qfDefaults.DEFAULT_REPLAY_WINDOW_SEC },
+                idleTimeoutSec = qf.idleTimeoutSec.takeIf { it != qfDefaults.DEFAULT_IDLE_TIMEOUT_SEC },
+                keepAliveSec = qf.keepAliveSec.takeIf { it != qfDefaults.DEFAULT_KEEP_ALIVE_SEC },
+                udpIdleTimeoutSec = qf.udpIdleTimeoutSec.takeIf { it != qfDefaults.DEFAULT_UDP_IDLE_TIMEOUT_SEC },
+                streamReceiveWindow = qf.streamReceiveWindowMb.takeIf { it > 0 }?.let { it.toLong() * 1024L * 1024L },
+                connReceiveWindow = effCwinMb.takeIf { it > 0 }?.let { it.toLong() * 1024L * 1024L },
+            )
+        }
+
+        return outboundBean
+    }
+
+    private fun toOutboundQfastV2(profileItem: ProfileItem): OutboundBean? {
+        val outboundBean = createInitOutbound(EConfigType.QFASTV2) ?: return null
+        val qf = (profileItem.qfastv2 ?: com.v2ray.ang.dto.entities.QfastV2Config.default()).normalized()
+
+        outboundBean.settings?.let { server ->
+            server.address = getServerAddress(profileItem)
+            server.port = profileItem.serverPort.orEmpty().toIntOrNull() ?: AppConfig.DEFAULT_PORT
+            server.psk = profileItem.password.orEmpty()
+        }
+
+        outboundBean.streamSettings?.let { ss ->
+            val qfDefaults = com.v2ray.ang.dto.entities.QfastV2Config
+            // Client core auto-tunes receive windows up to 64/160 MiB; only lift conn window if stream override exceeds 160 MiB.
+            val effCwinMb = if (qf.streamReceiveWindowMb > 160 && qf.connReceiveWindowMb == 0) {
+                qf.streamReceiveWindowMb
+            } else {
+                qf.connReceiveWindowMb
+            }
+            val fecBean = when {
+                qf.fecMode == qfDefaults.FEC_MODE_OFF ->
+                    OutboundBean.StreamSettingsBean.QfastV2SettingsBean.QfastFecBean(
+                        mode = qfDefaults.FEC_MODE_OFF,
+                    )
+                qf.fecMaxOverhead > 0 ->
+                    OutboundBean.StreamSettingsBean.QfastV2SettingsBean.QfastFecBean(
+                        mode = qfDefaults.DEFAULT_FEC_MODE,
+                        maxOverhead = qf.fecMaxOverhead,
+                    )
+                else -> null
+            }
+            ss.network = NetworkType.QFASTV2.type
+            ss.security = "none"
+            ss.qfastv2Settings = OutboundBean.StreamSettingsBean.QfastV2SettingsBean(
+                cipher = qf.cipher,
+                priority = qf.priority,
+                maxMTU = qf.maxMtu.takeIf { it > 0 && it != qfDefaults.DEFAULT_MAX_MTU },
+                congestion = qf.congestion.takeIf { it != qfDefaults.DEFAULT_CONGESTION },
+                upMbps = qf.upMbps.takeIf { it > 0 },
+                downMbps = qf.downMbps.takeIf { it > 0 },
+                brutalLossComp = true.takeIf { qf.congestion == qfDefaults.CONGESTION_BRUTAL && qf.brutalLossComp },
+                fec = fecBean,
                 replayWindowSec = qf.replayWindowSec.takeIf { it != qfDefaults.DEFAULT_REPLAY_WINDOW_SEC },
                 idleTimeoutSec = qf.idleTimeoutSec.takeIf { it != qfDefaults.DEFAULT_IDLE_TIMEOUT_SEC },
                 keepAliveSec = qf.keepAliveSec.takeIf { it != qfDefaults.DEFAULT_KEEP_ALIVE_SEC },

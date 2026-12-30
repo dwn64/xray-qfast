@@ -177,6 +177,10 @@ type Config struct {
 	// If set too high, the path might not support packets of that size, leading to a timeout of the QUIC handshake.
 	// Values below 1200 are invalid.
 	InitialPacketSize uint16
+	// MaxPacketSize optionally caps the upper bound of DPLPMTUD (0 = protocol default 1452).
+	MaxPacketSize uint16
+	// QFastFEC configures native In-QUIC sliding-window FEC for QFAST V2 PSK connections.
+	QFastFEC *QFastFECConfig
 	// DisablePathMTUDiscovery disables Path MTU Discovery (RFC 8899).
 	// This allows the sending of QUIC packets that fully utilize the available MTU of the path.
 	// Path MTU discovery is only available on systems that allow setting of the Don't Fragment (DF) bit.

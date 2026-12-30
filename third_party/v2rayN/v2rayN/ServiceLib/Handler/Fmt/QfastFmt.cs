@@ -40,7 +40,7 @@ public class QfastFmt : BaseFmt
     {
         msg = ResUI.ConfigurationFormatIncorrect;
         var url = Utils.TryUri(str);
-        if (url == null)
+        if (url == null || !string.Equals(url.Scheme, "qfast", StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }

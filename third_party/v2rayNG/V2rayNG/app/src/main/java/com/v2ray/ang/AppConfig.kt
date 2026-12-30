@@ -230,6 +230,7 @@ object AppConfig {
     const val MASQUE = "masque://"
     const val HY2 = "hy2://"
     const val QFAST = "qfast://"
+    const val QFASTV2 = "qfastv2://"
     const val V2RAYNFMTS = "v2rayn://"
 
     /** Give a good name to this, IDK*/

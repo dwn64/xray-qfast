@@ -8,6 +8,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/kcp"
 	"github.com/xtls/xray-core/transport/internet/masque"
 	"github.com/xtls/xray-core/transport/internet/qfast"
+	"github.com/xtls/xray-core/transport/internet/qfastv2"
 	"github.com/xtls/xray-core/transport/internet/raw"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/websocket"
@@ -26,6 +27,7 @@ var Transports = map[string]internet.Transport{
 	"hysteria":       {NewConfig: hysteria.NewConfig, NewDialer: hysteria.NewDialer, Listen: hysteria.Listen},
 	"masque":         {NewConfig: masque.NewConfig, NewDialer: internet.DialerFromFunc(masque.Dial), Listen: masque.Listen},
 	"qfast":          {NewConfig: func() interface{} { return new(qfast.Config) }, NewDialer: qfast.NewDialer, Listen: qfast.Listen},
+	"qfastv2":        {NewConfig: func() interface{} { return new(qfastv2.Config) }, NewDialer: qfastv2.NewDialer, Listen: qfastv2.Listen},
 	"xdrive":         {NewConfig: func() interface{} { return new(xdrive.Config) }, NewDialer: internet.DialerFromFunc(xdrive.Dial), Listen: xdrive.Serve},
 }
 

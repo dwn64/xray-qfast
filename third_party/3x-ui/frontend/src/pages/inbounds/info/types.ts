@@ -49,6 +49,7 @@ export interface InboundInfo {
     xhttp?: { mode?: string };
     grpc?: { multiMode?: boolean };
     qfastSettings?: Record<string, unknown>;
+    qfastv2Settings?: Record<string, unknown>;
   };
 }
 
@@ -70,6 +71,7 @@ export interface DBInboundLike {
   isHTTP?: boolean;
   isWireguard?: boolean;
   isQFast?: boolean;
+  isQFastV2?: boolean;
   settings: unknown;
   streamSettings: unknown;
   sniffing: unknown;

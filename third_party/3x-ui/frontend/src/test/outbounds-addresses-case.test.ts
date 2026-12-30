@@ -72,6 +72,12 @@ describe('outboundAddresses', () => {
     ).toEqual(['q.example.com:8443']);
   });
 
+  it('reads the flat server of a qfastv2 id', () => {
+    expect(
+      outboundAddresses(row('QFastV2', { address: 'q2.example.com', port: 8443, psk: 's' })),
+    ).toEqual(['q2.example.com:8443']);
+  });
+
   it('reads the peer endpoint of an amneziawg id', () => {
     expect(
       outboundAddresses(row('amneziawg', { peers: [{ endpoint: 'f.example.com:51820' }] })),

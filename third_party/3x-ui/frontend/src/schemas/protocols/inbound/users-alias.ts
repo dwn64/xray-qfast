@@ -8,6 +8,7 @@ const USERS_KEY: Record<string, string> = {
   hysteria: 'clients',
   masque: 'clients',
   qfast: 'clients',
+  qfastv2: 'clients',
 };
 
 // The core also reads each account list as "users"; the panel stores it as accounts or clients.

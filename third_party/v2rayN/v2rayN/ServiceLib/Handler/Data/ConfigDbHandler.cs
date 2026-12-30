@@ -74,6 +74,7 @@ public static class ConfigDbHandler
             EConfigType.Naive => await AddNaiveServer(item),
             EConfigType.MASQUE => await AddMasqueServer(item),
             EConfigType.QFast => await AddQFastServer(item),
+            EConfigType.QFastV2 => await AddQFastV2Server(item),
             _ => -1,
         };
         return ret;
@@ -838,6 +839,54 @@ public static class ConfigDbHandler
         return 0;
     }
 
+    public static async Task<int> AddQFastV2Server(ProfileItem profileItem, bool toFile = true)
+    {
+        profileItem.ConfigType = EConfigType.QFastV2;
+        profileItem.CoreType = ECoreType.Xray;
+        profileItem.Address = profileItem.Address.TrimEx();
+        // Preserve exact PSK bytes including significant leading/trailing whitespace.
+        profileItem.Password ??= string.Empty;
+        profileItem.Fingerprint = string.Empty;
+        profileItem.Alpn = string.Empty;
+        profileItem.Sni = string.Empty;
+        profileItem.Network = QfastV2Fmt.ProtocolName;
+        profileItem.StreamSecurity = "none";
+        profileItem.AllowInsecure = string.Empty;
+        profileItem.MuxEnabled = false;
+
+        if (profileItem.Address.IsNullOrEmpty() || profileItem.Port <= 0 || string.IsNullOrEmpty(profileItem.Password))
+        {
+            return -1;
+        }
+
+        var extra = profileItem.GetProtocolExtra();
+        var up = Math.Max(0, extra.UpMbps ?? 0);
+        var cc = QfastV2Fmt.NormalizeCongestion(extra.CongestionControl);
+        var swin = QfastV2Fmt.NormalizeOptionalRange(extra.QfastV2StreamWindowMb, 8, 256);
+        var cwin = QfastV2Fmt.NormalizeConnWindowMb(extra.QfastV2ConnWindowMb, swin);
+        profileItem.SetProtocolExtra(extra with
+        {
+            UpMbps = up,
+            DownMbps = Math.Max(0, extra.DownMbps ?? 0),
+            CongestionControl = cc,
+            QfastV2Cipher = QfastV2Fmt.NormalizeCipher(extra.QfastV2Cipher),
+            QfastV2Priority = QfastV2Fmt.NormalizePriority(extra.QfastV2Priority),
+            QfastV2BrutalLossComp = cc == "brutal" && extra.QfastV2BrutalLossComp == true,
+            QfastV2FecMode = QfastV2Fmt.NormalizeFecMode(extra.QfastV2FecMode),
+            QfastV2FecMaxOverhead = Math.Clamp(extra.QfastV2FecMaxOverhead ?? QfastV2Fmt.DefaultFecMaxOverhead, 0, 100),
+            QfastV2MaxMtu = QfastV2Fmt.NormalizeMaxMtu(extra.QfastV2MaxMtu),
+            QfastV2ReplayWindowSec = Math.Max(0, extra.QfastV2ReplayWindowSec ?? QfastV2Fmt.DefaultReplayWindowSec),
+            QfastV2KeepAliveSec = Math.Max(0, extra.QfastV2KeepAliveSec ?? QfastV2Fmt.DefaultKeepAliveSec),
+            QfastV2IdleTimeoutSec = QfastV2Fmt.NormalizePositiveRange(extra.QfastV2IdleTimeoutSec, QfastV2Fmt.DefaultIdleTimeoutSec, 5, 3600),
+            QfastV2UdpIdleTimeoutSec = QfastV2Fmt.NormalizePositiveRange(extra.QfastV2UdpIdleTimeoutSec, QfastV2Fmt.DefaultUdpIdleTimeoutSec, 5, 3600),
+            QfastV2StreamWindowMb = swin,
+            QfastV2ConnWindowMb = cwin,
+        });
+
+        await AddServerCommon(profileItem, toFile);
+        return 0;
+    }
+
     /// <summary>
     /// Sort the server list by the specified column
     /// Updates the sort order in the profile extension data
@@ -1090,7 +1139,9 @@ public static class ConfigDbHandler
             }
         }
 
-        if (profileItem.Network.IsNotEmpty() && !Global.Networks.Contains(profileItem.Network))
+        if (profileItem.Network.IsNotEmpty()
+            && profileItem.ConfigType is not EConfigType.QFast and not EConfigType.QFastV2
+            && !Global.Networks.Contains(profileItem.Network))
         {
             profileItem.Network = Global.DefaultNetwork;
         }
@@ -1565,6 +1616,7 @@ public static class ConfigDbHandler
                 EConfigType.Naive => await AddNaiveServer(profileItem, false),
                 EConfigType.MASQUE => await AddMasqueServer(profileItem, false),
                 EConfigType.QFast => await AddQFastServer(profileItem, false),
+                EConfigType.QFastV2 => await AddQFastV2Server(profileItem, false),
                 _ => -1,
             };
 
@@ -1920,6 +1972,7 @@ public static class ConfigDbHandler
                     EConfigType.Naive => await AddNaiveServer(profileItem, false),
                     EConfigType.MASQUE => await AddMasqueServer(profileItem, false),
                     EConfigType.QFast => await AddQFastServer(profileItem, false),
+                    EConfigType.QFastV2 => await AddQFastV2Server(profileItem, false),
                     EConfigType.PolicyGroup or EConfigType.ProxyChain => await AddServerCommon(profileItem, false),
                     EConfigType.Outbound => await AddCustomOutboundServer(profileItem, true, false),
                     _ => -1,

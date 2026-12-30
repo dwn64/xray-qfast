@@ -211,8 +211,8 @@ func diffInbounds(oldCfg, newCfg *Config, diff *HotDiff) bool {
 		if oldIb.Tag == apiTag || oldIb.Tag == "api" {
 			return false
 		}
-		if strings.EqualFold(oldIb.Protocol, "qfast") || (exists && strings.EqualFold(newIb.Protocol, "qfast")) {
-			if exists && strings.EqualFold(oldIb.Protocol, "qfast") && strings.EqualFold(newIb.Protocol, "qfast") && diffInboundUsers(oldIb, newIb, diff) {
+		if isQFastProtocol(oldIb.Protocol) || (exists && isQFastProtocol(newIb.Protocol)) {
+			if exists && strings.EqualFold(oldIb.Protocol, newIb.Protocol) && diffInboundUsers(oldIb, newIb, diff) {
 				continue
 			}
 			return false
@@ -260,7 +260,7 @@ func diffInbounds(oldCfg, newCfg *Config, diff *HotDiff) bool {
 		if newIb.Tag == apiTag || newIb.Tag == "api" {
 			return false
 		}
-		if strings.EqualFold(newIb.Protocol, "qfast") {
+		if isQFastProtocol(newIb.Protocol) {
 			return false
 		}
 		if newIb.TuicRelay {
@@ -356,7 +356,11 @@ func InboundUserOps(oldIb, newIb *InboundConfig) (*HotDiff, bool) {
 	return diff, true
 }
 
-var userDiffableProtocols = map[string]struct{}{"vless": {}, "vmess": {}, "trojan": {}, "hysteria": {}, "masque": {}, "qfast": {}, "shadowsocks": {}}
+func isQFastProtocol(protocol string) bool {
+	return strings.EqualFold(protocol, "qfast") || strings.EqualFold(protocol, "qfastv2")
+}
+
+var userDiffableProtocols = map[string]struct{}{"vless": {}, "vmess": {}, "trojan": {}, "hysteria": {}, "masque": {}, "qfast": {}, "qfastv2": {}, "shadowsocks": {}}
 
 // diffInboundUsers emits AlterInbound ops for changes to users or WireGuard peers
 // while keeping the existing handler and listener.
@@ -641,7 +645,7 @@ func diffOutbounds(oldCfg, newCfg *Config, diff *HotDiff) bool {
 		if exists && oldE.equal(newE) {
 			continue
 		}
-		if oldE.protocol == "qfast" || (exists && newE.protocol == "qfast") {
+		if isQFastProtocol(oldE.protocol) || (exists && isQFastProtocol(newE.protocol)) {
 			return false
 		}
 		// A kernel WireGuard handler must not be replaced or removed through the
@@ -657,7 +661,7 @@ func diffOutbounds(oldCfg, newCfg *Config, diff *HotDiff) bool {
 	}
 	for _, newE := range newOut {
 		if _, exists := oldByTag[newE.tag]; !exists {
-			if newE.protocol == "qfast" {
+			if isQFastProtocol(newE.protocol) {
 				return false
 			}
 			if newE.wireGuardMode.requiresCold() {
