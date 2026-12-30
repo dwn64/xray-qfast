@@ -1,21 +1,29 @@
 #!/sbin/openrc-run
 
-command="/usr/local/x-ui/x-ui"
+xui_dir="${XUI_MAIN_FOLDER:-/usr/local/x-ui}"
+command="${xui_dir}/x-ui"
 command_background=true
+directory="${xui_dir}"
 pidfile="/run/x-ui.pid"
 description="x-ui Service"
 procname="x-ui"
 depend() {
     need net
 }
-start_pre(){
+start_pre() {
+    if [ -r /etc/conf.d/x-ui ]; then
+        set -a
+        # shellcheck disable=SC1091
+        . /etc/conf.d/x-ui
+        set +a
+    fi
     if [ "${XUI_ENABLE_FAIL2BAN+x}" ]; then
         export XUI_ENABLE_FAIL2BAN
     fi
-    cd /usr/local/x-ui
+    cd "${xui_dir}" || return 1
 }
 reload() {
-  ebegin "Reloading ${RC_SVCNAME}"
-  kill -USR1 $(cat $pidfile)
-  eend $?
+    ebegin "Reloading ${RC_SVCNAME}"
+    kill -USR1 "$(cat "$pidfile")"
+    eend $?
 }

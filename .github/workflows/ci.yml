@@ -34,7 +34,8 @@ jobs:
         run: |
           shellcheck -x scripts/*.sh tools/verify-release.sh
           bash -n third_party/3x-ui/install.sh third_party/3x-ui/update.sh third_party/3x-ui/x-ui.sh
-          sh -n third_party/3x-ui/DockerInit.sh
+          sh -n third_party/3x-ui/DockerInit.sh third_party/3x-ui/x-ui.rc
+          bash third_party/3x-ui/scripts/sync-ip-ssl-helpers.sh --check
 
       - name: Actionlint workflows
         run: |
@@ -108,11 +109,6 @@ jobs:
           node-version-file: third_party/3x-ui/.nvmrc
           cache: "npm"
           cache-dependency-path: third_party/3x-ui/frontend/package-lock.json
-
-      - name: Install ARM64 cross compiler
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
 
       - name: Frontend typecheck, lint, unit tests, and build
         working-directory: third_party/3x-ui/frontend

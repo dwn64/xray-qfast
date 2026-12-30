@@ -127,11 +127,6 @@ jobs:
           cache: "npm"
           cache-dependency-path: third_party/3x-ui/frontend/package-lock.json
 
-      - name: Install ARM64 cross compiler
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
-
       - name: Download Linux Xray binaries from release
         run: |
           mkdir -p dist
@@ -291,6 +286,15 @@ jobs:
           ./release/xray-qfast-linux-amd64 version
           tar -tzf release/xray-qfast-3x-ui-linux-amd64.tar.gz | grep -xF 'x-ui/bin/xray-linux-amd64' >/dev/null
           tar -tzf release/xray-qfast-3x-ui-linux-arm64.tar.gz | grep -xF 'x-ui/bin/xray-linux-arm64' >/dev/null
+          for arch in amd64 arm64; do
+            tar -xzf "release/xray-qfast-3x-ui-linux-${arch}.tar.gz" -O x-ui/x-ui > "/tmp/x-ui-${arch}"
+            file "/tmp/x-ui-${arch}"
+            if readelf -l "/tmp/x-ui-${arch}" | grep -qE '^[[:space:]]+(INTERP|DYNAMIC)[[:space:]]'; then
+              echo "x-ui (${arch}) is not statically linked" >&2
+              exit 1
+            fi
+            rm -f "/tmp/x-ui-${arch}"
+          done
           unzip -Z1 release/xray-qfast-win-x64.zip | grep -xF 'xray-qfast.exe' >/dev/null
 
       - name: Upload SHA256SUMS and publish release

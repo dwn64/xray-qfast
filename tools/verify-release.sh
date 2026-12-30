@@ -82,10 +82,14 @@ ok "xray version + qfast run -test"
 
 echo "== 4. 3x-ui tarball"
 tar -tzf "$DIST/xray-qfast-3x-ui-linux-amd64.tar.gz" > "$TMP/xui-list.txt"
-for entry in x-ui/x-ui x-ui/x-ui.sh x-ui/bin/xray-linux-amd64; do
+for entry in x-ui/x-ui x-ui/x-ui.sh x-ui/x-ui.rc x-ui/bin/xray-linux-amd64; do
     grep -qxF "$entry" "$TMP/xui-list.txt" || fail "3x-ui tarball lacks $entry"
 done
-ok "3x-ui tarball contents"
+tar -xzf "$DIST/xray-qfast-3x-ui-linux-amd64.tar.gz" -O x-ui/x-ui > "$TMP/x-ui-bin"
+if command -v readelf >/dev/null 2>&1 && readelf -l "$TMP/x-ui-bin" 2>/dev/null | grep -qE '^[[:space:]]+(INTERP|DYNAMIC)[[:space:]]'; then
+    fail "3x-ui binary is not statically linked (required for Alpine/musl)"
+fi
+ok "3x-ui tarball contents (static binary)"
 
 echo "== 5. libv2ray.aar"
 unzip -p "$DIST/xray-qfast-libv2ray.aar" classes.jar > "$TMP/classes.jar" || fail "aar has no classes.jar"

@@ -191,7 +191,8 @@ install_base() {
             zypper refresh > /dev/null 2>&1 && zypper -q install -y cron curl tar timezone socat openssl > /dev/null 2>&1
             ;;
         alpine)
-            apk update > /dev/null 2>&1 && apk add dcron curl tar tzdata socat openssl > /dev/null 2>&1
+            apk update > /dev/null 2>&1 && apk add bash curl tar tzdata socat ca-certificates openssl flock openrc > /dev/null 2>&1
+            apk add dcron > /dev/null 2>&1 || apk add busybox-openrc > /dev/null 2>&1 || true
             ;;
         *)
             apt-get update > /dev/null 2>&1 && apt install -y -q cron curl tar tzdata socat openssl > /dev/null 2>&1
@@ -654,19 +655,31 @@ update_x-ui() {
         ! is_nonempty_regular_file "${stage_dir}/x-ui/x-ui.sh"; then
         _fail "ERROR: Extracted release must contain a real x-ui directory and nonempty regular x-ui and x-ui.sh files. The current installation is untouched."
     fi
+    chmod +x "${stage_dir}/x-ui/x-ui"
+    if ! "${stage_dir}/x-ui/x-ui" -v > /dev/null 2>&1; then
+        if [[ "$release" == "alpine" ]]; then
+            _fail "ERROR: Extracted x-ui binary cannot execute on Alpine Linux (musl libc); release ${tag_version} may be dynamically linked against glibc. The current installation is untouched."
+        else
+            _fail "ERROR: Extracted x-ui binary failed execution check. The current installation is untouched."
+        fi
+    fi
 
-    # Download everything before x-ui stops, because its Xray and any panel egress bridge
-    # stop with it. Alpine's init script is the only file the archive lacks.
+    # Prepare Alpine's init script before x-ui stops, because its Xray and any
+    # panel egress bridge stop with it. Prefer the bundled x-ui.rc if shipped.
     if [[ $release == "alpine" ]]; then
-        echo -e "${green}Downloading startup unit x-ui.rc...${plain}"
         xui_rc_temp="/etc/init.d/x-ui.tmp.$$"
         rm -f "${xui_rc_temp}"
-        "${curl_cmd[@]}" -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/dwn64/xray-qfast/${script_ref}/third_party/3x-ui/x-ui.rc" > /dev/null 2>&1
+        if [[ -f "${stage_dir}/x-ui/x-ui.rc" ]]; then
+            cp -f "${stage_dir}/x-ui/x-ui.rc" "${xui_rc_temp}" > /dev/null 2>&1
+        else
+            echo -e "${green}Downloading startup unit x-ui.rc...${plain}"
+            "${curl_cmd[@]}" -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/dwn64/xray-qfast/${script_ref}/third_party/3x-ui/x-ui.rc" > /dev/null 2>&1
+        fi
         if [[ $? -ne 0 ]]; then
-            _fail "ERROR: Failed to download startup unit x-ui.rc, please be sure that your server can access GitHub"
+            _fail "ERROR: Failed to obtain startup unit x-ui.rc, please be sure that your server can access GitHub"
         fi
         if [[ ! -s "${xui_rc_temp}" ]]; then
-            _fail "ERROR: Downloaded startup unit x-ui.rc is empty, please be sure that your server can access GitHub"
+            _fail "ERROR: Startup unit x-ui.rc is empty, please be sure that your server can access GitHub"
         fi
     fi
 

@@ -64,10 +64,16 @@ qfast://change-me-strong-password@your.server.ip:443?priority=bandwidth#MyQFast-
 
 ## 二、服务端一键部署（定制 3x-ui）
 
-可直接在 Linux VPS 上执行定制版 `3x-ui` 安装脚本（自动拉取本仓库带 `qfast` 的 `3x-ui` 与 `xray-qfast`）：
+可直接在 Linux VPS 上执行定制版 `3x-ui` 安装脚本（自动拉取本仓库带 `qfast` 的静态链接 `3x-ui` 与 `xray-qfast`）：
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/dwn64/xray-qfast/main/third_party/3x-ui/install.sh)
+```
+
+超纯净 Alpine Linux 默认未预装 `bash` 与 `curl`，先安装这两个前置依赖再执行即可（无需开启 `community` 源或安装 `gcompat`）：
+
+```sh
+apk add --no-cache bash curl && bash <(curl -Ls https://raw.githubusercontent.com/dwn64/xray-qfast/main/third_party/3x-ui/install.sh)
 ```
 
 ---

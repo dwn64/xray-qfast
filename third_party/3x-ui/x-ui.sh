@@ -23,11 +23,11 @@ function LOGI() {
 is_port_in_use() {
     local port="$1"
     if command -v ss > /dev/null 2>&1; then
-        ss -ltn 2> /dev/null | awk -v p=":${port}$" '$4 ~ p {exit 0} END {exit 1}'
+        ss -ltn 2> /dev/null | awk -v p=":${port}$" '$4 ~ p {found = 1} END {exit !found}'
         return
     fi
     if command -v netstat > /dev/null 2>&1; then
-        netstat -lnt 2> /dev/null | awk -v p=":${port} " '$4 ~ p {exit 0} END {exit 1}'
+        netstat -lnt 2> /dev/null | awk -v p=":${port}$" '$4 ~ p {found = 1} END {exit !found}'
         return
     fi
     if command -v lsof > /dev/null 2>&1; then
@@ -268,11 +268,15 @@ ip_ssl_shell_quote() {
 
 ip_ssl_enable_openrc_cron() {
     [[ "$1" == alpine ]] || return 0
-    if rc-service crond status >/dev/null 2>&1; then return 0; fi
-    if ! rc-update add dcron default || ! rc-service dcron start; then
-        printf 'Could not enable the OpenRC cron service for IP certificate renewal.\n' >&2
-        return 1
+    if rc-service crond status >/dev/null 2>&1 || rc-service dcron status >/dev/null 2>&1; then return 0; fi
+    if rc-update add dcron default && rc-service dcron start; then
+        return 0
     fi
+    if rc-update add crond default && rc-service crond start; then
+        return 0
+    fi
+    printf 'Could not enable the OpenRC cron service for IP certificate renewal.\n' >&2
+    return 1
 }
 
 # The public paths always resolve through one generation pointer after migration.
@@ -725,7 +729,9 @@ os_version=""
 os_version=$(grep "^VERSION_ID" /etc/os-release | cut -d '=' -f2 | tr -d '"' | tr -d '.')
 
 running_in_docker="false"
-if [[ -f /.dockerenv ]] || [[ "${XUI_IN_DOCKER}" == "true" ]]; then
+if [[ "${XUI_IN_DOCKER:-}" == "true" ]]; then
+    running_in_docker="true"
+elif [[ -f /.dockerenv ]] && [[ -x /app/x-ui || ( ! -f /etc/init.d/x-ui && ! -f "${XUI_SERVICE:-/etc/systemd/system}/x-ui.service" ) ]]; then
     running_in_docker="true"
 fi
 
@@ -2464,7 +2470,8 @@ ssl_cert_issue_for_ip() {
             zypper refresh > /dev/null 2>&1 && zypper -q install -y socat > /dev/null 2>&1
             ;;
         alpine)
-            apk add socat curl openssl flock dcron > /dev/null 2>&1
+            apk add socat curl openssl flock > /dev/null 2>&1
+            apk add dcron > /dev/null 2>&1 || apk add busybox-openrc > /dev/null 2>&1 || true
             ;;
         *)
             LOGW "Unsupported OS for automatic socat installation"
@@ -3943,10 +3950,23 @@ purge_postgresql() {
 # scoped to the panel database; first match wins, and md5 also accepts
 # scram-sha-256-stored verifiers, so this works on every supported distro.
 # Mirrors pg_ensure_hba_password_auth() from install.sh.
+pg_run_psql() {
+    if command -v sudo > /dev/null 2>&1; then
+        sudo -u postgres psql "$@"
+        return
+    fi
+    local quoted="" arg q
+    for arg in "$@"; do
+        q="${arg//\'/\'\\\'\'}"
+        quoted+=" '${q}'"
+    done
+    su -s /bin/sh postgres -c "psql${quoted}"
+}
+
 pg_ensure_hba_password_auth() {
     local pg_db="$1"
     local hba_file
-    hba_file=$(sudo -u postgres psql -tAc 'SHOW hba_file' 2> /dev/null | tr -d '[:space:]')
+    hba_file=$(pg_run_psql -tAc 'SHOW hba_file' 2> /dev/null | tr -d '[:space:]')
     [[ -n "${hba_file}" && -f "${hba_file}" ]] || return 0
     grep -Eq "^host[[:space:]]+${pg_db}[[:space:]]" "${hba_file}" && return 0
     local tmp
@@ -3965,7 +3985,7 @@ pg_ensure_hba_password_auth() {
         return 1
     }
     rm -f "${tmp}"
-    sudo -u postgres psql -tAc 'SELECT pg_reload_conf()' > /dev/null 2>&1 || true
+    pg_run_psql -tAc 'SELECT pg_reload_conf()' > /dev/null 2>&1 || true
 }
 
 # New installs get this PostgreSQL major from the official PGDG repository; distros or
@@ -4070,7 +4090,7 @@ pg_install_local() {
             ;;
         alpine)
             apk add --no-cache postgresql postgresql-contrib >&2 || return 1
-            if [[ ! -f /var/lib/postgresql/data/PG_VERSION ]]; then
+            if [[ ! -f /var/lib/postgresql/data/PG_VERSION ]] && ! compgen -G '/var/lib/postgresql/*/data/PG_VERSION' > /dev/null; then
                 /etc/init.d/postgresql setup >&2 || return 1
             fi
             rc-update add postgresql default >&2 2> /dev/null || true
@@ -4088,12 +4108,12 @@ pg_install_local() {
 
     local i
     for i in 1 2 3 4 5; do
-        sudo -u postgres psql -tAc 'SELECT 1' > /dev/null 2>&1 && break
+        pg_run_psql -tAc 'SELECT 1' > /dev/null 2>&1 && break
         sleep 1
     done
 
     local existing_owner=""
-    existing_owner=$(sudo -u postgres psql -tAc \
+    existing_owner=$(pg_run_psql -tAc \
         "SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
         | tr -d '[:space:]')
     if [[ -n "${existing_owner}" && "${existing_owner}" != "postgres" ]]; then
@@ -4102,15 +4122,15 @@ pg_install_local() {
         pg_user=$(gen_random_string 8)
     fi
 
-    sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'" 2> /dev/null \
+    pg_run_psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'" 2> /dev/null \
         | grep -q 1 \
-        || sudo -u postgres psql -c "CREATE USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
+        || pg_run_psql -c "CREATE USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
 
-    sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
+    pg_run_psql -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
         | grep -q 1 \
-        || sudo -u postgres psql -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\";" >&2 || return 1
+        || pg_run_psql -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\";" >&2 || return 1
 
-    sudo -u postgres psql -c "ALTER USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
+    pg_run_psql -c "ALTER USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
 
     pg_ensure_hba_password_auth "${pg_db}" \
         || echo -e "${yellow}Warning: could not update pg_hba.conf; PostgreSQL may reject the panel's TCP login (ident auth).${plain}" >&2

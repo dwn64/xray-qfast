@@ -282,11 +282,15 @@ ip_ssl_shell_quote() {
 
 ip_ssl_enable_openrc_cron() {
     [[ "$1" == alpine ]] || return 0
-    if rc-service crond status >/dev/null 2>&1; then return 0; fi
-    if ! rc-update add dcron default || ! rc-service dcron start; then
-        printf 'Could not enable the OpenRC cron service for IP certificate renewal.\n' >&2
-        return 1
+    if rc-service crond status >/dev/null 2>&1 || rc-service dcron status >/dev/null 2>&1; then return 0; fi
+    if rc-update add dcron default && rc-service dcron start; then
+        return 0
     fi
+    if rc-update add crond default && rc-service crond start; then
+        return 0
+    fi
+    printf 'Could not enable the OpenRC cron service for IP certificate renewal.\n' >&2
+    return 1
 }
 
 # The public paths always resolve through one generation pointer after migration.
@@ -827,7 +831,20 @@ install_base() {
             zypper refresh && zypper -q install -y cron curl tar timezone socat ca-certificates openssl
             ;;
         alpine)
-            apk update && apk add dcron curl tar tzdata socat ca-certificates openssl flock
+            apk update || {
+                echo -e "${red}Failed to update Alpine package index (apk update).${plain}" >&2
+                exit 1
+            }
+            apk add bash curl tar tzdata socat ca-certificates openssl flock openrc || {
+                echo -e "${red}Failed to install base packages on Alpine Linux.${plain}" >&2
+                exit 1
+            }
+            # dcron lives in the community repository, which ultra-clean Alpine
+            # installs often leave disabled. Prefer dcron when available, otherwise
+            # fall back to busybox-openrc (main repo) so OpenRC crond is available.
+            if ! apk add dcron > /dev/null 2>&1; then
+                apk add busybox-openrc || echo -e "${yellow}Warning: could not install dcron or busybox-openrc; cron-based auto-renewal may require enabling the Alpine community repository.${plain}" >&2
+            fi
             ;;
         *)
             apt-get update && apt-get install -y -q cron curl tar tzdata socat ca-certificates openssl
@@ -895,10 +912,23 @@ write_install_result() {
 # randomly generated panel role over TCP (#5806). Prepend password-auth rules
 # scoped to the panel database; first match wins, and md5 also accepts
 # scram-sha-256-stored verifiers, so this works on every supported distro.
+pg_run_psql() {
+    if command -v sudo > /dev/null 2>&1; then
+        sudo -u postgres psql "$@"
+        return
+    fi
+    local quoted="" arg q
+    for arg in "$@"; do
+        q="${arg//\'/\'\\\'\'}"
+        quoted+=" '${q}'"
+    done
+    su -s /bin/sh postgres -c "psql${quoted}"
+}
+
 pg_ensure_hba_password_auth() {
     local pg_db="$1"
     local hba_file
-    hba_file=$(sudo -u postgres psql -tAc 'SHOW hba_file' 2> /dev/null | tr -d '[:space:]')
+    hba_file=$(pg_run_psql -tAc 'SHOW hba_file' 2> /dev/null | tr -d '[:space:]')
     [[ -n "${hba_file}" && -f "${hba_file}" ]] || return 0
     grep -Eq "^host[[:space:]]+${pg_db}[[:space:]]" "${hba_file}" && return 0
     local tmp
@@ -917,7 +947,7 @@ pg_ensure_hba_password_auth() {
         return 1
     }
     rm -f "${tmp}"
-    sudo -u postgres psql -tAc 'SELECT pg_reload_conf()' > /dev/null 2>&1 || true
+    pg_run_psql -tAc 'SELECT pg_reload_conf()' > /dev/null 2>&1 || true
 }
 
 # New installs get this PostgreSQL major from the official PGDG repository; distros or
@@ -1018,7 +1048,7 @@ install_postgres_local() {
             ;;
         alpine)
             apk add --no-cache postgresql postgresql-contrib >&2 || return 1
-            if [[ ! -f /var/lib/postgresql/data/PG_VERSION ]]; then
+            if [[ ! -f /var/lib/postgresql/data/PG_VERSION ]] && ! compgen -G '/var/lib/postgresql/*/data/PG_VERSION' > /dev/null; then
                 /etc/init.d/postgresql setup >&2 || return 1
             fi
             rc-update add postgresql default >&2 2> /dev/null || true
@@ -1037,12 +1067,12 @@ install_postgres_local() {
     # Wait briefly for the server to accept connections.
     local i
     for i in 1 2 3 4 5; do
-        sudo -u postgres psql -tAc 'SELECT 1' > /dev/null 2>&1 && break
+        pg_run_psql -tAc 'SELECT 1' > /dev/null 2>&1 && break
         sleep 1
     done
 
     local existing_owner=""
-    existing_owner=$(sudo -u postgres psql -tAc \
+    existing_owner=$(pg_run_psql -tAc \
         "SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
         | tr -d '[:space:]')
     if [[ -n "${existing_owner}" && "${existing_owner}" != "postgres" ]]; then
@@ -1053,15 +1083,15 @@ install_postgres_local() {
 
     # Idempotent role/db creation. Identifiers are double-quoted because a
     # random username may start with a digit, which Postgres rejects unquoted.
-    sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'" 2> /dev/null \
+    pg_run_psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'" 2> /dev/null \
         | grep -q 1 \
-        || sudo -u postgres psql -c "CREATE USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
+        || pg_run_psql -c "CREATE USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
 
-    sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
+    pg_run_psql -tAc "SELECT 1 FROM pg_database WHERE datname='${pg_db}'" 2> /dev/null \
         | grep -q 1 \
-        || sudo -u postgres psql -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\";" >&2 || return 1
+        || pg_run_psql -c "CREATE DATABASE \"${pg_db}\" OWNER \"${pg_user}\";" >&2 || return 1
 
-    sudo -u postgres psql -c "ALTER USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
+    pg_run_psql -c "ALTER USER \"${pg_user}\" WITH PASSWORD '${pg_pass}';" >&2 || return 1
 
     pg_ensure_hba_password_auth "${pg_db}" \
         || echo -e "${yellow}Warning: could not update pg_hba.conf; PostgreSQL may reject the panel's TCP login (ident auth).${plain}" >&2
@@ -1179,7 +1209,7 @@ setup_ssl_certificate() {
     ~/.acme.sh/acme.sh --installcert --force -d ${domain} \
         --key-file /root/cert/${domain}/privkey.pem \
         --fullchain-file /root/cert/${domain}/fullchain.pem \
-        --reloadcmd "systemctl restart x-ui" > /dev/null 2>&1
+        --reloadcmd "systemctl restart x-ui 2>/dev/null || rc-service x-ui restart 2>/dev/null" > /dev/null 2>&1
 
     if [ $? -ne 0 ]; then
         echo -e "${yellow}Failed to install certificate${plain}"
@@ -2530,15 +2560,27 @@ install_x-ui() {
         echo -e "${red}Extracted release must contain a real x-ui directory and a nonempty regular x-ui binary -- the previous installation was left untouched${plain}"
         exit 1
     fi
+    chmod +x "${install_stage}/x-ui/x-ui"
+    if ! "${install_stage}/x-ui/x-ui" -v > /dev/null 2>&1; then
+        if [[ "$release" == "alpine" ]]; then
+            echo -e "${red}Extracted x-ui binary cannot execute on Alpine Linux (musl libc) -- the previous installation was left untouched.${plain}" >&2
+            echo -e "${yellow}Release ${tag_version} may be dynamically linked against glibc; please install a release built with static musl.${plain}" >&2
+        else
+            echo -e "${red}Extracted x-ui binary failed execution check (${install_stage}/x-ui/x-ui -v) -- the previous installation was left untouched.${plain}" >&2
+        fi
+        exit 1
+    fi
 
     # Stop x-ui service and remove old resources
     if [[ -e "${xui_folder}/" ]]; then
         if [[ $release == "alpine" ]]; then
-            if rc-service x-ui status > /dev/null 2>&1; then
-                restore_old_service=true
-                rc-service x-ui stop || exit 1
-            else
-                rc-service x-ui stop
+            if [[ -f /etc/init.d/x-ui ]]; then
+                if rc-service x-ui status > /dev/null 2>&1; then
+                    restore_old_service=true
+                    rc-service x-ui stop || exit 1
+                else
+                    rc-service x-ui stop
+                fi
             fi
         else
             if systemctl is-active --quiet x-ui; then
@@ -2714,15 +2756,19 @@ install_x-ui() {
     if [[ $release == "alpine" ]]; then
         xui_rc_temp="/etc/init.d/x-ui.tmp.$$"
         rm -f "${xui_rc_temp}"
-        curl -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/dwn64/xray-qfast/${script_ref}/third_party/3x-ui/x-ui.rc"
+        if [[ -f "x-ui.rc" ]]; then
+            cp -f "x-ui.rc" "${xui_rc_temp}"
+        else
+            curl -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/dwn64/xray-qfast/${script_ref}/third_party/3x-ui/x-ui.rc"
+        fi
         if [[ $? -ne 0 ]]; then
             rm -f "${xui_rc_temp}"
-            echo -e "${red}Failed to download x-ui.rc${plain}"
+            echo -e "${red}Failed to install x-ui.rc${plain}"
             exit 1
         fi
         if [[ ! -s "${xui_rc_temp}" ]]; then
             rm -f "${xui_rc_temp}"
-            echo -e "${red}Downloaded x-ui.rc is empty${plain}"
+            echo -e "${red}x-ui.rc is empty${plain}"
             exit 1
         fi
         mv -f "${xui_rc_temp}" /etc/init.d/x-ui
@@ -2733,8 +2779,13 @@ install_x-ui() {
         fi
         xui_rc_temp=""
         chmod +x /etc/init.d/x-ui
-        rc-update add x-ui
-        rc-service x-ui restart
+        rc-update add x-ui default
+        if [[ -e /run/openrc/softlevel ]]; then
+            rc-service x-ui restart
+        else
+            echo -e "${yellow}OpenRC does not appear to be booted as PID 1 (/run/openrc/softlevel missing); skipped automatic rc-service start.${plain}"
+            echo -e "${yellow}Start the panel manually with: ${xui_folder}/x-ui${plain}"
+        fi
     else
         # Install systemd service file
         service_installed=false

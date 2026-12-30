@@ -225,11 +225,15 @@ ip_ssl_shell_quote() {
 
 ip_ssl_enable_openrc_cron() {
     [[ "$1" == alpine ]] || return 0
-    if rc-service crond status >/dev/null 2>&1; then return 0; fi
-    if ! rc-update add dcron default || ! rc-service dcron start; then
-        printf 'Could not enable the OpenRC cron service for IP certificate renewal.\n' >&2
-        return 1
+    if rc-service crond status >/dev/null 2>&1 || rc-service dcron status >/dev/null 2>&1; then return 0; fi
+    if rc-update add dcron default && rc-service dcron start; then
+        return 0
     fi
+    if rc-update add crond default && rc-service crond start; then
+        return 0
+    fi
+    printf 'Could not enable the OpenRC cron service for IP certificate renewal.\n' >&2
+    return 1
 }
 
 # The public paths always resolve through one generation pointer after migration.

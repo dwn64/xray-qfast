@@ -15,7 +15,7 @@
 | --- | --- | --- |
 | Go | 1.27.x | Xray、3x-ui、AndroidLib、gomobile |
 | Node.js / npm | 26+（见 `third_party/3x-ui/.nvmrc`） | 3x-ui 前端构建 (`third_party/3x-ui/frontend`) |
-| GCC (`gcc` / `aarch64-linux-gnu-gcc`) | 任意现代版本 | 3x-ui CGO (`go-sqlite3`) |
+| musl 交叉工具链（Bootlin，自动下载缓存） | musl 1.2.x | 3x-ui CGO (`go-sqlite3`) 静态编译（兼容 Alpine/musl 与各 glibc 发行版） |
 | JDK | Temurin 21 | Gradle / gomobile bind |
 | Android SDK | cmdline-tools `14742923`、platform `android-37.0` / `android-37.1`、build-tools `37.0.0` | v2rayNG APK |
 | Android NDK | `29.0.14206865`（AAR）、`30.0.16248370`（v2rayNG / hev） | 见各脚本默认值 |
@@ -45,7 +45,7 @@ make verify        # 校验本地 dist/ 成品
 VARIANT=debug GOMOBILE_TARGETS=android/arm64 ABI_FILTERS=arm64-v8a bash scripts/build-android.sh
 ```
 
-同时构建 amd64 + arm64 的 3x-ui（需安装 `gcc-aarch64-linux-gnu`）：
+同时构建 amd64 + arm64 的静态 musl `3x-ui`（在 Linux x86_64 上会自动下载并缓存 Bootlin musl 工具链到 `work/toolchains/`，也可通过 `XUI_CC_AMD64`/`XUI_CC_ARM64` 指定本地 musl 编译器）：
 
 ```bash
 XUI_TARGETS="linux/amd64 linux/arm64" BUILD_DEPS=1 bash scripts/build-3xui.sh
