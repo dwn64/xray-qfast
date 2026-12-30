@@ -25,8 +25,8 @@ const (
 type Pacer struct {
 	budgetAtLastSent, maxDatagramSize congestion.ByteCount
 	maxBurstCap, maxBurstDurNs        atomic.Int64
+	minPacingDelayNs                  atomic.Int64
 	tightBurstCap                     atomic.Bool
-	minPacingDelay                    time.Duration
 	lastSentTime, lastScheduledWake   monotime.Time
 	wakeupEWMA                        time.Duration
 	getBandwidth                      func() congestion.ByteCount
@@ -34,18 +34,19 @@ type Pacer struct {
 
 // NewPacer returns a Pacer starting with an initial burst allowance.
 func NewPacer(getBandwidth func() congestion.ByteCount) *Pacer {
-	return &Pacer{
+	p := &Pacer{
 		budgetAtLastSent: maxBurstPackets * congestion.InitialPacketSize,
 		maxDatagramSize:  congestion.InitialPacketSize,
-		minPacingDelay:   congestion.MinPacingDelay,
 		getBandwidth:     getBandwidth,
 	}
+	p.minPacingDelayNs.Store(int64(congestion.MinPacingDelay))
+	return p
 }
 
 // SetMinPacingDelay configures the minimum inter-burst pacing granularity (defaults to MinPacingDelay).
 func (p *Pacer) SetMinPacingDelay(d time.Duration) {
 	if d > 0 {
-		p.minPacingDelay = d
+		p.minPacingDelayNs.Store(int64(d))
 	}
 }
 
@@ -92,8 +93,8 @@ func scaleTimeBandwidth(bw congestion.ByteCount, ns uint64) congestion.ByteCount
 }
 
 func (p *Pacer) pacingDelay() time.Duration {
-	if p.minPacingDelay > 0 {
-		return p.minPacingDelay
+	if ns := p.minPacingDelayNs.Load(); ns > 0 {
+		return time.Duration(ns)
 	}
 	return congestion.MinPacingDelay
 }

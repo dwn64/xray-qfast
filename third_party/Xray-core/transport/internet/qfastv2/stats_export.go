@@ -114,8 +114,8 @@ func (m *statsMetrics) mergeRTT(minMs, srttMs, devMs float64) {
 }
 
 func (m *statsMetrics) copyLiveFrom(src *statsMetrics, onlyIfEmpty bool) {
-	if (src.FECStreamRedundancyBps > 0 || src.FECDgramRedundancyBps > 0 || src.FECPhysLossBps > 0) &&
-		(!onlyIfEmpty || (m.FECStreamRedundancyBps == 0 && m.FECDgramRedundancyBps == 0)) {
+	hasFEC := src.FECStreamRedundancyBps > 0 || src.FECDgramRedundancyBps > 0 || src.FECPhysLossBps > 0
+	if hasFEC && (!onlyIfEmpty || (m.FECStreamRedundancyBps == 0 && m.FECDgramRedundancyBps == 0)) {
 		m.fecLiveMetrics = src.fecLiveMetrics
 	}
 	if src.PathMTU > 0 && (!onlyIfEmpty || m.PathMTU == 0) {
@@ -189,13 +189,18 @@ func (s *statsSource) collect() instanceStatsSnapshot {
 		if mtu := c.PathMTU(); mtu > 0 {
 			out.PathMTU = max(out.PathMTU, mtu)
 		}
-		out.fecLiveMetrics = fecLiveMetrics{
+		candFEC := fecLiveMetrics{
 			FECStreamRedundancyBps: fs.StreamRedundancyBps,
 			FECDgramRedundancyBps:  fs.DgramRedundancyBps,
 			FECPhysLossBps:         fs.PhysLossBps,
 			FECBurstLenX100:        fs.BurstLenX100,
 			FECPeerOWDDeltaMs:      fmtOWD(fs.PeerOWDDeltaMs),
 			FECLocalOWDDeltaMs:     fmtOWD(fs.LocalOWDDeltaMs),
+		}
+		candHasFEC := candFEC.FECStreamRedundancyBps > 0 || candFEC.FECDgramRedundancyBps > 0 || candFEC.FECPhysLossBps > 0
+		outHasFEC := out.FECStreamRedundancyBps > 0 || out.FECDgramRedundancyBps > 0 || out.FECPhysLossBps > 0
+		if candHasFEC || !outHasFEC {
+			out.fecLiveMetrics = candFEC
 		}
 	}
 	if s.ccSnapFn != nil {
@@ -252,6 +257,11 @@ func (a *pathStatsAggregator) flushLocked() {
 		snap.addCounters(&inst.statsMetrics)
 		snap.mergeRTT(inst.MinRTTMs, inst.SmoothedRTTMs, inst.MeanDeviationMs)
 		snap.copyLiveFrom(&inst.statsMetrics, inst.ActiveConns == 0)
+	}
+	if snap.ActiveConns > 0 {
+		// While connections are active, allow live FEC redundancy to reflect decay to 0%
+		// without clobbering across multiple sources during aggregation.
+		a.lastLive.fecLiveMetrics = snap.fecLiveMetrics
 	}
 	a.lastLive.copyLiveFrom(&snap.statsMetrics, false)
 	snap.copyLiveFrom(&a.lastLive, true)

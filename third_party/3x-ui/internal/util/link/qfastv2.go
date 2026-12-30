@@ -66,7 +66,8 @@ func parseQFastV2(raw string) (*ParseResult, error) {
 		qs["priority"] = "zero-retx"
 	}
 
-	if cc := strings.ToLower(strings.TrimSpace(q.Get("cc"))); cc != "" {
+	cc := strings.ToLower(strings.TrimSpace(q.Get("cc")))
+	if cc != "" {
 		switch cc {
 		case "auto", "brutal", "reno":
 			qs["congestion"] = cc
@@ -87,7 +88,9 @@ func parseQFastV2(raw string) (*ParseResult, error) {
 	if lossCompRaw := strings.ToLower(strings.TrimSpace(q.Get("loss_comp"))); lossCompRaw != "" {
 		switch lossCompRaw {
 		case "1", "true":
-			qs["brutalLossComp"] = true
+			if cc == "brutal" {
+				qs["brutalLossComp"] = true
+			}
 		case "0", "false":
 		default:
 			return nil, fmt.Errorf("qfastv2: invalid loss_comp %q", lossCompRaw)
@@ -95,11 +98,12 @@ func parseQFastV2(raw string) (*ParseResult, error) {
 	}
 
 	fec := map[string]any{}
-	if fecRaw := strings.ToLower(strings.TrimSpace(q.Get("fec"))); fecRaw != "" {
-		if fecRaw != "auto" && fecRaw != "off" {
-			return nil, fmt.Errorf("qfastv2: unsupported fec %q", fecRaw)
+	fecMode := strings.ToLower(strings.TrimSpace(q.Get("fec")))
+	if fecMode != "" {
+		if fecMode != "auto" && fecMode != "off" {
+			return nil, fmt.Errorf("qfastv2: unsupported fec %q", fecMode)
 		}
-		fec["mode"] = fecRaw
+		fec["mode"] = fecMode
 	}
 	if maxOH, has, err := parseQFastV2OptionalUint(q, "fec_max"); err != nil {
 		return nil, err
@@ -107,7 +111,7 @@ func parseQFastV2(raw string) (*ParseResult, error) {
 		if maxOH > 100 {
 			return nil, fmt.Errorf("qfastv2: fec_max must be 0..100, got %d", maxOH)
 		}
-		if maxOH > 0 {
+		if maxOH > 0 && fecMode != "off" {
 			fec["maxOverhead"] = maxOH
 		}
 	}

@@ -54,6 +54,12 @@ type CongestionControlEx interface {
 	OnCongestionEventEx(priorInFlight ByteCount, eventTime monotime.Time, ackedPackets []AckedPacketInfo, lostPackets []LostPacketInfo)
 }
 
+// PolicerPacingProvider is optionally implemented by congestion controllers that
+// request sub-millisecond GSO chunk smoothing when locked onto a shallow policer.
+type PolicerPacingProvider interface {
+	PolicerPacingRate() uint64 // bytes/sec; 0 when policer smoothing is inactive
+}
+
 type RTTStatsProvider interface {
 	MinRTT() time.Duration
 	LatestRTT() time.Duration

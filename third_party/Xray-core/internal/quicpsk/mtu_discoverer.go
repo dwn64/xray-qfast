@@ -159,7 +159,14 @@ func (f *mtuFinder) ShouldSendProbe(now monotime.Time) bool {
 	if f.inFlight != protocol.InvalidByteCount || f.done() {
 		return false
 	}
-	return !now.Before(f.lastProbeTime.Add(mtuProbeDelay * f.rttStats.SmoothedRTT()))
+	if !f.rttStats.HasMeasurement() {
+		return false
+	}
+	srtt := f.rttStats.SmoothedRTT()
+	if srtt <= 0 {
+		return false
+	}
+	return !now.Before(f.lastProbeTime.Add(mtuProbeDelay * srtt))
 }
 
 func (f *mtuFinder) GetPing(now monotime.Time) (ackhandler.Frame, protocol.ByteCount) {

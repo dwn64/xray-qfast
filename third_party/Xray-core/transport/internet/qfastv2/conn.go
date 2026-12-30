@@ -416,6 +416,7 @@ func installCongestion(
 	switch mode {
 	case CongestionReno:
 		conn.SetQFastCCHooks(nil, nil, nil)
+		conn.ResetDefaultCongestionControl()
 		return nil
 	case CongestionBrutal:
 		if capBps > 0 {

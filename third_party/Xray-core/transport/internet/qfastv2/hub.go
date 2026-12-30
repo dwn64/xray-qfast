@@ -164,6 +164,7 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 	needReinstallCC := prof.Congestion != defCC || prof.Priority != defPrio ||
 		capBps != srvUpBps || prof.BrutalLossComp != defLossComp || hasWarmHint
 	if needReinstallCC {
+		prevCC := cc
 		cc = installCongestion(
 			conn, prof.Congestion, prof.Priority, capBps, prof.BrutalLossComp, true,
 			prof.HintDownBps, prof.HintMinRTT, nil,
@@ -172,6 +173,9 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 			l.lastCC.Store(cc)
 			conn.SetQFastSafeRateHooks(cc.SafeBWBps, nil)
 		} else {
+			if prevCC != nil {
+				l.lastCC.CompareAndSwap(prevCC, nil)
+			}
 			conn.SetQFastSafeRateHooks(nil, nil)
 		}
 	}

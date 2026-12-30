@@ -318,3 +318,254 @@ func TestCloudflare1000PacketUDPStatisticalLoss(t *testing.T) {
 		t.Fatalf("UDP loss too high: %d/1000 (> 0.2%%)", totalLost)
 	}
 }
+
+func TestCanStillRecoverConnectedComponentAndDynamicRings(t *testing.T) {
+	now := time.Now()
+	enc := NewTrackEncoder(TrackStream)
+	payload := make([]byte, 200)
+
+	// Send 60 symbols (PNs 100..159), confirming all except missing set below.
+	for i := range 60 {
+		enc.AddSource(uint64(100+i), payload, now, 0, false)
+	}
+
+	// Case 1: Unrelated repair R2 covering [20, 44) (0 missing) MUST NOT hold sym 10
+	// when R1 covers [10, 34) and BOTH sym 10 and sym 15 are missing (1 repair < 2 missing).
+	enc.RecordRepairSent(200, 10, 24, now) // R1: [10, 34)
+	enc.RecordRepairSent(201, 20, 24, now) // R2: [20, 44) (no missing symbols)
+	missing := map[uint64]bool{110: true, 115: true}
+	isMissing := func(pn uint64) bool { return missing[pn] }
+	if hold, _ := enc.CanStillRecover(10, now.Add(5*time.Millisecond), 100*time.Millisecond, isMissing); hold {
+		t.Fatal("unrelated repair R2 with zero missing symbols must not hold unsolvable {10, 15}")
+	}
+
+	// Case 2: R3 covers [15, 39) and sym 35 is ALSO missing:
+	// - While R2=[20, 44) is alive, R2 solves 35 -> R3 solves 15 -> R1 solves 10 (3 repairs == 3 missing -> solvable!).
+	// - Once R2 is lost, only {R1, R3} remain for {10, 15, 35} (2 repairs < 3 missing -> unsolvable!).
+	enc.RecordRepairSent(202, 15, 24, now) // R3: [15, 39)
+	missing[135] = true
+	if hold, _ := enc.CanStillRecover(10, now.Add(5*time.Millisecond), 100*time.Millisecond, isMissing); !hold {
+		t.Fatal("chained component {10, 15, 35} covered by 3 repairs {R1, R2, R3} must hold retransmission")
+	}
+	enc.MarkRepairOutcome(201, false) // lose R2
+	if hold, _ := enc.CanStillRecover(10, now.Add(5*time.Millisecond), 100*time.Millisecond, isMissing); hold {
+		t.Fatal("chained component {10, 15, 35} with only 2 surviving repairs {R1, R3} must not hold retransmission")
+	}
+
+	// Case 3: Chained solvable — confirm sym 35 so component is {10, 15} (2 missing) vs {R1, R3} (2 repairs)!
+	delete(missing, 135)
+	enc.MarkConfirmed(35)
+	if hold, dl := enc.CanStillRecover(10, now.Add(5*time.Millisecond), 100*time.Millisecond, isMissing); !hold || dl.IsZero() {
+		t.Fatal("solvable chained component {10, 15} covered by {R1, R3} must hold retransmission")
+	}
+
+	// Case 4: Dynamic growth of both meta (>512) and repairs (>256) rings on high-BDP flight.
+	encBig := NewTrackEncoder(TrackStream)
+	base := time.Now()
+	for i := range 900 {
+		encBig.AddSource(uint64(1000+i), payload, base.Add(time.Duration(i)*100*time.Microsecond), 0, false)
+	}
+	if len(encBig.meta) < 1024 {
+		t.Fatalf("expected meta ring to grow dynamically to >=1024 on 900 in-flight symbols, got %d", len(encBig.meta))
+	}
+	for r := range 400 {
+		first := uint64(r * 2)
+		encBig.RecordRepairSent(uint64(5000+r), first, 4, base.Add(time.Duration(r)*200*time.Microsecond))
+	}
+	if len(encBig.repairs) < 512 {
+		t.Fatalf("expected repairs ring to grow dynamically to >=512 on 400 in-flight repairs, got %d", len(encBig.repairs))
+	}
+	// Mark an old repair lost and verify MarkRepairOutcome finds it accurately after growth.
+	encBig.MarkRepairOutcome(5010, false)
+	// Sym 20 is covered by repairs at first=18 (pn=5009) and first=20 (pn=5010, lost).
+	// Only 1 non-lost repair (pn=5009) remains; if only sym 20 is missing, it is still recoverable.
+	if hold, _ := encBig.CanStillRecover(20, base.Add(100*time.Millisecond), 300*time.Millisecond, func(pn uint64) bool { return pn == 1020 }); !hold {
+		t.Fatal("expected sym 20 to remain recoverable via surviving repair pn=5009 after dynamic ring growth")
+	}
+	// If pn=5009 is also lost, sym 20 must immediately become unrecoverable.
+	encBig.MarkRepairOutcome(5009, false)
+	if hold, _ := encBig.CanStillRecover(20, base.Add(100*time.Millisecond), 300*time.Millisecond, func(pn uint64) bool { return pn == 1020 }); hold {
+		t.Fatal("expected sym 20 to be unrecoverable after all covering repairs marked lost")
+	}
+
+	// Case 5: Suspect-missing repair in same ACK (isMissingFn(repairPN) == true before MarkRepairOutcome)
+	// MUST immediately release hold instead of waiting 1 RTT.
+	encBurst := NewTrackEncoder(TrackStream)
+	for i := range 20 {
+		encBurst.AddSource(uint64(100+i), payload, base, 0, false)
+	}
+	encBurst.RecordRepairSent(300, 5, 6, base)
+	// Both source PN=105 (sym 5) and its only repair PN=300 are missing in the same ACK.
+	if hold, _ := encBurst.CanStillRecover(5, base.Add(5*time.Millisecond), 100*time.Millisecond, func(pn uint64) bool {
+		return pn == 105 || pn == 300
+	}); hold {
+		t.Fatal("CanStillRecover must not hold sym 5 when its covering repair PN=300 is already suspect-missing")
+	}
+
+	// Case 6: High-redundancy newer repairs (>256 in band) MUST NOT crowd out direct covering repair.
+	encDense := NewTrackEncoder(TrackDatagram)
+	for i := range 200 {
+		encDense.AddSource(uint64(1000+i), payload, base, 0, false)
+	}
+	// Direct repair covering sym 50, followed by 300 newer repairs in [55, 110).
+	encDense.RecordRepairSent(2000, 48, 8, base)
+	for r := range 300 {
+		encDense.RecordRepairSent(uint64(2001+r), uint64(55+(r%40)), 8, base.Add(time.Millisecond))
+	}
+	if hold, _ := encDense.CanStillRecover(50, base.Add(5*time.Millisecond), 100*time.Millisecond, func(pn uint64) bool { return pn == 1050 }); !hold {
+		t.Fatal("newer repairs in band must not crowd out direct covering repair PN=2000 for sym 50")
+	}
+
+	// Case 7: ACKed repairs must not bloat repairs ring past initTrackedRepairs on fast LAN.
+	encLAN := NewTrackEncoder(TrackStream)
+	for r := range 600 {
+		pn := uint64(9000 + r)
+		encLAN.RecordRepairSent(pn, uint64(r), 4, base.Add(time.Duration(r)*100*time.Microsecond))
+		encLAN.MarkRepairOutcome(pn, true)
+	}
+	if len(encLAN.repairs) != initTrackedRepairs {
+		t.Fatalf("already-acked repairs bloated repairs ring to %d (expected %d)", len(encLAN.repairs), initTrackedRepairs)
+	}
+}
+
+func TestOnSourceReceivedOldReorderedPacketNotDroppedAsDuplicate(t *testing.T) {
+	dec := NewTrackDecoder(TrackStream)
+	// Deliver symbols 0..200 except symID=10 (reordered by > RxSymbolRingSize=128 packets).
+	for i := range uint64(201) {
+		if i == 10 {
+			continue
+		}
+		dup, _ := dec.OnSourceReceived(i, []byte{byte(i), byte(i >> 8), 'x', 'y'})
+		if dup {
+			t.Fatalf("unexpected duplicate for symID=%d", i)
+		}
+	}
+	// Late arrival of undelivered symID=10 (10 <= 200-128=72) MUST return isDuplicate=false
+	// so QUIC delivers its STREAM frames instead of ACKing-and-dropping (stream deadlock!),
+	// AND MUST NOT overwrite the newer slot symID=138 in the 128-slot ring.
+	if dup, _ := dec.OnSourceReceived(10, []byte("delayed-stream-frame")); dup {
+		t.Fatal("undelivered >128-pkt reordered source packet was falsely dropped as duplicate!")
+	}
+	if _, ok := dec.getKnown(138); !ok {
+		t.Fatal("late out-of-ring source packet overwrote newer symbol 138 in RxSymbolRing")
+	}
+	// Delivering an actually-known symbol inside the ring (e.g. 138) must still report duplicate.
+	if dup, _ := dec.OnSourceReceived(138, []byte("dup")); !dup {
+		t.Fatal("expected already-known symbol 138 to report duplicate")
+	}
+}
+
+func TestTrackEncoderDynamicRingsShrinkAfterHighBDPSpike(t *testing.T) {
+	enc := NewTrackEncoder(TrackStream)
+	base := time.Now()
+	payload := make([]byte, 200)
+
+	// Grow both meta (>=1024) and repairs (>=512) during a high-BDP spike.
+	for i := range 900 {
+		enc.AddSource(uint64(1000+i), payload, base.Add(time.Duration(i)*100*time.Microsecond), 0, false)
+	}
+	for r := range 400 {
+		enc.RecordRepairSent(uint64(5000+r), uint64(r*2), 4, base.Add(time.Duration(r)*200*time.Microsecond))
+	}
+	if len(enc.meta) < 1024 || len(enc.repairs) < 512 {
+		t.Fatalf("expected spike growth meta>=1024 repairs>=512, got meta=%d repairs=%d", len(enc.meta), len(enc.repairs))
+	}
+
+	// Confirm the spike and advance past ringShrinkInterval; add 3 fresh symbols + 2 fresh repairs
+	// before TouchTraffic triggers shrink, verifying live entries survive shrink intact.
+	for i := range 900 {
+		enc.MarkConfirmed(uint64(i))
+	}
+	later := base.Add(ringShrinkInterval + time.Second)
+	s0, _ := enc.AddSource(9000, payload, later.Add(-100*time.Millisecond), 0, false)
+	s1, _ := enc.AddSource(9001, payload, later.Add(-50*time.Millisecond), 0, false)
+	enc.RecordRepairSent(9500, s0, 2, later.Add(-40*time.Millisecond))
+	enc.RecordRepairSent(9501, s0, 2, later.Add(-20*time.Millisecond))
+
+	// TouchTraffic simulates clean link after FEC redundancy decayed to 0%.
+	enc.TouchTraffic(later)
+	if len(enc.meta) != initTxMetaRingSize {
+		t.Fatalf("expected meta ring to shrink to %d, got %d", initTxMetaRingSize, len(enc.meta))
+	}
+	if len(enc.repairs) != initTrackedRepairs {
+		t.Fatalf("expected repairs ring to shrink to %d, got %d", initTrackedRepairs, len(enc.repairs))
+	}
+	// Verify live symbol s1 and its covering repairs still allow CanStillRecover & MarkRepairOutcome.
+	if hold, _ := enc.CanStillRecover(s1, later, 200*time.Millisecond, func(pn uint64) bool { return pn == 9001 }); !hold {
+		t.Fatal("shrink lost live covering repairs or symbol metadata for s1")
+	}
+	enc.MarkRepairOutcome(9500, false)
+	enc.MarkRepairOutcome(9501, false)
+	if hold, _ := enc.CanStillRecover(s1, later, 200*time.Millisecond, func(pn uint64) bool { return pn == 9001 }); hold {
+		t.Fatal("MarkRepairOutcome failed to locate preserved repairs after shrink")
+	}
+}
+
+func TestController2PctLossDoesNotCollapseAndPolicerZeroLossDecays(t *testing.T) {
+	ctrl := NewController(ControllerConfig{Enabled: true, Priority: PriorityZeroRetx})
+	now := time.Now()
+	// Establish 2% random loss over 1s (~500 pkts, e.g. 5M/100ms/2%).
+	for range 10 {
+		ctrl.OnWireOutcomes(now, 49, 1, 1, false, 100*time.Millisecond)
+		now = now.Add(100 * time.Millisecond)
+	}
+	// A stochastic 80-packet clean run (20% probability at 2% loss!) MUST NOT collapse redundancy to ~4%!
+	rBefore, _, _, _ := ctrl.Redundancy(TrackStream, now, 500)
+	now = now.Add(250 * time.Millisecond)
+	ctrl.OnWireOutcomes(now, 80, 0, 0, false, 100*time.Millisecond)
+	rAfterShortClean, _, _, _ := ctrl.Redundancy(TrackStream, now, 500)
+	if rAfterShortClean < rBefore*0.70 || rAfterShortClean < 0.09 {
+		t.Fatalf("2%% loss link collapsed redundancy after 80 clean packets: before=%.3f after=%.3f", rBefore, rAfterShortClean)
+	}
+
+	// Simulate Startup policer drops contaminating baselinePhysLoss, followed by locked policer
+	// (inCongestionTailDrop == true) delivering clean zero-loss packets: baseline & redundancy must decay!
+	polCtrl := NewController(ControllerConfig{Enabled: true, Priority: PriorityZeroRetx})
+	t0 := time.Now()
+	for range 4 {
+		polCtrl.OnWireOutcomes(t0, 80, 20, 4, false, 20*time.Millisecond)
+		t0 = t0.Add(20 * time.Millisecond)
+	}
+	// Now policer locks cleanly (inCongestionTailDrop=true, lost=0) for 600ms (>384 clean pkts).
+	for range 30 {
+		t0 = t0.Add(20 * time.Millisecond)
+		polCtrl.OnWireOutcomes(t0, 50, 0, 0, true, 20*time.Millisecond)
+	}
+	rPol, _, _, _ := polCtrl.Redundancy(TrackStream, t0, 1000)
+	if rPol >= 0.05 {
+		t.Fatalf("locked zero-loss policer kept stale Startup FEC redundancy %.3f (want < 0.05)", rPol)
+	}
+}
+
+func TestControllerPreservesRealPhysicalLossUnderCongestionTailDropSmallACKs(t *testing.T) {
+	ctrl := NewController(ControllerConfig{Enabled: true, Priority: PriorityZeroRetx})
+	now := time.Now()
+	// Establish 2% baseline physical loss under uncongested traffic.
+	for range 20 {
+		ctrl.OnWireOutcomes(now, 49, 1, 1, false, 20*time.Millisecond)
+		now = now.Add(20 * time.Millisecond)
+	}
+	// Now enter inCongestionTailDrop=true (e.g. policer probe / congested queue) and deliver
+	// realistic small per-ACK batches (~17 pkts/ACK, 1 physical drop every 3rd ACK = 2% real loss).
+	// Fractional carry MUST preserve ~2% physical loss instead of rounding allowed=0 and collapsing FEC!
+	for i := range 90 {
+		now = now.Add(15 * time.Millisecond)
+		if i%3 == 2 {
+			ctrl.OnWireOutcomes(now, 16, 1, 1, true, 20*time.Millisecond)
+		} else {
+			ctrl.OnWireOutcomes(now, 17, 0, 0, true, 20*time.Millisecond)
+		}
+	}
+	rSmall, _, _, _ := ctrl.Redundancy(TrackStream, now, 2000)
+	if rSmall < 0.08 {
+		t.Fatalf("2%% real physical loss collapsed to %.3f under small-ACK inCongestionTailDrop", rSmall)
+	}
+
+	// Excess congestion tail-drop spike (15 lost in 25 pkts) must still be clamped without blowing up FEC.
+	now = now.Add(15 * time.Millisecond)
+	ctrl.OnWireOutcomes(now, 10, 15, 1, true, 20*time.Millisecond)
+	rAfterSpike, _, _, _ := ctrl.Redundancy(TrackStream, now, 2000)
+	if rAfterSpike > 0.35 {
+		t.Fatalf("excess congestion spike inflated FEC redundancy to %.3f (want <= 0.35)", rAfterSpike)
+	}
+}

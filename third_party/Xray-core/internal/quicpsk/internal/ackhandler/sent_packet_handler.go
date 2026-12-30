@@ -102,6 +102,7 @@ type sentPacketHandler struct {
 
 	congestion      congestion.SendAlgorithmWithDebugInfos
 	congestionMutex sync.RWMutex
+	policerPacer    atomic.Pointer[congestionExt.PolicerPacingProvider]
 	rttStats        *utils.RTTStats
 	connStats       *utils.ConnectionStats
 
@@ -829,9 +830,11 @@ func (h *sentPacketHandler) setLossDetectionTimer(now monotime.Time) {
 }
 
 func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
-	// cancel the alarm if no packets are outstanding
+	// cancel the alarm if no packets are outstanding and no time-based loss timer is pending
+	// (e.g. FEC-recovered or repair-only tail packets still awaiting wire-loss accounting)
 	if h.peerCompletedAddressValidation && !h.hasOutstandingCryptoPackets() &&
-		!h.appDataPackets.history.HasOutstandingPackets() && !h.appDataPackets.history.HasOutstandingPathProbes() {
+		!h.appDataPackets.history.HasOutstandingPackets() && !h.appDataPackets.history.HasOutstandingPathProbes() &&
+		h.appDataPackets.lossTime.IsZero() {
 		return alarmTimer{}
 	}
 
@@ -909,7 +912,7 @@ func (h *sentPacketHandler) SetFECHooks(hooks FECHooks) {
 	}
 }
 
-func (h *sentPacketHandler) TagPacketFEC(pn protocol.PacketNumber, meta FECPacketMeta) {
+func (h *sentPacketHandler) TagPacketFEC(pn protocol.PacketNumber, meta FECPacketMeta, now monotime.Time) {
 	if h.appDataPackets == nil {
 		return
 	}
@@ -919,8 +922,11 @@ func (h *sentPacketHandler) TagPacketFEC(pn protocol.PacketNumber, meta FECPacke
 	}
 	wasOut := p.Outstanding()
 	p.fecMeta = meta
-	if wasOut && !p.Outstanding() && h.appDataPackets.history.numOutstanding > 0 {
-		h.appDataPackets.history.numOutstanding--
+	if wasOut && !p.Outstanding() {
+		if h.appDataPackets.history.numOutstanding > 0 {
+			h.appDataPackets.history.numOutstanding--
+		}
+		h.setLossDetectionTimer(now)
 	}
 	if meta.IsSource && meta.Track < 2 && h.fecSrcBySym[meta.Track] != nil {
 		h.fecSrcBySym[meta.Track][meta.SymID] = pn
@@ -1132,6 +1138,9 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 			if encLevel == protocol.Encryption1RTT && h.fecHooks != nil {
 				if p.fecMeta.IsSource && p.fecMeta.Track < 2 {
 					delete(h.fecSrcBySym[p.fecMeta.Track], p.fecMeta.SymID)
+					// Advance encoder window past unrecoverable/retransmitted source symbols so
+					// subsequent repairs do not waste degrees of freedom on dead symbols.
+					h.fecHooks.MarkConfirmed(p.fecMeta.Track, p.fecMeta.SymID)
 				} else if p.fecMeta.IsRepair {
 					h.fecHooks.MarkRepairOutcome(p.fecMeta.Track, uint64(pn), false)
 				}
@@ -1475,6 +1484,7 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 		true, // use Reno
 		h.qlogger,
 	)
+	h.policerPacer.Store(nil)
 	h.setLossDetectionTimer(now)
 }
 
@@ -1485,13 +1495,42 @@ func (h *sentPacketHandler) getCongestionControl() congestion.SendAlgorithmWithD
 	return cc
 }
 
+func (h *sentPacketHandler) PolicerPacingRate() uint64 {
+	if p := h.policerPacer.Load(); p != nil {
+		return (*p).PolicerPacingRate()
+	}
+	return 0
+}
+
 func (h *sentPacketHandler) SetCongestionControl(cc congestionExt.CongestionControl) {
 	h.congestionMutex.Lock()
 	cc.SetRTTStatsProvider(h.rttStats)
+	if h.maxDatagramSize > 0 {
+		cc.SetMaxDatagramSize(congestionExt.ByteCount(h.maxDatagramSize))
+	}
 	if ccEx, isEx := cc.(congestionExt.CongestionControlEx); isEx {
 		h.congestion = &ccAdapterEx{CC: ccEx, connStats: h.connStats}
 	} else {
 		h.congestion = &ccAdapter{CC: cc, connStats: h.connStats}
 	}
+	if pp, ok := cc.(congestionExt.PolicerPacingProvider); ok {
+		h.policerPacer.Store(&pp)
+	} else {
+		h.policerPacer.Store(nil)
+	}
+	h.congestionMutex.Unlock()
+}
+
+func (h *sentPacketHandler) ResetDefaultCongestionControl() {
+	h.congestionMutex.Lock()
+	h.congestion = congestion.NewCubicSender(
+		congestion.DefaultClock{},
+		h.rttStats,
+		h.connStats,
+		h.maxDatagramSize,
+		true, // use Reno
+		h.qlogger,
+	)
+	h.policerPacer.Store(nil)
 	h.congestionMutex.Unlock()
 }

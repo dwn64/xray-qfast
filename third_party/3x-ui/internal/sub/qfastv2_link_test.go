@@ -88,6 +88,17 @@ func TestBuildQFastV2URI(t *testing.T) {
 			},
 			want: "qfastv2://k3@198.51.100.10:443?fec=off",
 		},
+		{
+			name: "brutalLossComp omitted when congestion is not brutal",
+			psk:  "k4",
+			host: "198.51.100.10",
+			port: 443,
+			qs: map[string]any{
+				"congestion":     "auto",
+				"brutalLossComp": true,
+			},
+			want: "qfastv2://k4@198.51.100.10:443",
+		},
 	}
 
 	for _, tc := range cases {
@@ -302,5 +313,74 @@ func TestQFastV2MultiUserPerClientSubscriptionAndIsolation(t *testing.T) {
 	}
 	if strings.Contains(carolBody, `"protocol": "qfastv2"`) {
 		t.Fatalf("GetJson(carol) leaked multi-user qfastv2 outbound:\n%s", carolBody)
+	}
+}
+
+func TestGenQFastV2NormalizesBrutalLossCompAndFECOff(t *testing.T) {
+	subSvc := NewSubService("")
+	jsonSvc := NewSubJsonService("", "", "", "", subSvc)
+
+	inbound := &model.Inbound{
+		Listen:   "203.0.113.10",
+		Port:     443,
+		Protocol: model.QFastV2,
+		Settings: `{"psk":"secret"}`,
+	}
+	client := model.Client{Password: "secret", Email: "u@test"}
+
+	// Case 1: congestion != brutal + fec.mode == off -> strips brutalLossComp and fec.maxOverhead.
+	rawOff := jsonSvc.genQFastV2(subSvc.ForRequest("example.com"), inbound, map[string]any{
+		"qfastv2Settings": map[string]any{
+			"cipher":         "aegis-128l",
+			"congestion":     "reno",
+			"brutalLossComp": true,
+			"maxMTU":         float64(0),
+			"fec": map[string]any{
+				"mode":        "off",
+				"maxOverhead": float64(40),
+			},
+		},
+	}, client)
+	var obOff map[string]any
+	if err := json.Unmarshal(rawOff, &obOff); err != nil {
+		t.Fatalf("unmarshal off outbound: %v", err)
+	}
+	qsOff := obOff["streamSettings"].(map[string]any)["qfastv2Settings"].(map[string]any)
+	if _, ok := qsOff["brutalLossComp"]; ok {
+		t.Fatalf("genQFastV2 must omit brutalLossComp when congestion != brutal: %#v", qsOff)
+	}
+	fecOff := qsOff["fec"].(map[string]any)
+	if fecOff["mode"] != "off" {
+		t.Fatalf("expected fec.mode=off, got %#v", fecOff)
+	}
+	if _, ok := fecOff["maxOverhead"]; ok {
+		t.Fatalf("genQFastV2 must omit fec.maxOverhead when fec.mode == off: %#v", fecOff)
+	}
+
+	// Case 2: congestion == brutal + fec.mode == auto -> preserves brutalLossComp and fec.maxOverhead.
+	rawBrutal := jsonSvc.genQFastV2(subSvc.ForRequest("example.com"), inbound, map[string]any{
+		"qfastv2Settings": map[string]any{
+			"cipher":         "aegis-128l",
+			"congestion":     "brutal",
+			"upMbps":         float64(50),
+			"downMbps":       float64(200),
+			"brutalLossComp": true,
+			"fec": map[string]any{
+				"mode":        "auto",
+				"maxOverhead": float64(35),
+			},
+		},
+	}, client)
+	var obBrutal map[string]any
+	if err := json.Unmarshal(rawBrutal, &obBrutal); err != nil {
+		t.Fatalf("unmarshal brutal outbound: %v", err)
+	}
+	qsBrutal := obBrutal["streamSettings"].(map[string]any)["qfastv2Settings"].(map[string]any)
+	if qsBrutal["brutalLossComp"] != true {
+		t.Fatalf("genQFastV2 should preserve brutalLossComp when congestion == brutal: %#v", qsBrutal)
+	}
+	fecBrutal := qsBrutal["fec"].(map[string]any)
+	if fecBrutal["mode"] != "auto" || fecBrutal["maxOverhead"] != float64(35) {
+		t.Fatalf("genQFastV2 should preserve fec.maxOverhead when fec.mode == auto: %#v", fecBrutal)
 	}
 }

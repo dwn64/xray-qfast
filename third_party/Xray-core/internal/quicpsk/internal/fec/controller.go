@@ -15,9 +15,9 @@ const (
 
 // ControllerConfig configures the QFAST V2 sliding-window FEC rate controller.
 type ControllerConfig struct {
-	Enabled         bool
-	Priority        Priority
-	MaxOverheadPct  int // 0 = priority default (60/80 for zero-retx, 35/50 for bandwidth)
+	Enabled        bool
+	Priority       Priority
+	MaxOverheadPct int // 0 = priority default (60/80 for zero-retx, 35/50 for bandwidth)
 }
 
 const (
@@ -82,7 +82,9 @@ type Controller struct {
 
 	ewmaBurst        float64
 	baselinePhysLoss float64
+	congAllowedCarry float64
 	lastLossAt       time.Time
+	cleanStreak      uint64
 	totalObserved    uint64
 	nonCongObserved  uint64
 }
@@ -122,18 +124,30 @@ func (c *Controller) OnWireOutcomes(
 	}
 
 	effLost, effRuns := lost, lossRuns
-	if inCongestionTailDrop && lost > 0 && (c.nonCongObserved >= 32 || c.baselinePhysLoss > 0) {
-		tot := acked + lost
-		allowed := int(math.Round(float64(tot) * c.baselinePhysLoss))
-		if effLost > allowed {
-			if effRuns > 0 && effLost > 0 {
-				effRuns = max(1, (allowed*effRuns+effLost/2)/effLost)
-			}
-			effLost = allowed
-			if effLost == 0 {
-				effRuns = 0
+	if inCongestionTailDrop {
+		if c.nonCongObserved >= 32 || c.baselinePhysLoss > 0 {
+			tot := acked + lost
+			budget := c.congAllowedCarry + float64(tot)*c.baselinePhysLoss
+			if lost == 0 {
+				// Cap unused fractional carry at 1.0 so small per-ACK batches preserve real
+				// physical loss rate without hoarding credit to admit large congestion bursts.
+				c.congAllowedCarry = min(budget, 1.0)
+			} else {
+				allowed := int(math.Floor(budget + 1e-9))
+				c.congAllowedCarry = min(budget-float64(allowed), 1.0)
+				if effLost > allowed {
+					if effRuns > 0 && effLost > 0 {
+						effRuns = max(1, (allowed*effRuns+effLost/2)/effLost)
+					}
+					effLost = allowed
+					if effLost == 0 {
+						effRuns = 0
+					}
+				}
 			}
 		}
+	} else {
+		c.congAllowedCarry = 0
 	}
 
 	c.shortWin.add(now, acked, effLost, effRuns)
@@ -141,6 +155,7 @@ func (c *Controller) OnWireOutcomes(
 
 	if effLost > 0 {
 		c.lastLossAt = now
+		c.cleanStreak = 0
 		if effRuns > 0 {
 			obsB := clampFloat(float64(effLost)/float64(effRuns), 1.0, 12.0)
 			alpha := 0.18
@@ -149,10 +164,15 @@ func (c *Controller) OnWireOutcomes(
 			}
 			c.ewmaBurst = alpha*obsB + (1-alpha)*c.ewmaBurst
 		}
-	} else if c.ewmaBurst > 1.0 && !c.lastLossAt.IsZero() && now.Sub(c.lastLossAt) >= 2*time.Second {
-		// Only decay burst-length memory after 2+ seconds of completely clean traffic;
-		// never decay it between normal 1-2% bursts (which have ~50 clean packets between bursts).
-		c.ewmaBurst = max(1.0, c.ewmaBurst-0.05)
+	} else {
+		if lost == 0 {
+			c.cleanStreak += uint64(acked)
+		}
+		if c.ewmaBurst > 1.0 && !c.lastLossAt.IsZero() && now.Sub(c.lastLossAt) >= 2*time.Second {
+			// Only decay burst-length memory after 2+ seconds of completely clean traffic;
+			// never decay it between normal 1-2% bursts (which have ~50 clean packets between bursts).
+			c.ewmaBurst = max(1.0, c.ewmaBurst-0.05)
+		}
 	}
 
 	if !inCongestionTailDrop {
@@ -171,6 +191,11 @@ func (c *Controller) OnWireOutcomes(
 			alpha = 0.50
 		}
 		c.baselinePhysLoss = clampFloat(alpha*p+(1-alpha)*c.baselinePhysLoss, 0, 0.85)
+	} else if lost == 0 && c.cleanStreak >= 384 {
+		// >=384 consecutive clean wire packets (P<0.05% at 2% physical loss) while draining
+		// congestion/policer proves physical loss is below any stale Startup spike; decay cleanly
+		// without stripping baseline protection between normal physical loss events.
+		c.baselinePhysLoss = clampFloat(0.85*c.baselinePhysLoss, 0, 0.85)
 	}
 }
 
@@ -193,17 +218,25 @@ func (c *Controller) EstimatedLoss(now time.Time) (pEst, meanBurst float64) {
 	}
 	pShort := wilson(sa, sl)
 	pMed := wilson(ma, ml)
-	if sa >= 64 && sl == 0 {
-		// Short window has 64+ consecutive clean packets with zero loss (e.g. post-Policer lock):
-		// allow redundancy to decay cleanly instead of pinning stale Startup drops for 2s.
+	meanBurst = clampFloat(c.ewmaBurst, 1.0, 12.0)
+	if sl == 0 && c.cleanStreak >= 768 && (c.lastLossAt.IsZero() || now.Sub(c.lastLossAt) >= 400*time.Millisecond) {
+		// >=768 consecutive clean packets over >=400ms confirms zero active physical loss
+		// (e.g. post-policer lock after Startup drops): decay cleanly to 0% overhead.
+		return 0, 1.0
+	}
+	if sl == 0 && c.cleanStreak >= 384 && (c.lastLossAt.IsZero() || now.Sub(c.lastLossAt) >= 400*time.Millisecond) {
+		// Require >=384 consecutive clean packets (P<0.05% false trigger at 2% i.i.d. loss)
+		// and >=400ms quiet time before decaying past medWin, so low-rate 2% loss links
+		// stay protected while clean/post-policer links still decay promptly.
 		pEst = min(pMed*0.20, c.baselinePhysLoss*0.5)
+		meanBurst = 1.0
 	} else {
 		pEst = max(pShort, pMed)
 	}
 	if pEst == 0 && !c.lastLossAt.IsZero() && now.Sub(c.lastLossAt) < 1500*time.Millisecond {
 		pEst = c.baselinePhysLoss * 0.5
 	}
-	return pEst, clampFloat(c.ewmaBurst, 1.0, 12.0)
+	return pEst, meanBurst
 }
 
 // Redundancy computes the target sliding-window redundancy ratio r, target window size W,

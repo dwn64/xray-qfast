@@ -8,6 +8,7 @@ import (
 	"github.com/xtls/xray-core/internal/quicpsk/internal/ackhandler"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/fec"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/monotime"
+	"github.com/xtls/xray-core/internal/quicpsk/internal/protocol"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/wire"
 )
 
@@ -28,55 +29,61 @@ type QFastFECConfig struct {
 
 // QFastFECStats exposes thread-safe live telemetry from the native In-QUIC FEC engine.
 type QFastFECStats struct {
-	TxSources            uint64
-	TxRepairs            uint64
-	RxRecovered          uint64
-	RxDupDropped         uint64
-	StreamRedundancyBps  uint16
-	DgramRedundancyBps   uint16
-	PhysLossBps          uint16
-	BurstLenX100         uint16
-	PeerOWDDeltaMs       uint32
-	LocalOWDDeltaMs      uint32
+	TxSources           uint64
+	TxRepairs           uint64
+	RxRecovered         uint64
+	RxDupDropped        uint64
+	StreamRedundancyBps uint16
+	DgramRedundancyBps  uint16
+	PhysLossBps         uint16
+	BurstLenX100        uint16
+	PeerOWDDeltaMs      uint32
+	LocalOWDDeltaMs     uint32
 }
 
 const (
-	owdFastSpacing    = 25 * time.Millisecond
-	owdSlowSpacing    = 100 * time.Millisecond
-	fbMinSpacing      = 25 * time.Millisecond
-	safeRateMinSpace  = 250 * time.Millisecond
-	tailDelayStream   = 6 * time.Millisecond
-	tailDelayDgram    = 8 * time.Millisecond
+	owdFastSpacing   = 25 * time.Millisecond
+	owdSlowSpacing   = 50 * time.Millisecond
+	fbMinSpacing     = 25 * time.Millisecond
+	safeRateMinSpace = 250 * time.Millisecond
+	tailDelayStream  = 6 * time.Millisecond
+	tailDelayDgram   = 8 * time.Millisecond
 )
 
 // qfastFECEngine lives inside a QFAST V2 Conn and coordinates dual-track sliding-window
 // GF(2^8) encoding/decoding, OWD measurement, and exact FEC-aware loss detection.
 // All hot-path methods execute on Conn.run(); cfgMu synchronizes external config changes.
 type qfastFECEngine struct {
-	cfgMu sync.Mutex
-	ctrl  *fec.Controller
+	cfgMu   sync.Mutex
+	enabled atomic.Bool
+	ctrl    *fec.Controller
 
 	txEnc [fec.NumTracks]*fec.TrackEncoder
 	rxDec [fec.NumTracks]*fec.TrackDecoder
 	owd   fec.OWDTracker
 
-	pendingRepairs  [fec.NumTracks]int
-	txRepairBuf     [fec.MaxSymbolSize]byte
+	pendingRepairs [fec.NumTracks]int
+	txRepairBuf    [fec.MaxSymbolSize]byte
+	cachedProtect  [fec.NumTracks]struct {
+		valid bool
+		r     float64
+		cold  bool
+	}
 	lastOWDSentAt      monotime.Time
 	lastFBSentAt       monotime.Time
 	lastSafeRateSentAt monotime.Time
 	fbOWDDirty         bool
 	fbRecDirty         bool
-	txSources       atomic.Uint64
-	txRepairs       atomic.Uint64
-	rxRecovered     atomic.Uint64
-	rxDupDropped    atomic.Uint64
-	streamRedBps    atomic.Uint32
-	dgramRedBps     atomic.Uint32
-	physLossBps     atomic.Uint32
-	burstX100       atomic.Uint32
-	peerOWDMs       atomic.Uint32
-	localOWDMs      atomic.Uint32
+	txSources          atomic.Uint64
+	txRepairs          atomic.Uint64
+	rxRecovered        atomic.Uint64
+	rxDupDropped       atomic.Uint64
+	streamRedBps       atomic.Uint32
+	dgramRedBps        atomic.Uint32
+	physLossBps        atomic.Uint32
+	burstX100          atomic.Uint32
+	peerOWDMs          atomic.Uint32
+	localOWDMs         atomic.Uint32
 
 	inCongTailDropFn atomic.Pointer[func() bool]
 	inFastProbeFn    atomic.Pointer[func() bool]
@@ -99,6 +106,7 @@ func newQFastFECEngine(cfg QFastFECConfig) *qfastFECEngine {
 		e.txEnc[t] = fec.NewTrackEncoder(uint8(t))
 		e.rxDec[t] = fec.NewTrackDecoder(uint8(t))
 	}
+	e.enabled.Store(cfg.Enabled)
 	e.peerOWDMs.Store(fec.OWDUnavailable)
 	e.localOWDMs.Store(fec.OWDUnavailable)
 	return e
@@ -111,6 +119,7 @@ func (e *qfastFECEngine) Configure(cfg QFastFECConfig) {
 		Priority:       cfg.Priority,
 		MaxOverheadPct: cfg.MaxOverheadPct,
 	})
+	e.enabled.Store(cfg.Enabled)
 	e.cfgMu.Unlock()
 }
 
@@ -150,10 +159,7 @@ func (e *qfastFECEngine) SetSafeRateHooks(getSafeRate func() uint64, onPeerSafeR
 }
 
 func (e *qfastFECEngine) Enabled() bool {
-	e.cfgMu.Lock()
-	en := e.ctrl.Enabled()
-	e.cfgMu.Unlock()
-	return en
+	return e.enabled.Load()
 }
 
 func (e *qfastFECEngine) Stats() QFastFECStats {
@@ -215,7 +221,7 @@ func (e *qfastFECEngine) ShouldProtectSource(track uint8, now time.Time) (protec
 	}
 	enc := e.txEnc[track]
 	e.cfgMu.Lock()
-	r, _, _, _ := e.ctrl.Redundancy(track, now, enc.ActiveWindowLenAsSinceIdle())
+	r, _, _, cold := e.ctrl.Redundancy(track, now, enc.SinceIdleSources(now))
 	e.cfgMu.Unlock()
 	if track == fec.TrackStream {
 		e.streamRedBps.Store(uint32(r * 10000))
@@ -223,16 +229,37 @@ func (e *qfastFECEngine) ShouldProtectSource(track uint8, now time.Time) (protec
 		e.dgramRedBps.Store(uint32(r * 10000))
 	}
 	if r <= 0 {
+		e.cachedProtect[track].valid = false
 		return false, 0
 	}
+	e.cachedProtect[track].valid = true
+	e.cachedProtect[track].r = r
+	e.cachedProtect[track].cold = cold
 	return true, enc.NextSymID()
+}
+
+func (e *qfastFECEngine) TouchTraffic(track uint8, now time.Time) {
+	if int(track) < fec.NumTracks {
+		e.txEnc[track].TouchTraffic(now)
+		if e.enabled.Load() {
+			e.txSources.Add(1)
+		}
+	}
 }
 
 func (e *qfastFECEngine) OnSourcePacked(track uint8, pn uint64, protectedPayload []byte, now time.Time) uint64 {
 	enc := e.txEnc[track]
-	e.cfgMu.Lock()
-	r, _, _, cold := e.ctrl.Redundancy(track, now, enc.ActiveWindowLenAsSinceIdle())
-	e.cfgMu.Unlock()
+	var r float64
+	var cold bool
+	if int(track) < fec.NumTracks && e.cachedProtect[track].valid {
+		r = e.cachedProtect[track].r
+		cold = e.cachedProtect[track].cold
+		e.cachedProtect[track].valid = false
+	} else {
+		e.cfgMu.Lock()
+		r, _, _, cold = e.ctrl.Redundancy(track, now, enc.SinceIdleSources(now))
+		e.cfgMu.Unlock()
+	}
 	symID, due := enc.AddSource(pn, protectedPayload, now, r, cold)
 	e.txSources.Add(1)
 	if due > 0 {
@@ -257,7 +284,7 @@ func (e *qfastFECEngine) PopPendingRepairTrack(tr uint8, now time.Time, maxPaylo
 		return nil, false
 	}
 	e.cfgMu.Lock()
-	_, W, _, _ := e.ctrl.Redundancy(tr, now, enc.ActiveWindowLenAsSinceIdle())
+	_, W, _, _ := e.ctrl.Redundancy(tr, now, enc.SinceIdleSources(now))
 	e.cfgMu.Unlock()
 	rp, ok := enc.BuildRepairStrict(e.txRepairBuf[:], now, W, maxPayload, strictFit)
 	if !ok {
@@ -302,7 +329,7 @@ func (e *qfastFECEngine) OnQueueDrained(now time.Time) {
 	for _, tr := range [2]uint8{fec.TrackDatagram, fec.TrackStream} {
 		enc := e.txEnc[tr]
 		e.cfgMu.Lock()
-		r, _, tailCnt, _ := e.ctrl.Redundancy(tr, now, enc.ActiveWindowLenAsSinceIdle())
+		r, _, tailCnt, _ := e.ctrl.Redundancy(tr, now, enc.SinceIdleSources(now))
 		e.cfgMu.Unlock()
 		if r > 0 && tailCnt > 0 {
 			delay := tailDelayStream
@@ -345,19 +372,23 @@ func (e *qfastFECEngine) CheckTailRepairs(now time.Time) bool {
 	return any
 }
 
-func (e *qfastFECEngine) MaybeBuildOWDTS(now monotime.Time) *wire.OWDTSFrame {
+func (e *qfastFECEngine) NeedsOWDTS(now monotime.Time) bool {
 	spacing := owdSlowSpacing
 	if fn := e.inFastProbeFn.Load(); fn != nil && *fn != nil && (*fn)() {
 		spacing = owdFastSpacing
 	}
-	if !e.lastOWDSentAt.IsZero() && now.Sub(e.lastOWDSentAt) < spacing {
+	return e.lastOWDSentAt.IsZero() || now.Sub(e.lastOWDSentAt) >= spacing
+}
+
+func (e *qfastFECEngine) MaybeBuildOWDTS(now monotime.Time) *wire.OWDTSFrame {
+	if !e.NeedsOWDTS(now) {
 		return nil
 	}
 	e.lastOWDSentAt = now
 	return &wire.OWDTSFrame{SendMonoUs: fec.MonoMicros(now.ToTime())}
 }
 
-func (e *qfastFECEngine) MaybeBuildFeedback(now monotime.Time) *wire.QFastFeedbackFrame {
+func (e *qfastFECEngine) buildFeedbackDraft(now monotime.Time) (wire.QFastFeedbackFrame, bool) {
 	var safeRate uint64
 	if fn := e.getSafeRateFn.Load(); fn != nil && *fn != nil {
 		if e.lastSafeRateSentAt.IsZero() || now.Sub(e.lastSafeRateSentAt) >= safeRateMinSpace {
@@ -365,19 +396,19 @@ func (e *qfastFECEngine) MaybeBuildFeedback(now monotime.Time) *wire.QFastFeedba
 		}
 	}
 	if !e.fbRecDirty && safeRate == 0 && (!e.fbOWDDirty || (!e.lastFBSentAt.IsZero() && now.Sub(e.lastFBSentAt) < fbMinSpacing)) {
-		return nil
+		return wire.QFastFeedbackFrame{}, false
 	}
 	var fb wire.QFastFeedbackFrame
 	if owd := e.owd.Current(now.ToTime()); owd != fec.OWDUnavailable {
 		fb.HasOWD = true
 		fb.OWDDeltaMs = owd
 	}
-	if base, mask, ok := e.rxDec[fec.TrackStream].DrainRecovered(); ok {
+	if base, mask, ok := e.rxDec[fec.TrackStream].PeekRecovered(); ok {
 		fb.StreamRecValid = true
 		fb.StreamRecBase = base
 		fb.StreamRecMask = mask
 	}
-	if base, mask, ok := e.rxDec[fec.TrackDatagram].DrainRecovered(); ok {
+	if base, mask, ok := e.rxDec[fec.TrackDatagram].PeekRecovered(); ok {
 		fb.DgramRecValid = true
 		fb.DgramRecBase = base
 		fb.DgramRecMask = mask
@@ -385,6 +416,33 @@ func (e *qfastFECEngine) MaybeBuildFeedback(now monotime.Time) *wire.QFastFeedba
 	if safeRate > 0 {
 		fb.HasSafeRate = true
 		fb.SafeRateBps = safeRate
+	}
+	if !fb.HasOWD && !fb.StreamRecValid && !fb.DgramRecValid && !fb.HasSafeRate {
+		return wire.QFastFeedbackFrame{}, false
+	}
+	return fb, true
+}
+
+func (e *qfastFECEngine) PeekFeedbackLen(now monotime.Time, v protocol.Version) protocol.ByteCount {
+	fb, ok := e.buildFeedbackDraft(now)
+	if !ok {
+		return 0
+	}
+	return fb.Length(v)
+}
+
+func (e *qfastFECEngine) MaybeBuildFeedbackFit(now monotime.Time, maxLen protocol.ByteCount, v protocol.Version) *wire.QFastFeedbackFrame {
+	fb, ok := e.buildFeedbackDraft(now)
+	if !ok || fb.Length(v) > maxLen {
+		return nil
+	}
+	if fb.StreamRecValid {
+		e.rxDec[fec.TrackStream].DrainRecovered()
+	}
+	if fb.DgramRecValid {
+		e.rxDec[fec.TrackDatagram].DrainRecovered()
+	}
+	if fb.HasSafeRate {
 		e.lastSafeRateSentAt = now
 	}
 	// Preserve fbRecDirty while idempotent 3x recovery repeats remain so reverse-path loss
@@ -392,10 +450,11 @@ func (e *qfastFECEngine) MaybeBuildFeedback(now monotime.Time) *wire.QFastFeedba
 	e.fbRecDirty = e.rxDec[fec.TrackStream].HasPendingRecovered() || e.rxDec[fec.TrackDatagram].HasPendingRecovered()
 	e.fbOWDDirty = false
 	e.lastFBSentAt = now
-	if !fb.HasOWD && !fb.StreamRecValid && !fb.DgramRecValid && !fb.HasSafeRate {
-		return nil
-	}
 	return &fb
+}
+
+func (e *qfastFECEngine) MaybeBuildFeedback(now monotime.Time) *wire.QFastFeedbackFrame {
+	return e.MaybeBuildFeedbackFit(now, protocol.MaxByteCount, protocol.Version1)
 }
 
 // --- RX path helpers (called on Conn.run goroutine) ---

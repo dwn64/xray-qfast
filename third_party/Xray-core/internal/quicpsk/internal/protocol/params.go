@@ -46,7 +46,9 @@ const DefaultMaxIncomingUniStreams = 100
 const MaxServerUnprocessedPackets = 1024
 
 // MaxConnUnprocessedPackets is the max number of packets stored in each connection that are not yet processed.
-const MaxConnUnprocessedPackets = 256
+// 2048 absorbs ~24ms of 1 Gbps bursts during GC / scheduler pauses or full-duplex TX without
+// dropping already-received packets (the ring buffer starts at 8 slots so idle conns stay tiny).
+const MaxConnUnprocessedPackets = 2048
 
 // SkipPacketInitialPeriod is the initial period length used for packet number skipping to prevent an Optimistic ACK attack.
 // Every time a packet number is skipped, the period is doubled, up to SkipPacketMaxPeriod.

@@ -85,6 +85,30 @@ func TestParseQFastV2Link(t *testing.T) {
 		}
 	})
 
+	t.Run("strips brutalLossComp when cc != brutal and fec_max when fec == off", func(t *testing.T) {
+		for _, raw := range []string{
+			"qfastv2://p@example.com:443?loss_comp=1&fec=off&fec_max=30#AutoOff",
+			"qfastv2://p@example.com:443?cc=auto&loss_comp=true&fec=off&fec_max=40#AutoExplicitOff",
+			"qfastv2://p@example.com:443?cc=reno&loss_comp=1&fec=off&fec_max=25#RenoOff",
+		} {
+			res, err := ParseLink(raw)
+			if err != nil {
+				t.Fatalf("ParseLink(%q): %v", raw, err)
+			}
+			qs := res.Outbound["streamSettings"].(map[string]any)["qfastv2Settings"].(map[string]any)
+			if _, ok := qs["brutalLossComp"]; ok {
+				t.Fatalf("%q: brutalLossComp must be omitted when cc != brutal, got %#v", raw, qs)
+			}
+			fec := qs["fec"].(map[string]any)
+			if fec["mode"] != "off" {
+				t.Fatalf("%q: expected fec.mode=off, got %#v", raw, fec)
+			}
+			if _, ok := fec["maxOverhead"]; ok {
+				t.Fatalf("%q: fec.maxOverhead must be omitted when fec=off, got %#v", raw, fec)
+			}
+		}
+	})
+
 	t.Run("rejects invalid and legacy V1 parameters on qfastv2", func(t *testing.T) {
 		badLinks := []string{
 			"qfastv2://example.com:443#NoPSK",

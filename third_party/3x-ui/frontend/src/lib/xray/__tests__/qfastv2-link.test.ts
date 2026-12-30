@@ -90,6 +90,19 @@ describe('qfastv2 share URI and schema', () => {
     );
   });
 
+  it('omits loss_comp when congestion is not brutal', () => {
+    const uri = buildQFastV2URI({
+      psk: 'k4',
+      host: '198.51.100.10',
+      port: 443,
+      qfastv2Settings: {
+        congestion: 'auto',
+        brutalLossComp: true,
+      },
+    });
+    expect(uri).toBe('qfastv2://k4@198.51.100.10:443');
+  });
+
   it('generates per-client and single-PSK links from QFAST V2 inbounds with strict V1 isolation', () => {
     const v2SingleInbound = {
       protocol: 'qfastv2',

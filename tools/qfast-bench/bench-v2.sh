@@ -349,7 +349,7 @@ par = (tr * 100.0 / ts) if ts > 0 else 0.0
 sred = float(d.get("fec_stream_red_bps", 0)) / 100.0
 dred = float(d.get("fec_dgram_red_bps", 0)) / 100.0
 mtu = int(d.get("path_mtu", 0))
-st = str(d.get("cc_state", ""))
+st = str(d.get("cc_state", "")) or "-"
 bw = float(d.get("cc_max_bw_mbps", 0.0)) or float(d.get("cc_pacing_mbps", 0.0))
 print(f"{retx:.2f} {par:.1f} {sred:.1f} {dred:.1f} {mtu} {st} {bw:.0f}")
 PY
@@ -703,13 +703,18 @@ suite_mtu() {
   dur=$(pick "$OVR_DUR" 6); streams=$(pick "$OVR_STREAMS" 4)
   owd=$(python3 -c "print(f'{float($rtt)/2:.1f}')")
   lim=$(calc_limit_pkts "$rate" "$owd" "$buf")
-  echo; echo "=== SUITE: mtu (fixed rate=${rate}M, rtt=${rtt}ms | sweep matched static outer-IP MTU) ==="
+  echo; echo "=== SUITE: mtu (fixed rate=${rate}M, rtt=${rtt}ms | sweep DPLPMTUD maxMTU cap) ==="
   [[ "$DRY_RUN" -eq 0 ]] && setup_router_netns
   for item in $LIST_MTUS; do
-    local link_mtu="$item" cfg_mtu="$item" label="mtu=${item}"
+    local link_mtu cfg_mtu="$item" label="maxMTU=${item}"
     if [[ "$item" == "0" ]]; then
       link_mtu=1280
       label="default(1280)"
+    else
+      # Outer IPv4 (20B) + UDP (8B) = 28B; keep link MTU >= 1280 so RFC 9000 1200B QUIC packets traverse cleanly.
+      link_mtu=$(( item + 28 ))
+      (( link_mtu < 1280 )) && link_mtu=1280
+      (( link_mtu > 1500 )) && link_mtu=1500
     fi
     for mode in $MODES; do
       if [[ "$DRY_RUN" -eq 1 ]]; then

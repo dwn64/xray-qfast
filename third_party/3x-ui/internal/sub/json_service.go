@@ -1303,15 +1303,40 @@ func (s *SubJsonService) genQFastV2(subReq *SubService, inbound *model.Inbound, 
 	if psk == "" {
 		return nil
 	}
+	cc := qfastNorm(qfastStr(qs, "congestion"))
 	clientQS := map[string]any{}
 	for k, v := range qs {
 		switch k {
 		case "psk", "strictAntiAmplification", "maxIncomingStreams":
 			continue
 		case "maxMTU":
-			if f, ok := v.(float64); ok && f == 0 {
+			if qfastInt(qs, "maxMTU") == 0 {
 				continue
 			}
+		case "brutalLossComp":
+			if b, ok := v.(bool); !ok || !b || cc != "brutal" {
+				continue
+			}
+		case "fec":
+			fecMap, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			fecOut := map[string]any{}
+			fecMode := qfastNorm(qfastStr(fecMap, "mode"))
+			for fk, fv := range fecMap {
+				if fk == "mode" && fecMode == "" {
+					continue
+				}
+				if fk == "maxOverhead" && (fecMode == "off" || qfastInt(fecMap, "maxOverhead") <= 0) {
+					continue
+				}
+				fecOut[fk] = fv
+			}
+			if len(fecOut) > 0 {
+				clientQS["fec"] = fecOut
+			}
+			continue
 		}
 		clientQS[k] = v
 	}

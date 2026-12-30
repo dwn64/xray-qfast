@@ -370,6 +370,7 @@ func newPSKConnWithLogger(
 		sp.DisablePacketNumberSkipping()
 	}
 	s.receivedPacketHandler.EnableAdaptiveAck()
+	s.curPathMTU.Store(uint32(s.config.InitialPacketSize))
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
 	peerParams := staticPSKPeerParams(cid, conf, resetToken)
 	cs := handshake.NewPSKCryptoSetupForVersion(

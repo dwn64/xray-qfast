@@ -16,8 +16,11 @@ const (
 	RxSymbolRingSize   = 128  // power of 2; must be <= 128 for disjoint Extended-Cauchy x_i
 	MaxActiveEquations = 32
 	MaxEqSpan          = 64
-	TxMetaRingSize     = 2048 // power of 2; tracks in-flight symbols up to ~200Mbps*160ms BDP
-	MaxTrackedRepairs  = 512  // tracks in-flight repairs across full high-BDP window
+	initTxMetaRingSize = 512   // initial per-track metadata ring (20 KB); grows dynamically on high BDP
+	TxMetaRingSize     = 16384 // max power-of-2; tracks in-flight symbols up to ~2 Gbps * 100ms BDP
+	initTrackedRepairs = 256   // initial repair ring (12 KB); grows dynamically on high BDP
+	MaxTrackedRepairs  = 4096  // max in-flight repairs (~1 Gbps @ 120ms RTT * 40% FEC)
+	ringShrinkInterval = 10 * time.Second
 )
 
 // RepairPacket is a generated sliding-window GF(2^8) repair symbol.
@@ -37,13 +40,13 @@ type RecoveredSymbol struct {
 }
 
 type txSymSlot struct {
-	valid      bool
-	confirmed  bool
-	symID      uint64
-	pn         uint64
-	sentAt     time.Time
-	dataLen    int
-	data       [MaxSymbolSize]byte
+	valid     bool
+	confirmed bool
+	symID     uint64
+	pn        uint64
+	sentAt    time.Time
+	dataLen   int
+	data      [MaxSymbolSize]byte
 }
 
 // txSymMeta tracks lightweight per-symbol in-flight state across full high-BDP flights
@@ -70,29 +73,162 @@ type txRepairRecord struct {
 // (TrackStream or TrackDatagram) and tracks emitted repair coverage for exact FEC-aware
 // loss detection in the QUIC sent-packet handler.
 type TrackEncoder struct {
-	track      uint8
-	nextSymID  uint64
-	winStart   uint64 // oldest unconfirmed symbol ID in the active encoding window
-	nextSeed   uint16
-	slots      [MaxWindowSize]txSymSlot
-	meta       [TxMetaRingSize]txSymMeta
-	repairs    [MaxTrackedRepairs]txRepairRecord
-	repairHead int
+	track        uint8
+	nextSymID    uint64
+	winStart     uint64 // oldest unconfirmed symbol ID in the active encoding window
+	nextSeed     uint16
+	slots        [MaxWindowSize]txSymSlot
+	meta         []txSymMeta
+	metaMask     uint64
+	metaHighAt   time.Time
+	repairs      []txRepairRecord
+	repairHead   int
+	repairHighAt time.Time
 
-	credit              float64
-	unrepairedCount     int
-	lastSourceSentAt    time.Time
-	lastRepairSentAt    time.Time
-	totalSourcesSent    uint64
-	sinceIdleSources    uint64
-	lastActiveAt        time.Time
-	tailPending         bool
-	tailDueAt           time.Time
-	tailRemaining       int
+	credit           float64
+	unrepairedCount  int
+	lastSourceSentAt time.Time
+	lastRepairSentAt time.Time
+	totalSourcesSent uint64
+	sinceIdleSources uint64
+	lastActiveAt     time.Time
+	tailPending      bool
+	tailDueAt        time.Time
+	tailRemaining    int
 }
 
 func NewTrackEncoder(track uint8) *TrackEncoder {
-	return &TrackEncoder{track: track}
+	return &TrackEncoder{
+		track:    track,
+		meta:     make([]txSymMeta, initTxMetaRingSize),
+		metaMask: initTxMetaRingSize - 1,
+		repairs:  make([]txRepairRecord, initTrackedRepairs),
+	}
+}
+
+func (e *TrackEncoder) ensureMetaInit() {
+	if len(e.meta) == 0 {
+		e.meta = make([]txSymMeta, initTxMetaRingSize)
+		e.metaMask = initTxMetaRingSize - 1
+	}
+}
+
+func (e *TrackEncoder) growMetaIfNeeded(symID uint64, now time.Time) {
+	e.ensureMetaInit()
+	old := &e.meta[symID&e.metaMask]
+	if !old.valid || old.confirmed || old.symID == symID || len(e.meta) >= TxMetaRingSize {
+		return
+	}
+	if now.Sub(old.sentAt) >= 2*time.Second {
+		return
+	}
+	newSize := len(e.meta) * 2
+	if newSize > TxMetaRingSize {
+		newSize = TxMetaRingSize
+	}
+	newMask := uint64(newSize - 1)
+	next := make([]txSymMeta, newSize)
+	for i := range e.meta {
+		m := e.meta[i]
+		if m.valid {
+			next[m.symID&newMask] = m
+		}
+	}
+	e.meta = next
+	e.metaMask = newMask
+	e.metaHighAt = now
+}
+
+func (e *TrackEncoder) maybeShrinkMeta(now time.Time) {
+	if len(e.meta) <= initTxMetaRingSize {
+		return
+	}
+	if e.metaHighAt.IsZero() {
+		e.metaHighAt = now
+		return
+	}
+	if now.Sub(e.metaHighAt) < ringShrinkInterval {
+		return
+	}
+	e.metaHighAt = now
+	live := 0
+	for i := range e.meta {
+		m := &e.meta[i]
+		if m.valid && !m.confirmed && now.Sub(m.sentAt) < 2*time.Second {
+			live++
+		}
+	}
+	if live > len(e.meta)/4 {
+		return
+	}
+	newSize := initTxMetaRingSize
+	for newSize < len(e.meta) && newSize < live*4 {
+		newSize *= 2
+	}
+	for newSize < len(e.meta) {
+		newMask := uint64(newSize - 1)
+		next := make([]txSymMeta, newSize)
+		collision := false
+		for i := range e.meta {
+			m := e.meta[i]
+			if !m.valid || m.confirmed || now.Sub(m.sentAt) >= 2*time.Second {
+				continue
+			}
+			idx := m.symID & newMask
+			if next[idx].valid {
+				collision = true
+				break
+			}
+			next[idx] = m
+		}
+		if !collision {
+			e.meta = next
+			e.metaMask = newMask
+			return
+		}
+		newSize *= 2
+	}
+}
+
+func (e *TrackEncoder) maybeShrinkRepairs(now time.Time) {
+	n := len(e.repairs)
+	if n <= initTrackedRepairs {
+		return
+	}
+	if e.repairHighAt.IsZero() {
+		e.repairHighAt = now
+		return
+	}
+	if now.Sub(e.repairHighAt) < ringShrinkInterval {
+		return
+	}
+	e.repairHighAt = now
+	keepCnt := 0
+	for step := 1; step <= n; step++ {
+		idx := (e.repairHead - step + n) % n
+		r := &e.repairs[idx]
+		if !r.valid || now.Sub(r.sentAt) >= 2*time.Second {
+			break
+		}
+		keepCnt++
+	}
+	if keepCnt > n/4 {
+		return
+	}
+	newLen := initTrackedRepairs
+	for newLen < n && newLen < keepCnt*4 {
+		newLen *= 2
+	}
+	if newLen >= n {
+		return
+	}
+	next := make([]txRepairRecord, newLen)
+	for i := range keepCnt {
+		idx := (e.repairHead - keepCnt + i + n) % n
+		next[i] = e.repairs[idx]
+	}
+	e.repairs = next
+	e.repairHead = keepCnt % newLen
 }
 
 // NextSymID returns the next symbol ID to be assigned to a source packet on this track.
@@ -108,6 +244,26 @@ func (e *TrackEncoder) ActiveWindowLen() int {
 
 // ActiveWindowLenAsSinceIdle exposes the number of source packets sent since the last >=2s idle gap.
 func (e *TrackEncoder) ActiveWindowLenAsSinceIdle() uint64 { return e.sinceIdleSources }
+
+// SinceIdleSources returns sources sent since the last >=2s idle gap at timestamp now.
+func (e *TrackEncoder) SinceIdleSources(now time.Time) uint64 {
+	if !e.lastActiveAt.IsZero() && now.Sub(e.lastActiveAt) >= 2*time.Second {
+		return 0
+	}
+	return e.sinceIdleSources
+}
+
+// TouchTraffic updates the track's activity timestamp when an unprotected packet is sent so
+// continuous clean traffic does not falsely re-trigger cold-start escort while real >=2s idle gaps do.
+func (e *TrackEncoder) TouchTraffic(now time.Time) {
+	if !e.lastActiveAt.IsZero() && now.Sub(e.lastActiveAt) >= 2*time.Second {
+		e.sinceIdleSources = 0
+		e.credit = 0
+	}
+	e.lastActiveAt = now
+	e.maybeShrinkMeta(now)
+	e.maybeShrinkRepairs(now)
+}
 
 // AddSource records a transmitted source packet into the sliding window and updates
 // the fractional repair credit accumulator. Returns the assigned symID and whether
@@ -143,7 +299,9 @@ func (e *TrackEncoder) AddSource(
 	copy(slot.data[2:2+copyLen], payload[:copyLen])
 	slot.dataLen = 2 + copyLen
 
-	e.meta[symID&(TxMetaRingSize-1)] = txSymMeta{
+	e.maybeShrinkMeta(now)
+	e.growMetaIfNeeded(symID, now)
+	e.meta[symID&e.metaMask] = txSymMeta{
 		valid:  true,
 		symID:  symID,
 		pn:     pn,
@@ -214,9 +372,11 @@ func (e *TrackEncoder) MarkConfirmed(symID uint64) {
 	if symID >= e.nextSymID {
 		return
 	}
-	m := &e.meta[symID&(TxMetaRingSize-1)]
-	if m.valid && m.symID == symID {
-		m.confirmed = true
+	if len(e.meta) > 0 {
+		m := &e.meta[symID&e.metaMask]
+		if m.valid && m.symID == symID {
+			m.confirmed = true
+		}
 	}
 	if symID < e.winStart {
 		return
@@ -326,22 +486,46 @@ func (e *TrackEncoder) BuildRepairStrict(
 // RecordRepairSent associates a transmitted repair packet with its QUIC PN for
 // FEC-aware loss detection.
 func (e *TrackEncoder) RecordRepairSent(pn, firstSym uint64, count uint8, now time.Time) {
-	rec := &e.repairs[e.repairHead]
-	*rec = txRepairRecord{
+	e.maybeShrinkRepairs(now)
+	if len(e.repairs) == 0 {
+		e.repairs = make([]txRepairRecord, initTrackedRepairs)
+		e.repairHead = 0
+	} else if old := &e.repairs[e.repairHead]; old.valid && !old.acked && !old.lost && now.Sub(old.sentAt) < 2*time.Second && len(e.repairs) < MaxTrackedRepairs {
+		// Grow chronologically so reverse-order scans retain monotonic PN & timestamp order.
+		oldLen := len(e.repairs)
+		newLen := min(oldLen*2, MaxTrackedRepairs)
+		next := make([]txRepairRecord, newLen)
+		n := copy(next, e.repairs[e.repairHead:])
+		copy(next[n:], e.repairs[:e.repairHead])
+		e.repairs = next
+		e.repairHead = oldLen
+		e.repairHighAt = now
+	}
+	e.repairs[e.repairHead] = txRepairRecord{
 		valid:    true,
 		pn:       pn,
 		firstSym: firstSym,
 		count:    count,
 		sentAt:   now,
 	}
-	e.repairHead = (e.repairHead + 1) % MaxTrackedRepairs
+	e.repairHead = (e.repairHead + 1) % len(e.repairs)
 }
 
 // MarkRepairOutcome records whether a previously sent repair packet was wire-ACKed or lost.
 func (e *TrackEncoder) MarkRepairOutcome(pn uint64, acked bool) {
-	for i := range e.repairs {
-		r := &e.repairs[i]
-		if r.valid && r.pn == pn {
+	n := len(e.repairs)
+	if n == 0 {
+		return
+	}
+	// Repairs are appended in strictly increasing QUIC packet number order; scan backwards
+	// from the most recent entry so steady-state lookups finish in O(in-flight repairs).
+	for step := 1; step <= n; step++ {
+		idx := (e.repairHead - step + n) % n
+		r := &e.repairs[idx]
+		if !r.valid || r.pn < pn {
+			return
+		}
+		if r.pn == pn {
 			if acked {
 				r.acked = true
 			} else {
@@ -355,47 +539,76 @@ func (e *TrackEncoder) MarkRepairOutcome(pn uint64, acked bool) {
 // CanStillRecover answers QUIC's sentPacketHandler whether a missing source symbol
 // still has enough non-lost covering repair packets in flight (or an armed tail repair)
 // to recover without triggering a spurious retransmission.
-// missingInSpan is the caller's count of unconfirmed/suspect symbols in the covering span (>= 1).
 func (e *TrackEncoder) CanStillRecover(
 	symID uint64, now time.Time, maxWait time.Duration, isMissingFn func(pn uint64) bool,
 ) (hold bool, deadline time.Time) {
-	if symID >= e.nextSymID {
+	if symID >= e.nextSymID || len(e.meta) == 0 {
 		return false, time.Time{}
 	}
-	meta := &e.meta[symID&(TxMetaRingSize-1)]
+	meta := &e.meta[symID&e.metaMask]
 	if !meta.valid || meta.symID != symID || meta.confirmed {
 		return false, time.Time{}
 	}
 
-	usableRepairs := 0
-	var unionStart, unionEnd uint64
+	// Collect only active non-lost repairs near symID ([bandLo, bandHi)) within maxWait.
+	// Use decoder's MaxEqSpan as radius and prioritize direct repairs covering symID so high
+	// redundancy never crowds out direct coverage in activeIdx.
+	const (
+		maxActiveRepairs = 256
+		symBandRadius    = MaxEqSpan
+	)
+	var bandLo uint64
+	if symID > symBandRadius {
+		bandLo = symID - symBandRadius
+	}
+	bandHi := symID + symBandRadius
+
+	var activeIdx [maxActiveRepairs]int
+	activeCnt := 0
+	hasDirect := false
 	var latestRepairAt time.Time
-	for i := range e.repairs {
-		r := &e.repairs[i]
-		if !r.valid || r.lost {
-			continue
+	nRep := len(e.repairs)
+	for step := 1; step <= nRep; step++ {
+		idx := (e.repairHead - step + nRep) % nRep
+		r := &e.repairs[idx]
+		if !r.valid || now.Sub(r.sentAt) > maxWait {
+			break
 		}
 		rEnd := r.firstSym + uint64(r.count)
-		if symID < r.firstSym || symID >= rEnd {
+		if r.firstSym+2*uint64(MaxWindowSize) <= bandLo {
+			// Earlier repairs cannot reach bandLo even if an oversized symbol was skipped.
+			break
+		}
+		if r.lost || (!r.acked && isMissingFn != nil && isMissingFn(r.pn)) || r.firstSym >= bandHi || rEnd <= bandLo {
 			continue
 		}
-		if now.Sub(r.sentAt) > maxWait {
-			continue
-		}
-		usableRepairs++
-		if usableRepairs == 1 || r.firstSym < unionStart {
-			unionStart = r.firstSym
-		}
-		if rEnd > unionEnd {
-			unionEnd = rEnd
-		}
-		if r.sentAt.After(latestRepairAt) {
-			latestRepairAt = r.sentAt
+		isDirect := symID >= r.firstSym && symID < rEnd
+		if isDirect {
+			hasDirect = true
+			if r.sentAt.After(latestRepairAt) {
+				latestRepairAt = r.sentAt
+			}
+			if activeCnt < maxActiveRepairs {
+				activeIdx[activeCnt] = idx
+				activeCnt++
+			} else {
+				// Replace a non-direct slot so direct repairs covering symID are never dropped.
+				for k := range activeCnt {
+					ar := &e.repairs[activeIdx[k]]
+					if symID < ar.firstSym || symID >= ar.firstSym+uint64(ar.count) {
+						activeIdx[k] = idx
+						break
+					}
+				}
+			}
+		} else if activeCnt < maxActiveRepairs {
+			activeIdx[activeCnt] = idx
+			activeCnt++
 		}
 	}
 
 	// Account for an imminent tail repair or nearly-full credit accumulator.
-	if usableRepairs == 0 {
+	if !hasDirect {
 		if symID >= e.winStart {
 			if due, ok := e.TailDue(); ok && now.Before(due.Add(maxWait)) {
 				return true, due.Add(maxWait)
@@ -407,41 +620,74 @@ func (e *TrackEncoder) CanStillRecover(
 		return false, time.Time{}
 	}
 
-	// Count ALL non-lost repairs overlapping [unionStart, unionEnd) vs missing symbols in
-	// [unionStart, unionEnd) so overlapping sliding-window repairs are evaluated accurately.
-	totalRepairsInSpan := 0
-	for i := range e.repairs {
-		r := &e.repairs[i]
-		if !r.valid || r.lost {
-			continue
+	// Connected-component evaluation over (missing symbols, active non-lost repairs):
+	// only repairs linked through shared suspect-missing symbols contribute to solving symID.
+	const maxCompMissing = 64
+	var missing [maxCompMissing]uint64
+	missing[0] = symID
+	missingCnt := 1
+	var usedRepair [maxActiveRepairs]bool
+	compRepairs := 0
+
+	addMissing := func(sid uint64) bool {
+		for k := range missingCnt {
+			if missing[k] == sid {
+				return true
+			}
 		}
-		if now.Sub(r.sentAt) > maxWait {
-			continue
+		if missingCnt >= maxCompMissing {
+			return false
 		}
-		rEnd := r.firstSym + uint64(r.count)
-		if r.firstSym < unionEnd && rEnd > unionStart {
-			totalRepairsInSpan++
+		missing[missingCnt] = sid
+		missingCnt++
+		return true
+	}
+
+	for {
+		expanded := false
+		for i := range activeCnt {
+			if usedRepair[i] {
+				continue
+			}
+			r := &e.repairs[activeIdx[i]]
+			rEnd := r.firstSym + uint64(r.count)
+			touches := false
+			for k := range missingCnt {
+				if missing[k] >= r.firstSym && missing[k] < rEnd {
+					touches = true
+					break
+				}
+			}
+			if !touches {
+				continue
+			}
+			usedRepair[i] = true
+			compRepairs++
+			expanded = true
+			if r.sentAt.After(latestRepairAt) {
+				latestRepairAt = r.sentAt
+			}
+			for sid := r.firstSym; sid < rEnd; sid++ {
+				if sid >= e.nextSymID {
+					break
+				}
+				m := &e.meta[sid&e.metaMask]
+				if !m.valid || m.symID != sid || m.confirmed {
+					continue
+				}
+				if sid == symID || (isMissingFn != nil && isMissingFn(m.pn)) {
+					if !addMissing(sid) {
+						return false, time.Time{}
+					}
+				}
+			}
+		}
+		if !expanded {
+			break
 		}
 	}
 
-	// Count how many symbols in the covering union span are currently unconfirmed and suspect-missing.
-	missingInSpan := 0
-	for sid := unionStart; sid < unionEnd; sid++ {
-		if sid >= e.nextSymID {
-			continue
-		}
-		m := &e.meta[sid&(TxMetaRingSize-1)]
-		if !m.valid || m.symID != sid || m.confirmed {
-			continue
-		}
-		if sid == symID || (isMissingFn != nil && isMissingFn(m.pn)) {
-			missingInSpan++
-		}
-	}
-	if missingInSpan <= 0 {
-		missingInSpan = 1
-	}
-	if totalRepairsInSpan < missingInSpan {
+	if compRepairs < missingCnt {
 		return false, time.Time{}
 	}
 	dl := latestRepairAt.Add(maxWait)
@@ -612,6 +858,14 @@ func (d *TrackDecoder) HasPendingRecovered() bool {
 	return d.recRepeatLeft > 0 && d.recMask != 0
 }
 
+// PeekRecovered inspects pending FEC-recovered symbol IDs without consuming repeat count.
+func (d *TrackDecoder) PeekRecovered() (baseSym uint64, mask uint64, ok bool) {
+	if d.recRepeatLeft <= 0 || d.recMask == 0 {
+		return 0, 0, false
+	}
+	return d.recBase, d.recMask, true
+}
+
 // DrainRecovered returns pending FEC-recovered symbol IDs as (baseSym, bitmask).
 // Repeats up to 3 times across outgoing ACKs so reverse-path packet loss does not cause
 // spurious sender retransmissions; sender OnFECRecovered is idempotent.
@@ -634,17 +888,27 @@ func (d *TrackDecoder) OnSourceReceived(symID uint64, payload []byte) (isDuplica
 		return true, nil
 	}
 	if d.hasSym && d.highestSym >= RxSymbolRingSize && symID <= d.highestSym-RxSymbolRingSize {
-		return true, nil
+		// Too old for the 128-slot FEC ring (e.g. >128-pkt 5G/high-rate reordering): do NOT
+		// overwrite newer ring slots, and NEVER report isDuplicate=true or QUIC would drop an
+		// undelivered STREAM frame while ACKing its packet and permanently deadlock the stream!
+		return false, nil
 	}
-	var framed [MaxSymbolSize]byte
+	if !d.hasSym || symID > d.highestSym {
+		d.highestSym = symID
+		d.hasSym = true
+	}
+	s := &d.ring[symID&(RxSymbolRingSize-1)]
+	s.valid = true
+	s.recovered = false
+	s.symID = symID
 	n := min(len(payload), MaxSymbolSize-2)
-	binary.BigEndian.PutUint16(framed[:2], uint16(n))
-	copy(framed[2:2+n], payload[:n])
-	s := d.storeKnown(symID, framed[:2+n], false)
-	d.pruneOldEquations()
+	binary.BigEndian.PutUint16(s.data[:2], uint16(n))
+	copy(s.data[2:2+n], payload[:n])
+	s.dataLen = 2 + n
 	if d.activeEqCnt == 0 {
 		return false, nil
 	}
+	d.pruneOldEquations()
 	recovered = d.substituteKnown(symID, s.data[:s.dataLen], nil)
 	return false, recovered
 }
@@ -659,6 +923,19 @@ func (d *TrackDecoder) OnRepairReceived(
 	}
 	lastSym := firstSym + uint64(count) - 1
 	if d.hasSym && d.highestSym >= RxSymbolRingSize && lastSym <= d.highestSym-RxSymbolRingSize {
+		return nil
+	}
+
+	// Fast path: skip 1.6KB decodeEq zeroing and O(count*MTU) GF(2^8) work when all covered
+	// source symbols are already known (the majority of repairs on clean/low-loss paths).
+	hasUnknown := false
+	for i := range int(count) {
+		if _, ok := d.getKnown(firstSym + uint64(i)); !ok {
+			hasUnknown = true
+			break
+		}
+	}
+	if !hasUnknown {
 		return nil
 	}
 

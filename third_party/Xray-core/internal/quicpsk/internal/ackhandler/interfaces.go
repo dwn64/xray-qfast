@@ -53,8 +53,10 @@ type SentPacketHandler interface {
 	MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount)
 
 	SetCongestionControl(congestion.CongestionControl)
+	ResetDefaultCongestionControl()
+	PolicerPacingRate() uint64
 	SetReorderThreshold(packetThreshold int64, lossDelayOffset time.Duration)
 	SetFECHooks(FECHooks)
-	TagPacketFEC(pn protocol.PacketNumber, meta FECPacketMeta)
+	TagPacketFEC(pn protocol.PacketNumber, meta FECPacketMeta, now monotime.Time)
 	OnFECRecovered(track uint8, baseSym, mask uint64, now monotime.Time)
 }

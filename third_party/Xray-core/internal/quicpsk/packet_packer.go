@@ -145,8 +145,11 @@ type packetPacker struct {
 
 	peekTimes int
 
-	qfastFEC   *qfastFECEngine
-	dgramBurst int
+	qfastFEC             *qfastFECEngine
+	dgramBurst           int
+	fecFullMaxPacketSize protocol.ByteCount
+	fecExtraPayload      protocol.ByteCount
+	fecPNLenSlack        protocol.ByteCount
 
 	// chaosProtection applies Chrome's chaos protection to Initial packets.
 	// See appendChaosProtectedPayload.
@@ -154,6 +157,9 @@ type packetPacker struct {
 }
 
 func (p *packetPacker) SetQFastFEC(e *qfastFECEngine) { p.qfastFEC = e }
+func (p *packetPacker) SetFECFullMaxPacketSize(sz protocol.ByteCount) {
+	p.fecFullMaxPacketSize = sz
+}
 
 const DatagramFrameMaxPeekTimes = 10
 
@@ -449,7 +455,7 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 			connID = p.getDestConnID()
 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
-			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, now, v)
+			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, oneRTTPacketNumberLen, maxSize-size, onlyAck, now, v)
 			if oneRTTPayload.length > 0 {
 				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
 			}
@@ -542,7 +548,7 @@ func (p *packetPacker) appendPacket(
 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 	connID := p.getDestConnID()
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, onlyAck, now, v)
+	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, pnLen, maxPacketSize, onlyAck, now, v)
 	if pl.length == 0 {
 		return shortHeaderPacket{}, errNothingToPack
 	}
@@ -681,12 +687,24 @@ func (p *packetPacker) maybeGetAppDataPacketFor0RTT(sealer sealer, maxSize proto
 
 func (p *packetPacker) maybeGetShortHeaderPacket(
 	sealer handshake.ShortHeaderSealer,
-	hdrLen, maxPacketSize protocol.ByteCount,
+	hdrLen protocol.ByteCount,
+	pnLen protocol.PacketNumberLen,
+	maxPacketSize protocol.ByteCount,
 	onlyAck bool,
 	now monotime.Time,
 	v protocol.Version,
 ) payload {
 	maxPayloadSize := maxPacketSize - hdrLen - protocol.ByteCount(sealer.Overhead())
+	if p.fecFullMaxPacketSize > maxPacketSize {
+		p.fecExtraPayload = p.fecFullMaxPacketSize - maxPacketSize
+	} else {
+		p.fecExtraPayload = 0
+	}
+	if protocol.PacketNumberLen4 > pnLen {
+		p.fecPNLenSlack = protocol.ByteCount(protocol.PacketNumberLen4 - pnLen)
+	} else {
+		p.fecPNLenSlack = 0
+	}
 	return p.maybeGetAppDataPacket(maxPayloadSize, onlyAck, true, now, v)
 }
 
@@ -730,8 +748,8 @@ func (p *packetPacker) composeNextPacket(
 			return payload{}
 		}
 		var pl payload
-		if p.qfastFEC != nil {
-			if fb := p.qfastFEC.MaybeBuildFeedback(now); fb != nil && fb.Length(v)+16 < maxPayloadSize {
+		if p.qfastFEC != nil && maxPayloadSize > 16 {
+			if fb := p.qfastFEC.MaybeBuildFeedbackFit(now, maxPayloadSize-17, v); fb != nil {
 				pl.qfastFeedback = fb
 				pl.length += fb.Length(v)
 			}
@@ -750,8 +768,8 @@ func (p *packetPacker) composeNextPacket(
 	var pl payload
 	if ackAllowed {
 		if ack := p.acks.GetAckFrame(protocol.Encryption1RTT, now, !hasRetransmission && !hasData && !hasDgram && !hasRepair); ack != nil {
-			if p.qfastFEC != nil {
-				if fb := p.qfastFEC.MaybeBuildFeedback(now); fb != nil && fb.Length(v)+32 < maxPayloadSize {
+			if p.qfastFEC != nil && maxPayloadSize > 32 {
+				if fb := p.qfastFEC.MaybeBuildFeedbackFit(now, maxPayloadSize-33, v); fb != nil {
 					pl.qfastFeedback = fb
 					pl.length += fb.Length(v)
 				}
@@ -848,10 +866,10 @@ func (p *packetPacker) composeQFastV2Packet(
 ) payload {
 	nowWall := now.ToTime()
 	attachFeedback := func(pl *payload, reserve protocol.ByteCount) {
-		if !ackAllowed || pl.qfastFeedback != nil || maxPayloadSize-pl.length < 40+reserve {
+		if !ackAllowed || pl.qfastFeedback != nil || maxPayloadSize <= pl.length+reserve {
 			return
 		}
-		if fb := p.qfastFEC.MaybeBuildFeedback(now); fb != nil && fb.Length(v)+reserve <= maxPayloadSize-pl.length {
+		if fb := p.qfastFEC.MaybeBuildFeedbackFit(now, maxPayloadSize-pl.length-reserve, v); fb != nil {
 			pl.qfastFeedback = fb
 			pl.length += fb.Length(v)
 		}
@@ -904,6 +922,8 @@ func (p *packetPacker) composeQFastV2Packet(
 				if metaFrame != nil {
 					pl.fecSrcMeta = metaFrame
 					pl.length += metaLen
+				} else {
+					p.qfastFEC.TouchTraffic(fec.TrackDatagram, nowWall)
 				}
 				pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
 				pl.length += dgramSize
@@ -953,24 +973,44 @@ func (p *packetPacker) composeQFastV2Packet(
 		metaFrame = &wire.FECSrcMetaFrame{Track: fec.TrackStream, SymID: symID}
 		metaLen = metaFrame.Length(v)
 	}
-	// Reserve room for FEC_SRC_META, optional 5-byte OWD_TS, AND 24-byte repair-frame headroom
-	// so every full-size protected STREAM symbol fits inside a single FECRepairFrame!
-	// Defer calling MaybeBuildOWDTS/MaybeBuildFeedback until addedPayload > 0 so empty polls
-	// never consume OWD sampling or QFAST_FEEDBACK state.
-	budget := maxPayloadSize - pl.length
-	const fecRepairHeadroom protocol.ByteCount = 24
-	const owdReserve protocol.ByteCount = 5
-	if metaFrame != nil {
-		if maxProtected := maxPayloadSize - fecRepairHeadroom; budget > maxProtected {
-			budget = maxProtected
+	// Reserve ONLY the exact bytes actually needed for pending QFAST_FEEDBACK / OWD_TS
+	// (0 bytes on ~99% of bulk packets) so non-FEC packets hit maxPacketSize verbatim for
+	// full Linux UDP_SEGMENT GSO batching, and FEC-protected packets hit a uniform GSO segment
+	// size while guaranteeing every protected STREAM payload fits inside a single FECRepairFrame.
+	avail := maxPayloadSize - pl.length
+	var fbReserve protocol.ByteCount
+	if ackAllowed && pl.qfastFeedback == nil {
+		if fl := p.qfastFEC.PeekFeedbackLen(now, v); fl > 0 && fl+protocol.MinStreamFrameSize < avail {
+			fbReserve = fl
+			avail -= fbReserve
 		}
 	}
-	if metaLen+owdReserve < budget {
-		budget -= metaLen + owdReserve
-	} else if metaLen < budget {
-		budget -= metaLen
-	} else {
-		metaFrame, metaLen = nil, 0
+	var owdReserve protocol.ByteCount
+	if pl.owdTS == nil && p.qfastFEC.NeedsOWDTS(now) && 5+protocol.MinStreamFrameSize < avail {
+		owdReserve = 5
+		avail -= owdReserve
+	}
+	if metaFrame != nil {
+		if metaLen < avail {
+			avail -= metaLen
+		} else {
+			metaFrame, metaLen = nil, 0
+		}
+	}
+	budget := avail
+	// FECRepairFrame carries 2B origLen + protected payload with <=15B frame header overhead
+	// (max 2+8+3+2 = 15B even for 8-byte varint FirstSym). Subtract worst-case pnLen slack
+	// (4 - current pnLen) so a source packed at pnLen=1/2/3 still fits inside a single
+	// FECRepairFrame packed after a pnLen transition (PN=128, 16384, 4M).
+	const fecRepairMaxOverhead protocol.ByteCount = 17
+	if metaFrame != nil {
+		fullMaxPayload := maxPayloadSize + p.fecExtraPayload
+		overhead := fecRepairMaxOverhead + p.fecPNLenSlack
+		if fullMaxPayload > overhead {
+			if maxProtected := fullMaxPayload - overhead; budget > maxProtected {
+				budget = maxProtected
+			}
+		}
 	}
 
 	addedPayload := protocol.ByteCount(0)
@@ -1011,6 +1051,8 @@ func (p *packetPacker) composeQFastV2Packet(
 	if metaFrame != nil {
 		pl.fecSrcMeta = metaFrame
 		pl.length += metaLen
+	} else {
+		p.qfastFEC.TouchTraffic(fec.TrackStream, nowWall)
 	}
 	attachFeedback(&pl, 0)
 	attachOWD(&pl, 0)
@@ -1083,6 +1125,12 @@ func (p *packetPacker) packPTOProbePacket1RTT(maxPacketSize protocol.ByteCount, 
 	connID := p.getDestConnID()
 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
+	p.fecExtraPayload = 0
+	if protocol.PacketNumberLen4 > pnLen {
+		p.fecPNLenSlack = protocol.ByteCount(protocol.PacketNumberLen4 - pnLen)
+	} else {
+		p.fecPNLenSlack = 0
+	}
 	pl := p.maybeGetAppDataPacket(maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen, false, true, now, v)
 	if pl.length == 0 {
 		if !addPingIfEmpty {

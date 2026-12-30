@@ -160,7 +160,7 @@ func buildQFastV2URIParams(qs map[string]any) []qfastParam {
 	if down > 0 {
 		add("down", strconv.FormatInt(down, 10))
 	}
-	if lossComp, _ := qs["brutalLossComp"].(bool); lossComp {
+	if lossComp, _ := qs["brutalLossComp"].(bool); lossComp && cc == "brutal" {
 		add("loss_comp", "1")
 	}
 

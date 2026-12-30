@@ -52,7 +52,7 @@ cidTagKey    = HKDF-Expand(HKDF-Extract(salt = "qfast-cid-tag-v2", ikm), "qfast-
 | `0x3c` | `FEC_SRC_META` | 是 | `[track:1B][symID:varint]` | 标记同一包内紧随其后的受保护业务载荷（`padding` 置前，字节级精确一致） |
 | `0x3d` | `FEC_REPAIR` | 是（计入线损与 `bytesInFlight`，永不重传、不触发 PTO） | `[track:1B][firstSym:varint][count:1B][seed:2B][len:varint][data]` | 滑动窗 Extended-Cauchy $\text{GF}(2^8)$ 校验符号 |
 | `0x3e` | `QFAST_FEEDBACK` | 否（置 `ACK` 帧之前序列化） | `[flags:1B][owdDeltaMs?][streamRecBase+64bMask?][dgramRecBase+64bMask?][safeRateBps?]` | 捎带单向排队延迟、FEC 恢复确认位图（取消源包重传，3 次幂等重发抗反向丢包）及 `ProbeBW` 安全带宽 |
-| `0x3f` | `OWD_TS` | 否 | `[sendMonoUs:4B BE]` | 零额外探针相对单向延迟（OWD）时间戳（探测期 25ms / 巡航期 100ms） |
+| `0x3f` | `OWD_TS` | 否 | `[sendMonoUs:4B BE]` | 零额外探针相对单向延迟（OWD）时间戳（探测期 25ms / 巡航期 50ms） |
 
 ### 2.3 0-RTT 控制单向流（前向兼容 TLV v2）
 客户端建连即在首个单向流发送 `[0x51 ('Q'), 0x02]` + 若干 `[Type:varint][Len:varint][Val]`，上限 `1024` 字节；服务端遇到未知 `Type` 自动跳过不断连：
@@ -80,8 +80,8 @@ cidTagKey    = HKDF-Expand(HKDF-Extract(salt = "qfast-cid-tag-v2", ikm), "qfast-
 
 1. **双轨滑动窗 $\text{GF}(2^8)$ Extended-Cauchy FEC（`internal/quicpsk/internal/fec/`）**
    - 编码系数：`seed = 0` 全 `1`（纯 XOR SIMD `subtle.XORBytes` 零乘法快路径）；`seed = 1..127` 采用扩展 Cauchy 矩阵 $c(s, i) = \text{inv}\big((i \bmod 128) \oplus (0x80 \mid (s - 1))\big)$，任意 $k$ 个校验与丢失组合 100% 满秩可逆（MDS）。
-   - 发送端维护 32 槽编码窗 + 2048 槽轻量在途元数据环 + 512 槽在途校验记录，分数信用累加器平滑出包；队列排空且有未覆盖源包时自动触发 Tail Repair（Stream `6ms` / Datagram `8ms`）；收端采用增量 $\text{GF}(2^8)$ RREF 求解器（最多 32 活跃方程、跨度 64、主元碰撞自动重插级联求解）。
-   - 打包优先级严格隔离：`TrackDatagram` 校验 > `DATAGRAM`（最多 8 包连续，不因 `ACK` 竞争静默丢包）> `TrackStream` 校验 > `STREAM`；保护 `STREAM` / `DATAGRAM` 时预留 `24B` 校验帧头空间，确保 100% 满包可被单帧 `FEC_REPAIR` 覆盖。
+   - 发送端维护 32 槽编码窗 + 动态扩缩容在途元数据环（`512..16384` 槽）与在途校验记录环（`256..4096` 槽），分数信用累加器平滑出包；队列排空且有未覆盖源包时自动触发 Tail Repair（Stream `6ms` / Datagram `8ms`）；收端采用增量 $\text{GF}(2^8)$ RREF 求解器（最多 32 活跃方程、跨度 64、主元碰撞自动重插级联求解）。
+   - 打包优先级严格隔离：`TrackDatagram` 校验 > `DATAGRAM`（最多 8 包连续，不因 `ACK` 竞争静默丢包）> `TrackStream` 校验 > `STREAM`；保护 `STREAM` / `DATAGRAM` 时按最坏 4 字节包号长度与校验帧头精确预留空间（`<= 20B`），并按需为 `QFAST_FEEDBACK`/`OWD_TS` 预留字节，兼顾 100% 单帧 `FEC_REPAIR` 覆盖与完整 Linux `UDP_SEGMENT` GSO 批量合包。
    - **单调闭合冗余控制器**：双时间窗（`shortWin ≈ max(240ms, 2·srtt)`、`medWin = 2s`）Wilson 上界物理丢包估计 + 精确 Gilbert-Elliott 突发长度 EWMA（`lost / lossRuns`，正常突发间隔期不错误衰减），闭合求解：
      $$N = W + R,\quad \mu = Np,\quad \sigma = \sqrt{Np(1-p)\cdot\text{VIF}},\quad R = \max(\mu + k\sigma,\ \lceil B\rceil),\quad r = \min(R/W,\ r_{\max})$$
      - `zero-retx`：Stream $k=2.2,\ r_{\max}=60\%$（干净衰减至 `0%`）；Datagram $k=3.0,\ r_{\max}=80\%$（独立 `15%` 保底）。
@@ -92,7 +92,7 @@ cidTagKey    = HKDF-Expand(HKDF-Extract(salt = "qfast-cid-tag-v2", ikm), "qfast-
    - 直接基于 QUIC 真实在线字节（天然包含原包与 `FEC_REPAIR`），彻底删除 V1 `wireBudgetSender` 比例换算层。
    - **精准 2×2 丢包与排队分类器**（配合 15s 滑窗中值 OWD 追踪器）：
      - 高排队 + 丢包 → 拥塞尾丢包：收紧 `inflightHi = 0.85·inFlight`、回撤带宽，通知 FEC 忽略超额拥塞丢包。
-     - 低排队 + 高丢包 + 非应用受限交付停滞 → 浅桶 Policer：锁定 `0.96×` 观测速率、`tightFloor = 2·MDS`（2ms 突发窗口）平滑微突发，通知 FEC 不误判为物理线损。
+     - 低排队 + 高丢包 + 非应用受限交付停滞 → 浅桶 Policer：锁定 `0.96×` 观测速率、`tightFloor = 2·MDS` 并启用 `sendQueue` 亚毫秒级微块/单包平滑（Linux 有界并发 `nanosleep` + `EINTR` 重试相位自校准），在抑制纯 Policer 边缘抖动的同时保留对 Policer 链路真实持续物理丢包的 FEC 保护。
      - 高排队 + 低丢包 → 纯 Bufferbloat：`0.85×` 轻柔排空排队。
      - 低排队 + 丢包 + 交付正常增长 → 纯物理线损：CC **完全不降速**，交由滑动窗 FEC 吸收。
    - **状态机**：`CarefulResume`（以记忆 `0.5×safeBW` 起步，若 RTT 翻倍或高排队丢包立即安全回撤至 `Drain`）→ `Startup`（`2.77×` pacing / `2.0×` CWND）→ `Drain` → `ProbeBW`（`Cruise / Refill / Up / Down`，多流共享公平收敛）→ 每 10s 轻量 `ProbeRTT`（同步刷新 `minRTT` 与 OWD 基线）。

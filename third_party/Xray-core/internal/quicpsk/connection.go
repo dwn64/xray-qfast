@@ -167,6 +167,7 @@ type Conn struct {
 	mtuDiscoverer mtuDiscoverer // initialized when the transport parameters are received
 
 	maxPayloadSizeEstimate atomic.Uint32
+	curPathMTU             atomic.Uint32
 	qfastMaxMTUCap         atomic.Uint32
 
 	initialStream       *initialCryptoStream
@@ -332,6 +333,7 @@ var newConnection = func(
 		s.qlogger,
 		s.logger,
 	)
+	s.curPathMTU.Store(uint32(s.config.InitialPacketSize))
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
@@ -465,6 +467,7 @@ var newClientConnection = func(
 		s.qlogger,
 		s.logger,
 	)
+	s.curPathMTU.Store(uint32(s.config.InitialPacketSize))
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
 	oneRTTStream := newCryptoStream()
 	params := &wire.TransportParameters{
@@ -2080,8 +2083,12 @@ func (c *Conn) handleFrames(
 	// Dispatch any source packets reconstructed by native sliding-window FEC in this packet.
 	if len(fecRecovered) > 0 {
 		for _, rec := range fecRecovered {
-			if _, _, _, rerr := c.handleFrames(rec.Payload, destConnID, protocol.Encryption1RTT, nil, rcvTime); rerr != nil {
+			_, _, recPC, rerr := c.handleFrames(rec.Payload, destConnID, protocol.Encryption1RTT, nil, rcvTime)
+			if rerr != nil {
 				return false, false, nil, rerr
+			}
+			if recPC != nil {
+				pathChallenge = recPC
 			}
 		}
 		c.receivedPacketHandler.ForceQueueAck()
@@ -2332,7 +2339,11 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	}
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
 	if c.mtuDiscoverer != nil {
+		if capSz := protocol.ByteCount(c.qfastMaxMTUCap.Load()); capSz >= protocol.MinInitialPacketSize {
+			c.mtuDiscoverer.SetMax(capSz)
+		}
 		mtu := c.mtuDiscoverer.CurrentSize()
+		c.curPathMTU.Store(uint32(mtu))
 		maxPayloadSize := estimateMaxPayloadSize(mtu)
 		if maxPayloadSize > protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) {
 			c.maxPayloadSizeEstimate.Store(uint32(maxPayloadSize))
@@ -2724,9 +2735,17 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 	if c.mtuDiscoverer != nil {
 		if capSz := protocol.ByteCount(c.qfastMaxMTUCap.Load()); capSz >= protocol.MinInitialPacketSize {
 			c.mtuDiscoverer.SetMax(capSz)
+			mtu := c.mtuDiscoverer.CurrentSize()
+			c.curPathMTU.Store(uint32(mtu))
+			est := estimateMaxPayloadSize(mtu)
+			if est < protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) {
+				c.maxPayloadSizeEstimate.Store(uint32(est))
+				c.sentPacketHandler.SetMaxDatagramSize(mtu)
+			}
 		}
 	}
-	if c.handshakeConfirmed && c.mtuDiscoverer != nil && c.mtuDiscoverer.ShouldSendProbe(now) {
+	allowMTUProbe := !c.config.KeepAliveOnlyWhenActive || c.hasKeepAliveActivity()
+	if allowMTUProbe && c.handshakeConfirmed && c.mtuDiscoverer != nil && c.mtuDiscoverer.ShouldSendProbe(now) {
 		ping, size := c.mtuDiscoverer.GetPing(now)
 		p, buf, err := c.packer.PackMTUProbePacket(ping, size, c.version)
 		if err != nil {
@@ -2735,7 +2754,7 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 		ecn := c.sentPacketHandler.ECNMode(true)
 		c.logShortHeaderPacket(p, ecn, buf.Len())
 		c.registerPackedShortHeaderPacket(p, ecn, now)
-		c.sendQueue.Send(buf, 0, ecn)
+		c.sendQueue.SendPaced(buf, 0, ecn, c.sentPacketHandler.PolicerPacingRate())
 		// There's (likely) more data to send. Loop around again.
 		c.scheduleSending()
 		return nil
@@ -2777,7 +2796,7 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 	for {
 		buf := getPacketBuffer()
 		ecn := c.sentPacketHandler.ECNMode(true)
-		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
+		if _, _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
 			if err == errNothingToPack {
 				buf.Release()
 				if c.qfastFEC != nil {
@@ -2788,7 +2807,7 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 			return err
 		}
 
-		c.sendQueue.Send(buf, 0, ecn)
+		c.sendQueue.SendPaced(buf, 0, ecn, c.sentPacketHandler.PolicerPacingRate())
 
 		if c.sendQueue.WouldBlock() {
 			return nil
@@ -2815,11 +2834,45 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 	buf := getLargePacketBuffer()
 	maxSize := c.maxPacketSize()
+	var gsoSize protocol.ByteCount
+	pp, _ := c.packer.(*packetPacker)
+	if pp != nil {
+		defer pp.SetFECFullMaxPacketSize(0)
+	}
 
 	ecn := c.sentPacketHandler.ECNMode(true)
 	for {
 		var dontSendMore bool
-		size, err := c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
+		packMax := maxSize
+		if gsoSize > 0 && gsoSize < maxSize {
+			// Flush accumulated FEC-protected GSO batch before packing a repair or datagram
+			// frame that may require the full connection maxPacketSize.
+			if (c.qfastFEC != nil && c.qfastFEC.HasPendingRepairs()) ||
+				(c.datagramQueue != nil && c.datagramQueue.Peek() != nil) {
+				c.sendQueue.SendPaced(buf, uint16(gsoSize), ecn, c.sentPacketHandler.PolicerPacingRate())
+				if c.sendQueue.WouldBlock() {
+					return nil
+				}
+				c.receivedPacketMx.Lock()
+				hasPackets := !c.receivedPackets.Empty()
+				c.receivedPacketMx.Unlock()
+				if hasPackets {
+					c.pacingDeadline = deadlineSendImmediately
+					return nil
+				}
+				buf = getLargePacketBuffer()
+				maxSize = c.maxPacketSize()
+				gsoSize = 0
+				ecn = c.sentPacketHandler.ECNMode(true)
+				continue
+			}
+			packMax = gsoSize
+		}
+		if pp != nil {
+			pp.SetFECFullMaxPacketSize(maxSize)
+		}
+		startLen := buf.Len()
+		size, isFECSource, err := c.appendOneShortHeaderPacket(buf, packMax, ecn, now)
 		if err != nil {
 			if err != errNothingToPack {
 				return err
@@ -2832,6 +2885,10 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 				return nil
 			}
 			dontSendMore = true
+		} else if startLen == 0 && isFECSource && size >= maxSize-24 && size < maxSize {
+			// Only latch a sub-maxSize GSO segment size on the very first packet of an empty
+			// buffer; latching mid-batch after maxSize packets would mis-slice earlier segments!
+			gsoSize = size
 		}
 
 		if !dontSendMore {
@@ -2847,16 +2904,30 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		// Don't send more packets in this batch if they require a different ECN marking than the previous ones.
 		nextECN := c.sentPacketHandler.ECNMode(true)
 
+		segSize := maxSize
+		if gsoSize > 0 {
+			segSize = gsoSize
+		}
+
+		policerRate := c.sentPacketHandler.PolicerPacingRate()
+		batchCap := buf.Cap()
+		if policerRate > 0 {
+			// Split GSO batches into ~280us micro-chunks (clamped [4*segSize, buf.Cap()])
+			// so sendQueue can space each chunk smoothly inside shallow token-bucket policers.
+			chunkCap := protocol.ByteCount((policerRate * 280) / 1_000_000)
+			batchCap = max(4*segSize, min(buf.Cap(), chunkCap))
+		}
+
 		// Append another packet if
 		// 1. The congestion controller and pacer allow sending more
-		// 2. The last packet appended was a full-size packet
+		// 2. The last packet appended matched the batch GSO segment size
 		// 3. The next packet will have the same ECN marking
-		// 4. We still have enough space for another full-size packet in the buffer
-		if !dontSendMore && size == maxSize && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() {
+		// 4. We still have enough space for another segment in the batch
+		if !dontSendMore && size == segSize && nextECN == ecn && buf.Len()+segSize <= batchCap {
 			continue
 		}
 
-		c.sendQueue.Send(buf, uint16(maxSize), ecn)
+		c.sendQueue.SendPaced(buf, uint16(segSize), ecn, policerRate)
 
 		if dontSendMore {
 			return nil
@@ -2875,6 +2946,8 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		}
 
 		ecn = nextECN
+		maxSize = c.maxPacketSize()
+		gsoSize = 0
 		buf = getLargePacketBuffer()
 	}
 }
@@ -2955,16 +3028,16 @@ func (c *Conn) sendProbePacket(sendMode ackhandler.SendMode, now monotime.Time) 
 
 // appendOneShortHeaderPacket appends a new packet to the given packetBuffer.
 // If there was nothing to pack, the returned size is 0.
-func (c *Conn) appendOneShortHeaderPacket(buf *packetBuffer, maxSize protocol.ByteCount, ecn protocol.ECN, now monotime.Time) (protocol.ByteCount, error) {
+func (c *Conn) appendOneShortHeaderPacket(buf *packetBuffer, maxSize protocol.ByteCount, ecn protocol.ECN, now monotime.Time) (protocol.ByteCount, bool, error) {
 	startLen := buf.Len()
 	p, err := c.packer.AppendPacket(buf, maxSize, now, c.version)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	size := buf.Len() - startLen
 	c.logShortHeaderPacket(p, ecn, size)
 	c.registerPackedShortHeaderPacket(p, ecn, now)
-	return size, nil
+	return size, p.FECMeta.IsSource, nil
 }
 
 func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol.ECN, now monotime.Time) {
@@ -3004,7 +3077,7 @@ func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol
 		false,
 	)
 	if p.FECMeta.IsSource || p.FECMeta.IsRepair {
-		c.sentPacketHandler.TagPacketFEC(p.PacketNumber, p.FECMeta)
+		c.sentPacketHandler.TagPacketFEC(p.PacketNumber, p.FECMeta, now)
 	}
 	c.connIDManager.SentPacket()
 }
@@ -3121,6 +3194,19 @@ func (c *Conn) SetQFastMaxMTUCap(maxMTU uint16) {
 		maxMTU = uint16(protocol.MaxPacketBufferSize)
 	}
 	c.qfastMaxMTUCap.Store(uint32(maxMTU))
+	newEst := uint32(estimateMaxPayloadSize(protocol.ByteCount(maxMTU)))
+	for {
+		cur := c.maxPayloadSizeEstimate.Load()
+		if cur <= newEst || c.maxPayloadSizeEstimate.CompareAndSwap(cur, newEst) {
+			break
+		}
+	}
+	for {
+		cur := c.curPathMTU.Load()
+		if cur == 0 || cur <= uint32(maxMTU) || c.curPathMTU.CompareAndSwap(cur, uint32(maxMTU)) {
+			break
+		}
+	}
 	c.scheduleSending()
 }
 
@@ -3323,7 +3409,14 @@ func (c *Conn) QFastFECStats() QFastFECStats {
 
 // PathMTU returns the current active QUIC max packet size discovered by DPLPMTUD.
 func (c *Conn) PathMTU() uint16 {
-	return uint16(c.maxPacketSize())
+	cur := c.curPathMTU.Load()
+	if cur == 0 {
+		cur = uint32(c.CurrentPathMTU())
+	}
+	if capSz := c.qfastMaxMTUCap.Load(); capSz >= uint32(protocol.MinInitialPacketSize) && cur > capSz {
+		return uint16(capSz)
+	}
+	return uint16(cur)
 }
 
 // TrySendDatagram enqueues p if datagram queue space is immediately available.
@@ -3486,6 +3579,11 @@ func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
 // SetCongestionControl replace the current congestion control algorithm with a new one.
 func (c *Conn) SetCongestionControl(cc congestion.CongestionControl) {
 	c.sentPacketHandler.SetCongestionControl(cc)
+}
+
+// ResetDefaultCongestionControl restores QUIC's default Reno congestion controller.
+func (c *Conn) ResetDefaultCongestionControl() {
+	c.sentPacketHandler.ResetDefaultCongestionControl()
 }
 
 // SetReorderThreshold dynamically adjusts QUIC's loss-detection reordering window

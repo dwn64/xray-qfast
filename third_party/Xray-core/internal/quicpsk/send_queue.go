@@ -3,12 +3,15 @@ package quic
 import (
 	"errors"
 	"net"
+	"time"
 
+	"github.com/xtls/xray-core/internal/quicpsk/internal/monotime"
 	"github.com/xtls/xray-core/internal/quicpsk/internal/protocol"
 )
 
 type sender interface {
 	Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN)
+	SendPaced(p *packetBuffer, gsoSize uint16, ecn protocol.ECN, paceRateBps uint64)
 	SendProbe(*packetBuffer, net.Addr, packetInfo)
 	Run() error
 	WouldBlock() bool
@@ -17,9 +20,10 @@ type sender interface {
 }
 
 type queueEntry struct {
-	buf     *packetBuffer
-	gsoSize uint16
-	ecn     protocol.ECN
+	buf      *packetBuffer
+	gsoSize  uint16
+	ecn      protocol.ECN
+	paceRate uint64
 }
 
 type sendQueue struct {
@@ -48,8 +52,14 @@ func newSendQueue(conn sendConn) sender {
 // Callers need to make sure that there's actually space in the send queue by calling WouldBlock.
 // Otherwise Send will panic.
 func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
+	h.SendPaced(p, gsoSize, ecn, 0)
+}
+
+// SendPaced queues a packet/GSO batch with an optional sub-millisecond inter-chunk pacing rate
+// (bytes/sec) used when locked onto a shallow token-bucket policer.
+func (h *sendQueue) SendPaced(p *packetBuffer, gsoSize uint16, ecn protocol.ECN, paceRateBps uint64) {
 	select {
-	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn}:
+	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn, paceRate: paceRateBps}:
 		// clear available channel if we've reached capacity
 		if len(h.queue) == sendQueueCapacity {
 			select {
@@ -78,6 +88,7 @@ func (h *sendQueue) Available() <-chan struct{} {
 func (h *sendQueue) Run() error {
 	defer close(h.runStopped)
 	var shouldClose bool
+	var nextPaceAt monotime.Time
 	for {
 		if shouldClose && len(h.queue) == 0 {
 			return nil
@@ -88,6 +99,44 @@ func (h *sendQueue) Run() error {
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
 		case e := <-h.queue:
+			select {
+			case h.available <- struct{}{}:
+			default:
+			}
+			if e.paceRate > 0 && !shouldClose {
+				now := monotime.Now()
+				isGSOChunk := len(e.buf.Data) > 2048
+				minSleep := 60 * time.Microsecond
+				if isGSOChunk {
+					minSleep = 0
+				}
+				if !nextPaceAt.IsZero() && nextPaceAt.After(now) {
+					sleepPrecise(min(nextPaceAt.Sub(now), 2*time.Millisecond), minSleep)
+					now = monotime.Now()
+				}
+				txDur := time.Duration((uint64(len(e.buf.Data)) * uint64(time.Second)) / e.paceRate)
+				if txDur > 2*time.Millisecond {
+					txDur = 2 * time.Millisecond
+				}
+				// Anchor next departure to nextPaceAt across kernel timer slack (<=300us) so
+				// constant nanosleep overhead cancels cleanly without burst catch-up, while
+				// preserving un-slept debt across deferred sub-threshold waits.
+				base := now
+				if !nextPaceAt.IsZero() {
+					if now.Before(nextPaceAt) {
+						if nextPaceAt.Sub(now) <= 2*time.Millisecond {
+							base = nextPaceAt
+						} else {
+							base = now.Add(2 * time.Millisecond)
+						}
+					} else if now.Sub(nextPaceAt) <= 300*time.Microsecond {
+						base = nextPaceAt
+					}
+				}
+				nextPaceAt = base.Add(txDur)
+			} else {
+				nextPaceAt = 0
+			}
 			if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
 				// This additional check enables:
 				// 1. Checking for "datagram too large" message from the kernel, as such,
@@ -99,10 +148,6 @@ func (h *sendQueue) Run() error {
 				}
 			}
 			e.buf.Release()
-			select {
-			case h.available <- struct{}{}:
-			default:
-			}
 		}
 	}
 }

@@ -49,7 +49,7 @@ function buildQFastV2Params(qs: Record<string, unknown> | undefined): Array<[str
   const down = maxDown && maxDown > 0 ? maxDown : (numOpt(qs.downMbps) ?? 0);
   if (down > 0) add('down', String(down));
 
-  if (qs.brutalLossComp === true) add('loss_comp', '1');
+  if (cc === 'brutal' && qs.brutalLossComp === true) add('loss_comp', '1');
 
   const fec =
     qs.fec && typeof qs.fec === 'object' && !Array.isArray(qs.fec)
