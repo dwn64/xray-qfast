@@ -12,6 +12,7 @@ import (
 type sender interface {
 	Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN)
 	SendPaced(p *packetBuffer, gsoSize uint16, ecn protocol.ECN, paceRateBps uint64)
+	SendPacedBatch(p *packetBuffer, gsoSize uint16, ecn protocol.ECN, paceRateBps uint64, splitGSO bool)
 	SendProbe(*packetBuffer, net.Addr, packetInfo)
 	Run() error
 	WouldBlock() bool
@@ -24,6 +25,7 @@ type queueEntry struct {
 	gsoSize  uint16
 	ecn      protocol.ECN
 	paceRate uint64
+	splitGSO bool
 }
 
 type sendQueue struct {
@@ -58,8 +60,14 @@ func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
 // SendPaced queues a packet/GSO batch with an optional sub-millisecond inter-chunk pacing rate
 // (bytes/sec) used when locked onto a shallow token-bucket policer.
 func (h *sendQueue) SendPaced(p *packetBuffer, gsoSize uint16, ecn protocol.ECN, paceRateBps uint64) {
+	h.SendPacedBatch(p, gsoSize, ecn, paceRateBps, false)
+}
+
+// SendPacedBatch queues a packet batch with optional sub-ms pacing and independent-sk_buff
+// sendmmsg splitting (used for active-FEC batches to prevent GSO super-packet drop amplification).
+func (h *sendQueue) SendPacedBatch(p *packetBuffer, gsoSize uint16, ecn protocol.ECN, paceRateBps uint64, splitGSO bool) {
 	select {
-	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn, paceRate: paceRateBps}:
+	case h.queue <- queueEntry{buf: p, gsoSize: gsoSize, ecn: ecn, paceRate: paceRateBps, splitGSO: splitGSO}:
 		// clear available channel if we've reached capacity
 		if len(h.queue) == sendQueueCapacity {
 			select {
@@ -137,14 +145,24 @@ func (h *sendQueue) Run() error {
 			} else {
 				nextPaceAt = 0
 			}
-			if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
+			var writeErr error
+			if e.splitGSO && e.gsoSize > 0 && len(e.buf.Data) > int(e.gsoSize) {
+				if bs, ok := h.conn.(batchSendConn); ok {
+					writeErr = bs.WriteBatch(e.buf.Data, e.gsoSize, e.ecn)
+				} else {
+					writeErr = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
+				}
+			} else {
+				writeErr = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
+			}
+			if writeErr != nil {
 				// This additional check enables:
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and
 				// 3. Eventual detection of loss PingFrame.
 				var tooLarge *DatagramTooLargeError
-				if !isSendMsgSizeErr(err) && !errors.As(err, &tooLarge) {
-					return err
+				if !isSendMsgSizeErr(writeErr) && !errors.As(writeErr, &tooLarge) {
+					return writeErr
 				}
 			}
 			e.buf.Release()

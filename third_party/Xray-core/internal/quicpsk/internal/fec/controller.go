@@ -69,6 +69,9 @@ func (w *lossWindow) totals(now time.Time) (acked, lost, runs int) {
 		lost += b.lost
 		runs += b.runs
 	}
+	if lost > 0 && runs < 1 {
+		runs = 1
+	}
 	return
 }
 
@@ -123,7 +126,7 @@ func (c *Controller) OnWireOutcomes(
 		c.shortWin.maxAge = want * lossRingBuckets
 	}
 
-	effLost, effRuns := lost, lossRuns
+	effLost, effRuns := lost, max(lossRuns, 0)
 	if inCongestionTailDrop {
 		if c.nonCongObserved >= 32 || c.baselinePhysLoss > 0 {
 			tot := acked + lost
@@ -156,13 +159,29 @@ func (c *Controller) OnWireOutcomes(
 	if effLost > 0 {
 		c.lastLossAt = now
 		c.cleanStreak = 0
-		if effRuns > 0 {
-			obsB := clampFloat(float64(effLost)/float64(effRuns), 1.0, 12.0)
-			alpha := 0.18
-			if obsB > c.ewmaBurst {
-				alpha = 0.45
+		if !inCongestionTailDrop {
+			sa, sl, sr := c.shortWin.totals(now)
+			_, ml, mr := c.medWin.totals(now)
+			var obsB float64
+			switch {
+			case sr > 0 && sl >= 2 && (sa+sl >= 16 || effRuns == 0):
+				obsB = clampFloat(float64(sl)/float64(sr), 1.0, 8.0)
+				if mr >= 3 && ml >= 4 {
+					medB := clampFloat(float64(ml)/float64(mr), 1.0, 8.0)
+					obsB = max(obsB, medB)
+				}
+			case effRuns > 0:
+				obsB = clampFloat(float64(effLost)/float64(effRuns), 1.0, 8.0)
+			case mr > 0 && ml > 0:
+				obsB = clampFloat(float64(ml)/float64(mr), 1.0, 8.0)
 			}
-			c.ewmaBurst = alpha*obsB + (1-alpha)*c.ewmaBurst
+			if obsB > 0 {
+				alpha := 0.18
+				if obsB > c.ewmaBurst {
+					alpha = 0.45
+				}
+				c.ewmaBurst = alpha*obsB + (1-alpha)*c.ewmaBurst
+			}
 		}
 	} else {
 		if lost == 0 {
@@ -201,9 +220,19 @@ func (c *Controller) OnWireOutcomes(
 
 // EstimatedLoss returns the conservative Wilson upper-bound physical loss rate and mean burst length.
 func (c *Controller) EstimatedLoss(now time.Time) (pEst, meanBurst float64) {
+	return c.estimatedLossForTrack(TrackDatagram, now)
+}
+
+func (c *Controller) estimatedLossForTrack(track uint8, now time.Time) (pEst, meanBurst float64) {
 	z := 1.65
 	if c.cfg.Priority == PriorityBandwidth {
-		z = 1.0
+		if track == TrackStream {
+			z = 0.80
+		} else {
+			z = 1.0
+		}
+	} else if track == TrackStream {
+		z = 1.40
 	}
 	sa, sl, _ := c.shortWin.totals(now)
 	ma, ml, _ := c.medWin.totals(now)
@@ -218,10 +247,21 @@ func (c *Controller) EstimatedLoss(now time.Time) (pEst, meanBurst float64) {
 	}
 	pShort := wilson(sa, sl)
 	pMed := wilson(ma, ml)
-	meanBurst = clampFloat(c.ewmaBurst, 1.0, 12.0)
+	meanBurst = clampFloat(c.ewmaBurst, 1.0, 8.0)
+	if (sl == 0 || (sa >= 4096 && sl*200 < sa)) && c.cleanStreak >= 4096 {
+		// >=4096 consecutive clean packets (P<5e-6 even at 0.3% real loss) with <0.5% short-window
+		// loss confirms an isolated high-rate scheduling/GC blip rather than active physical loss:
+		// decay immediately to 0% so full GSO resumes without a 400ms stall.
+		return 0, 1.0
+	}
 	if sl == 0 && c.cleanStreak >= 768 && (c.lastLossAt.IsZero() || now.Sub(c.lastLossAt) >= 400*time.Millisecond) {
-		// >=768 consecutive clean packets over >=400ms confirms zero active physical loss
-		// (e.g. post-policer lock after Startup drops): decay cleanly to 0% overhead.
+		// >=768 consecutive clean packets over >=400ms with zero short-window loss confirms zero
+		// active physical loss (e.g. post-policer lock): decay cleanly to 0% overhead.
+		return 0, 1.0
+	}
+	if c.cleanStreak >= 2048 && sa >= 4096 && sl*1000 < sa {
+		// Isolated <0.1% scheduling blip on a high-rate link followed by >=2048 consecutive
+		// clean packets: decay immediately to 0% so full GSO resumes without 400ms stall.
 		return 0, 1.0
 	}
 	if sl == 0 && c.cleanStreak >= 384 && (c.lastLossAt.IsZero() || now.Sub(c.lastLossAt) >= 400*time.Millisecond) {
@@ -229,6 +269,11 @@ func (c *Controller) EstimatedLoss(now time.Time) (pEst, meanBurst float64) {
 		// and >=400ms quiet time before decaying past medWin, so low-rate 2% loss links
 		// stay protected while clean/post-policer links still decay promptly.
 		pEst = min(pMed*0.20, c.baselinePhysLoss*0.5)
+		meanBurst = 1.0
+	} else if sa >= 768 && sl*400 < sa {
+		// Overwhelmingly clean high-rate short window (<0.25% loss across >=768 packets):
+		// do not let stale 2s Startup/policer spikes in medWin + ewmaBurst hold high FEC.
+		pEst = max(pShort, min(pMed*0.20, c.baselinePhysLoss*0.5))
 		meanBurst = 1.0
 	} else {
 		pEst = max(pShort, pMed)
@@ -249,7 +294,10 @@ func (c *Controller) Redundancy(
 	}
 
 	windowW = DefaultWindowSize
-	pEst, meanBurst := c.EstimatedLoss(now)
+	if track == TrackStream {
+		windowW = MaxWindowSize
+	}
+	pEst, meanBurst := c.estimatedLossForTrack(track, now)
 
 	var k, rMax, dgramFloor, coldFloor float64
 	if c.cfg.Priority == PriorityBandwidth {

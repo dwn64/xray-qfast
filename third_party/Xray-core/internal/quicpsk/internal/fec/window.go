@@ -776,6 +776,12 @@ func (eq *decodeEq) normalize() {
 	gfScaleInPlace(eq.payload[:eq.payloadLen], inv)
 }
 
+type recWindow struct {
+	base   uint64
+	mask   uint64
+	repeat int
+}
+
 // TrackDecoder performs incremental GF(2^8) RREF decoding for one QFAST V2 track.
 type TrackDecoder struct {
 	track       uint8
@@ -786,10 +792,15 @@ type TrackDecoder struct {
 	activeEqCnt int
 
 	// Pending FEC-recovered symIDs to report via QFAST_FEEDBACK (repeated up to 3 times
-	// so reverse-path packet loss cannot drop recovery confirmations).
+	// so reverse-path packet loss cannot drop recovery confirmations). recQueue preserves
+	// unsent windows at high PPS (>500 Mbps) when >64 symbols span between outgoing ACKs.
 	recBase       uint64
 	recMask       uint64
+	recUnsentMask uint64
 	recRepeatLeft int
+	recQueue      [4]recWindow
+	recQueueHead  int
+	recQueueLen   int
 }
 
 func NewTrackDecoder(track uint8) *TrackDecoder {
@@ -819,47 +830,92 @@ func (d *TrackDecoder) storeKnown(symID uint64, framedData []byte, recovered boo
 	return s
 }
 
+func (d *TrackDecoder) pushRecQueue(w recWindow) {
+	if d.recQueueLen == len(d.recQueue) {
+		// Evict oldest window when full.
+		d.recQueueHead = (d.recQueueHead + 1) % len(d.recQueue)
+		d.recQueueLen--
+	}
+	tail := (d.recQueueHead + d.recQueueLen) % len(d.recQueue)
+	d.recQueue[tail] = w
+	d.recQueueLen++
+}
+
 func (d *TrackDecoder) noteRecovered(symID uint64) {
 	if d.recMask == 0 {
 		d.recBase = symID
 		d.recMask = 1
+		d.recUnsentMask = 1
 		d.recRepeatLeft = 3
 		return
 	}
-	d.recRepeatLeft = 3
 	if symID >= d.recBase {
 		diff := symID - d.recBase
 		if diff < 64 {
-			d.recMask |= uint64(1) << diff
+			bit := uint64(1) << diff
+			d.recMask |= bit
+			d.recUnsentMask |= bit
+			d.recRepeatLeft = 3
+			return
+		}
+		shift := diff - 63
+		if d.recUnsentMask != 0 && (shift >= 64 || (d.recUnsentMask&((uint64(1)<<shift)-1)) != 0) {
+			// Preserve earlier recovery window containing unsent bits instead of shifting them
+			// out on high-rate links where >64 symbols span between outgoing ACKs.
+			d.pushRecQueue(recWindow{base: d.recBase, mask: d.recMask, repeat: 2})
+			d.recBase = symID
+			d.recMask = 1
+			d.recUnsentMask = 1
+			d.recRepeatLeft = 3
+			return
+		}
+		d.recRepeatLeft = 3
+		if shift >= 64 {
+			d.recBase = symID
+			d.recMask = 1
+			d.recUnsentMask = 1
 		} else {
-			shift := diff - 63
-			if shift >= 64 {
-				d.recBase = symID
-				d.recMask = 1
-			} else {
-				d.recMask >>= shift
-				d.recBase += shift
-				d.recMask |= uint64(1) << (symID - d.recBase)
-			}
+			d.recMask >>= shift
+			d.recUnsentMask >>= shift
+			d.recBase += shift
+			bit := uint64(1) << (symID - d.recBase)
+			d.recMask |= bit
+			d.recUnsentMask |= bit
 		}
 		return
 	}
-	// symID < d.recBase: shift mask left if it fits within 64 bits.
+	// symID < d.recBase: shift active mask left if it fits within 64 bits; otherwise
+	// merge into or append to recQueue so delayed out-of-order recoveries are never dropped.
 	back := d.recBase - symID
 	if back < 64 && (d.recMask>>(64-back)) == 0 {
-		d.recMask <<= back
+		d.recMask = (d.recMask << back) | 1
+		d.recUnsentMask = (d.recUnsentMask << back) | 1
 		d.recBase = symID
-		d.recMask |= 1
+		d.recRepeatLeft = 3
+		return
 	}
+	for i := range d.recQueueLen {
+		w := &d.recQueue[(d.recQueueHead+i)%len(d.recQueue)]
+		if symID >= w.base && symID-w.base < 64 {
+			w.mask |= uint64(1) << (symID - w.base)
+			w.repeat = max(w.repeat, 2)
+			return
+		}
+	}
+	d.pushRecQueue(recWindow{base: symID, mask: 1, repeat: 2})
 }
 
 // HasPendingRecovered reports whether idempotent recovery bitmask repeats remain to be sent.
 func (d *TrackDecoder) HasPendingRecovered() bool {
-	return d.recRepeatLeft > 0 && d.recMask != 0
+	return d.recQueueLen > 0 || (d.recRepeatLeft > 0 && d.recMask != 0)
 }
 
 // PeekRecovered inspects pending FEC-recovered symbol IDs without consuming repeat count.
 func (d *TrackDecoder) PeekRecovered() (baseSym uint64, mask uint64, ok bool) {
+	if d.recQueueLen > 0 {
+		w := d.recQueue[d.recQueueHead]
+		return w.base, w.mask, true
+	}
 	if d.recRepeatLeft <= 0 || d.recMask == 0 {
 		return 0, 0, false
 	}
@@ -870,10 +926,21 @@ func (d *TrackDecoder) PeekRecovered() (baseSym uint64, mask uint64, ok bool) {
 // Repeats up to 3 times across outgoing ACKs so reverse-path packet loss does not cause
 // spurious sender retransmissions; sender OnFECRecovered is idempotent.
 func (d *TrackDecoder) DrainRecovered() (baseSym uint64, mask uint64, ok bool) {
+	if d.recQueueLen > 0 {
+		w := &d.recQueue[d.recQueueHead]
+		baseSym, mask, ok = w.base, w.mask, true
+		w.repeat--
+		if w.repeat <= 0 {
+			d.recQueueHead = (d.recQueueHead + 1) % len(d.recQueue)
+			d.recQueueLen--
+		}
+		return baseSym, mask, ok
+	}
 	if d.recRepeatLeft <= 0 || d.recMask == 0 {
 		return 0, 0, false
 	}
 	baseSym, mask, ok = d.recBase, d.recMask, true
+	d.recUnsentMask = 0
 	d.recRepeatLeft--
 	if d.recRepeatLeft == 0 {
 		d.recMask = 0

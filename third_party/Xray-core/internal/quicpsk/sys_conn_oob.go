@@ -66,7 +66,9 @@ func isECNDisabledUsingEnv() bool {
 
 type oobConn struct {
 	OOBCapablePacketConn
-	batchConn batchConn
+	batchConn  batchConn
+	rawConn    syscall.RawConn
+	isIPv6Sock bool
 
 	readPos uint8
 	// Packets received from the kernel, but not yet returned by ReadPacket().
@@ -143,6 +145,8 @@ func newConn(c OOBCapablePacketConn, supportsDF bool, disableGSO bool) (*oobConn
 	oobConn := &oobConn{
 		OOBCapablePacketConn: c,
 		batchConn:            bc,
+		rawConn:              rawConn,
+		isIPv6Sock:           detectIPv6Sock(rawConn),
 		messages:             msgs,
 		readPos:              batchSize,
 		cap: connCapabilities{
@@ -272,6 +276,46 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 	}
 	n, _, err := c.WriteMsgUDP(b, oob, addr.(*net.UDPAddr))
 	return n, err
+}
+
+// WritePacketBatch sends a coalesced buffer of segSize-byte packets as independent UDP
+// datagrams (independent sk_buffs via sendmmsg on Linux), avoiding UDP_SEGMENT GSO
+// super-packet loss amplification when FEC is active while preserving single-syscall speed.
+func (c *oobConn) WritePacketBatch(b []byte, addr net.Addr, packetInfoOOB []byte, segSize uint16, ecn protocol.ECN) (int, error) {
+	oob := packetInfoOOB
+	if ecn != protocol.ECNUnsupported {
+		if !c.capabilities().ECN {
+			panic("tried to send an ECN-marked packet although ECN is disabled")
+		}
+		if remoteUDPAddr, ok := addr.(*net.UDPAddr); ok {
+			if remoteUDPAddr.IP.To4() != nil {
+				oob = appendIPv4ECNMsg(oob, ecn)
+			} else {
+				oob = appendIPv6ECNMsg(oob, ecn)
+			}
+		}
+	}
+	udpAddr, _ := addr.(*net.UDPAddr)
+	if segSize == 0 || len(b) <= int(segSize) {
+		n, _, err := c.WriteMsgUDP(b, oob, udpAddr)
+		return n, err
+	}
+	return c.writeBatchSegments(b, udpAddr, oob, segSize)
+}
+
+func (c *oobConn) writeBatchLoop(b []byte, addr *net.UDPAddr, oob []byte, segSize uint16) (int, error) {
+	seg := int(segSize)
+	total := 0
+	for len(b) > 0 {
+		l := min(len(b), seg)
+		n, _, err := c.WriteMsgUDP(b[:l], oob, addr)
+		total += n
+		if err != nil {
+			return total, err
+		}
+		b = b[l:]
+	}
+	return total, nil
 }
 
 func (c *oobConn) capabilities() connCapabilities {

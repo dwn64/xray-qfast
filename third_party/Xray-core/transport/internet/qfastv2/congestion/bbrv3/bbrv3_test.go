@@ -730,3 +730,856 @@ func TestPolicerCruiseExposesPersistentPhysicalLossWhileSuppressingCleanJitter(t
 		t.Fatal("3 clean 0%-loss policer Cruise rounds should re-suppress sporadic policer edge jitter")
 	}
 }
+
+func TestRound0ACKTrainPreventsHighRTTStartupCollapse(t *testing.T) {
+	// 1. Fast 500 Mbps link with 220ms RTT: 64-pkt Round-0 flight paced over 20ms must
+	// measure ~30 Mbps via ACK-train dispersion rather than collapsing to 76KB/220ms = 2.8 Mbps!
+	sFast := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rttFast := &fakeRTT{minRTT: 220 * time.Millisecond, latest: 220 * time.Millisecond, srtt: 220 * time.Millisecond}
+	sFast.SetRTTStatsProvider(rttFast)
+	sFast.OnOWDFeedback(0)
+
+	t0 := monotime.Now()
+	const pkts = 64
+	for i := range pkts {
+		sentAt := t0.Add(time.Duration(i) * 312 * time.Microsecond) // ~20ms total send span
+		sFast.OnPacketSent(sentAt, congestion.ByteCount(i+1)*1200, congestion.PacketNumber(i+1), 1200, true)
+	}
+	// ACKs arrive in pairs spaced at the same 312us/pkt cadence starting at t0 + 220ms.
+	for i := 0; i < pkts; i += 2 {
+		ackAt := t0.Add(220*time.Millisecond + time.Duration(i+1)*312*time.Microsecond)
+		sFast.OnCongestionEventEx(congestion.ByteCount(pkts-i)*1200, ackAt, []congestion.AckedPacketInfo{
+			{PacketNumber: congestion.PacketNumber(i + 1), BytesAcked: 1200},
+			{PacketNumber: congestion.PacketNumber(i + 2), BytesAcked: 1200},
+		}, nil)
+	}
+	snapFast := sFast.Snapshot()
+	if snapFast.MaxBWBps < 3_000_000 { // >= 24 Mbps (vs old collapsed 2.8 Mbps!)
+		t.Fatalf("Round-0 ACK-train failed to prevent 220ms RTT Startup collapse: got MaxBWBps=%d B/s", snapFast.MaxBWBps)
+	}
+
+	// 2. Slow 5 Mbps (625 KB/s) bottleneck with 220ms RTT: ACKs stretch to ~123ms span so
+	// ACK-train must measure ~5 Mbps with ZERO overshoot!
+	sSlow := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	sSlow.SetRTTStatsProvider(rttFast)
+	sSlow.OnOWDFeedback(0)
+	for i := range pkts {
+		sentAt := t0.Add(time.Duration(i) * 312 * time.Microsecond)
+		sSlow.OnPacketSent(sentAt, congestion.ByteCount(i+1)*1200, congestion.PacketNumber(i+1), 1200, true)
+	}
+	for i := 0; i < pkts; i += 2 {
+		// 1200B / 625KB/s = 1.92ms per packet exit spacing from 5 Mbps bottleneck.
+		ackAt := t0.Add(220*time.Millisecond + time.Duration(i+1)*1920*time.Microsecond)
+		sSlow.OnCongestionEventEx(congestion.ByteCount(pkts-i)*1200, ackAt, []congestion.AckedPacketInfo{
+			{PacketNumber: congestion.PacketNumber(i + 1), BytesAcked: 1200},
+			{PacketNumber: congestion.PacketNumber(i + 2), BytesAcked: 1200},
+		}, nil)
+	}
+	snapSlow := sSlow.Snapshot()
+	if snapSlow.MaxBWBps < 450_000 || snapSlow.MaxBWBps > 750_000 {
+		t.Fatalf("slow 5 Mbps bottleneck ACK-train misestimated rate: got %d B/s (want ~625000)", snapSlow.MaxBWBps)
+	}
+
+	// 3. Compressed reverse ACKs (ackSpan < sendSpan/2) must NOT inflate bandwidth!
+	sComp := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	sComp.SetRTTStatsProvider(rttFast)
+	sComp.OnOWDFeedback(0)
+	for i := range pkts {
+		sentAt := t0.Add(time.Duration(i) * 312 * time.Microsecond)
+		sComp.OnPacketSent(sentAt, congestion.ByteCount(i+1)*1200, congestion.PacketNumber(i+1), 1200, true)
+	}
+	sComp.OnCongestionEventEx(pkts*1200, t0.Add(220*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1200}}, nil)
+	rest := make([]congestion.AckedPacketInfo, 0, pkts-1)
+	for i := 1; i < pkts; i++ {
+		rest = append(rest, congestion.AckedPacketInfo{PacketNumber: congestion.PacketNumber(i + 1), BytesAcked: 1200})
+	}
+	// All remaining 63 packets compressed into 2ms (< sendSpan/2 = 10ms) -> rejected!
+	sComp.OnCongestionEventEx((pkts-1)*1200, t0.Add(222*time.Millisecond), rest, nil)
+	if snapComp := sComp.Snapshot(); snapComp.MaxBWBps > 1_000_000 {
+		t.Fatalf("compressed ACKs inflated Round-0 MaxBWBps to %d B/s", snapComp.MaxBWBps)
+	}
+}
+
+func TestHighPhysicalLoss15PctDoesNotTriggerPolicerCollapse(t *testing.T) {
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 120 * time.Millisecond, latest: 121 * time.Millisecond, srtt: 121 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(0)
+
+	now := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 120 * time.Millisecond
+	s.minRTTStamp = now
+	s.state = StateStartup
+	// Simulate 4 Startup rounds growing cleanly at 15% persistent physical loss (3M -> 7M -> 16M -> 24M),
+	// followed by 4 steady ProbeBW Cruise rounds at 24 MB/s with 15% physical loss.
+	rates := []uint64{3_000_000, 7_000_000, 16_000_000, 24_000_000}
+	for r, deliv := range rates {
+		pace := uint64(float64(deliv) / 0.85)
+		s.pacingBps.Store(pace)
+		s.resetBWToLocked(deliv)
+		s.lastRoundDeliv = deliv
+		s.roundAcked, s.roundLost = 85, 15
+		s.stepRoundLocked(now.Add(time.Duration(r+1)*120*time.Millisecond), congestion.PacketNumber(100+r*100),
+			congestion.ByteCount(float64(deliv)*0.12), s.minRTT, rtt.srtt, rtt.latest, 0, 18, 36, 0.15, true)
+	}
+	s.enterProbeBWLocked(now.Add(600 * time.Millisecond))
+	s.probeAt = now.Add(30 * time.Second)
+	for r := range 4 {
+		s.pacingBps.Store(24_000_000)
+		s.lastRoundDeliv = 20_400_000 // 85% of 24 MB/s
+		s.roundAcked, s.roundLost = 85, 15
+		s.stepRoundLocked(now.Add(time.Duration(720+r*120)*time.Millisecond), congestion.PacketNumber(600+r*100),
+			congestion.ByteCount(24_000_000*0.12), s.minRTT, rtt.srtt, rtt.latest, 0, 18, 36, 0.15, true)
+	}
+	inPol := s.inPolicer
+	bw := s.maxBWBps
+	phys := s.physLossEst
+	s.mu.Unlock()
+
+	if inPol {
+		t.Fatalf("15%% pure physical loss falsely triggered inPolicer (bw=%d phys=%.3f)", bw, phys)
+	}
+	if bw < 20_000_000 || phys < 0.10 {
+		t.Fatalf("15%% pure physical loss collapsed bw=%d or failed to learn phys=%.3f", bw, phys)
+	}
+}
+
+func TestProbeBWSubUpEscalatesToStartupAndIdleResumeAndSmartProbeRTT(t *testing.T) {
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 80 * time.Millisecond, latest: 81 * time.Millisecond, srtt: 81 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(1)
+
+	now := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 80 * time.Millisecond
+	s.minRTTStamp = now
+	s.resetBWToLocked(10_000_000) // 80 Mbps
+	s.enterProbeBWLocked(now)
+	// 1. Clean ProbeBW subUp absorbing +25% with zero loss & low queue must escalate to StateStartup!
+	s.subState = subUp
+	s.upRounds = 1
+	s.fullBW = 10_000_000
+	s.pacingGain = probeUpGain
+	s.pacingBps.Store(12_500_000)
+	s.resetBWToLocked(12_500_000)
+	s.lastRoundDeliv = 12_500_000
+	s.roundAcked, s.roundLost = 100, 0
+	s.stepRoundLocked(now.Add(80*time.Millisecond), 200, 1_000_000, s.minRTT, rtt.srtt, rtt.latest, 1, 12, 30, 0, true)
+	escalated := s.state == StateStartup
+	s.mu.Unlock()
+	if !escalated {
+		t.Fatalf("expected clean +25%% ProbeBW subUp to escalate to StateStartup, got %s", s.Snapshot().State)
+	}
+
+	// 2. Idle resume >= 1.5s in ProbeBW must pull probeAt forward to <= 300ms.
+	s.mu.Lock()
+	s.enterProbeBWLocked(now)
+	s.probeAt = now.Add(5 * time.Second)
+	s.lastSendActiveAt = now
+	s.mu.Unlock()
+	resumeAt := now.Add(2 * time.Second)
+	s.OnPacketSent(resumeAt, 1400, 500, 1400, true)
+	s.mu.Lock()
+	wait := s.probeAt.Sub(resumeAt)
+	s.mu.Unlock()
+	if wait > 300*time.Millisecond {
+		t.Fatalf("idle resume did not pull probeAt forward: wait=%v (want <= 300ms)", wait)
+	}
+
+	// 3. ProbeRTT skips at most 1 consecutive blackout when queue<=2ms and latestRTT~=minRTT,
+	// then MUST enter StateProbeRTT on the next 10s expiry so minRTT / OWD baselines cannot freeze.
+	s.mu.Lock()
+	s.enterProbeBWLocked(resumeAt)
+	s.minRTTStamp = resumeAt
+	s.probeRTTSkips = 0
+	s.probeAt = resumeAt.Add(30 * time.Second)
+	later := resumeAt.Add(probeRTTInterval + time.Second)
+	s.roundAcked, s.roundLost = 100, 0
+	s.lastRoundDeliv = s.maxBWBps
+	s.stepRoundLocked(later, 600, 1_000_000, s.minRTT, rtt.srtt, rtt.latest, 1, 12, 30, 0, true)
+	skippedOnce := s.state == StateProbeBW && s.minRTTStamp == later && s.probeRTTSkips == 1
+	later2 := later.Add(probeRTTInterval + time.Second)
+	s.stepRoundLocked(later2, 700, 1_000_000, s.minRTT, rtt.srtt, rtt.latest, 1, 12, 30, 0, true)
+	enteredSecond := s.state == StateProbeRTT
+	s.mu.Unlock()
+	if !skippedOnce {
+		t.Fatalf("ProbeRTT should skip 1 blackout when queue<=2ms and latestRTT~=minRTT, got state=%s", s.Snapshot().State)
+	}
+	if !enteredSecond {
+		t.Fatalf("ProbeRTT must NOT skip more than 1 consecutive cycle (risk of freezing minRTT/OWD), got state=%s", s.Snapshot().State)
+	}
+
+	// 4. StateDrain must exit immediately per-ACK once postInFlight <= BDP (without waiting a full RTT).
+	s.mu.Lock()
+	s.enterDrainLocked()
+	s.roundEndPN = 9999 // round NOT ending on this ACK
+	s.mu.Unlock()
+	s.OnPacketSent(later2, 1400, 700, 1400, true)
+	s.OnCongestionEventEx(2800, later2.Add(10*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 700, BytesAcked: 1400}}, nil)
+	if st := s.Snapshot().State; st != "probe_bw" {
+		t.Fatalf("StateDrain failed to exit immediately per-ACK when postInFlight <= BDP, got %s", st)
+	}
+}
+
+func TestColdWakeupCompressedRound0HoldsRound1InitPaceAnd20PctLossSurvives(t *testing.T) {
+	// 1. Cold ARP / RRC wakeup: Round 0 sends 48 pkts over 24ms, ACKs return compressed in 1ms
+	// with zero loss & zero queue -> MaxBWBps stays honest, but Round-1 pacing holds initBps
+	// instead of collapsing to 1-2 Mbps!
+	s := NewSender(Config{IsServer: false, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 220 * time.Millisecond, latest: 220 * time.Millisecond, srtt: 220 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(0)
+
+	t0 := monotime.Now()
+	const pkts = 48
+	for i := range pkts {
+		s.OnPacketSent(t0.Add(time.Duration(i)*500*time.Microsecond), congestion.ByteCount(i+1)*1200, congestion.PacketNumber(i+1), 1200, true)
+	}
+	s.OnCongestionEventEx(pkts*1200, t0.Add(440*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1200}}, nil)
+	rest := make([]congestion.AckedPacketInfo, 0, pkts-1)
+	for i := 1; i < pkts; i++ {
+		rest = append(rest, congestion.AckedPacketInfo{PacketNumber: congestion.PacketNumber(i + 1), BytesAcked: 1200})
+	}
+	s.OnCongestionEventEx((pkts-1)*1200, t0.Add(441*time.Millisecond), rest, nil)
+	snap := s.Snapshot()
+	if snap.MaxBWBps > 1_000_000 {
+		t.Fatalf("compressed Round-0 should not inflate MaxBWBps, got %d", snap.MaxBWBps)
+	}
+	if snap.PacingBps < s.initBps {
+		t.Fatalf("lossless zero-queue wakeup Round-0 collapsed Round-1 PacingBps=%d below initBps=%d", snap.PacingBps, s.initBps)
+	}
+
+	// 2. 20% physical loss with a binomial 26% spike during ProbeBW subUp must NOT lock inPolicer!
+	s2 := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt2 := &fakeRTT{minRTT: 120 * time.Millisecond, latest: 120 * time.Millisecond, srtt: 120 * time.Millisecond}
+	s2.SetRTTStatsProvider(rtt2)
+	s2.OnOWDFeedback(0)
+	now := monotime.Now()
+	s2.mu.Lock()
+	s2.minRTT = 120 * time.Millisecond
+	s2.minRTTStamp = now
+	s2.state = StateStartup
+	// Round 0 at 20% physical loss must NOT trigger policerBurstDrop or blind FEC.
+	s2.roundCount = 1
+	s2.pacingBps.Store(4_000_000)
+	s2.lastRoundDeliv = 3_200_000
+	s2.roundAcked, s2.roundLost = 80, 20
+	s2.stepRoundLocked(now.Add(120*time.Millisecond), 100, 400_000, s2.minRTT, rtt2.srtt, rtt2.latest, 0, 18, 36, 0.20, true)
+	r0Cong := s2.congDropAtm.Load()
+	r0Phys := s2.physLossEst
+	// Cruise + ProbeUp with 26% binomial spike while delivery still scales above fullBW*1.08.
+	s2.enterProbeBWLocked(now.Add(240 * time.Millisecond))
+	s2.resetBWToLocked(20_000_000)
+	s2.subState = subUp
+	s2.upRounds = 1
+	s2.fullBW = 18_000_000
+	s2.pacingBps.Store(25_000_000)
+	s2.lastRoundDeliv = 19_600_000 // > 18M * 1.08 = 19.44M
+	s2.roundAcked, s2.roundLost = 74, 26
+	s2.stepRoundLocked(now.Add(360*time.Millisecond), 300, 2_400_000, s2.minRTT, rtt2.srtt, rtt2.latest, 0, 18, 36, 0.26, true)
+	inPol := s2.inPolicer
+	s2.mu.Unlock()
+	if r0Cong || r0Phys < 0.12 {
+		t.Fatalf("Round-0 20%% physical loss falsely triggered policerBurstDrop/congDrop=%v or missed phys=%.3f", r0Cong, r0Phys)
+	}
+	if inPol {
+		t.Fatal("20% physical loss with 26% ProbeUp binomial spike falsely locked inPolicer")
+	}
+
+	// 3. Mid-round Startup queue growth must ease pacing & exit to Drain even while roundMinRTT == minRTT.
+	s3 := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt3 := &fakeRTT{minRTT: 100 * time.Millisecond, latest: 100 * time.Millisecond, srtt: 100 * time.Millisecond}
+	s3.SetRTTStatsProvider(rtt3)
+	s3.OnOWDFeedback(0)
+	t3 := monotime.Now()
+	s3.mu.Lock()
+	s3.minRTT = 100 * time.Millisecond
+	s3.minRTTStamp = t3
+	s3.roundCount = 2
+	s3.roundEndPN = 9999
+	s3.roundMinRTT = 100 * time.Millisecond // packet #1 of round saw empty queue!
+	s3.startupBaseQ = 0
+	s3.resetBWToLocked(10_000_000)
+	s3.mu.Unlock()
+	// Now mid-round queue grows to 45ms (> highQ=33ms): pacing must ease to ~1.15x.
+	rtt3.latest = 145 * time.Millisecond
+	rtt3.srtt = 145 * time.Millisecond
+	s3.OnOWDFeedback(45)
+	s3.OnPacketSent(t3, 1400, 10, 1400, true)
+	s3.OnCongestionEventEx(200_000, t3.Add(145*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 10, BytesAcked: 1400}}, nil)
+	if pace := s3.Snapshot().PacingBps; pace > 13_000_000 {
+		t.Fatalf("mid-round Startup queue > highQ failed to ease pacing while roundMinRTT==minRTT: pace=%d", pace)
+	}
+	// Now mid-round queue jumps to 80ms (> 2*highQ=66ms): must immediately enter Drain!
+	rtt3.latest = 180 * time.Millisecond
+	rtt3.srtt = 180 * time.Millisecond
+	s3.OnOWDFeedback(80)
+	s3.OnPacketSent(t3.Add(5*time.Millisecond), 1400, 11, 1400, true)
+	s3.OnCongestionEventEx(200_000, t3.Add(185*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 11, BytesAcked: 1400}}, nil)
+	if st := s3.Snapshot().State; st != "drain" {
+		t.Fatalf("mid-round Startup queue > 2*highQ failed to enter drain while roundMinRTT==minRTT: state=%s", st)
+	}
+
+	// 4. Inside inPolicer Cruise, if a rate cut reduces delivery proportionally without reducing
+	// loss rate, CC must recognize physical loss and restore policerLockBW instead of ratcheting x0.85 -> 0.
+	s4 := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt4 := &fakeRTT{minRTT: 60 * time.Millisecond, latest: 60 * time.Millisecond, srtt: 60 * time.Millisecond}
+	s4.SetRTTStatsProvider(rtt4)
+	s4.OnOWDFeedback(0)
+	t4 := monotime.Now()
+	s4.mu.Lock()
+	s4.minRTT = 60 * time.Millisecond
+	s4.minRTTStamp = t4
+	s4.inPolicer = true
+	s4.policerLockBW = 20_000_000
+	s4.resetBWToLocked(20_000_000)
+	s4.enterProbeBWLocked(t4)
+	s4.probeAt = t4.Add(30 * time.Second)
+	// Trigger Cruise cut from 20MB/s -> 17MB/s while physLossEst is stale at 0 and real physical loss is 20%.
+	s4.policerStrikes = 1
+	s4.pacingBps.Store(20_000_000)
+	s4.prevRoundDeliv = 16_000_000
+	s4.lastRoundDeliv = 16_000_000
+	s4.roundAcked, s4.roundLost = 80, 20
+	s4.stepRoundLocked(t4.Add(60*time.Millisecond), 100, 1_200_000, s4.minRTT, rtt4.srtt, rtt4.latest, 0, 9, 27, 0.20, true)
+	// Next round at lowered 17MB/s: delivery drops proportionally to 13.6MB/s while loss stays 20%!
+	s4.pacingBps.Store(s4.policerLockBW)
+	s4.lastRoundDeliv = uint64(float64(s4.policerLockBW) * 0.80)
+	s4.roundAcked, s4.roundLost = 80, 20
+	s4.stepRoundLocked(t4.Add(120*time.Millisecond), 200, 1_000_000, s4.minRTT, rtt4.srtt, rtt4.latest, 0, 9, 27, 0.20, true)
+	restoredBW := s4.policerLockBW
+	learnedPhys := s4.physLossEst
+	exposedPhys := s4.policerPhysLoss
+	s4.mu.Unlock()
+	if restoredBW < 19_000_000 || !exposedPhys || learnedPhys < 0.15 {
+		t.Fatalf("inPolicer Cruise failed physical-loss invariance restore: bw=%d phys=%v est=%.2f", restoredBW, exposedPhys, learnedPhys)
+	}
+}
+
+func TestLoss20PctFECHoldStartupAndLongCruiseNoDecay(t *testing.T) {
+	// 1. Simulate Round-1 FEC-held low loss (1.8%) followed by Round-2 21.6% loss jump while
+	// delivery scales up, then CWND-limited Round-3 -> growing Round-4: must NOT lock inPolicer!
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 120 * time.Millisecond, latest: 121 * time.Millisecond, srtt: 121 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(0)
+	now := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 120 * time.Millisecond
+	s.minRTTStamp = now
+	s.state = StateStartup
+
+	// R1: 1/56 lost (FEC held others), ACK-train saw 4.1 MB/s (32.8 Mbps), deliv=1.46 MB/s.
+	s.roundCount = 1
+	s.resetBWToLocked(4_100_000)
+	s.pacingBps.Store(11_350_000)
+	s.roundStartPacing = 11_350_000
+	s.lastRoundDeliv = 1_460_000
+	s.roundAcked, s.roundLost = 55, 1
+	s.stepRoundLocked(now.Add(120*time.Millisecond), 100, 467_000, s.minRTT, rtt.srtt, rtt.latest, 0, 18, 36, 1.0/56.0, true)
+
+	// R2: held losses surface -> 21.6% loss, deliv grows +69% (1.46 -> 2.48 MB/s).
+	s.roundCount = 2
+	s.lastRoundDeliv = 2_480_000
+	s.roundAcked, s.roundLost = 305, 84
+	s.stepRoundLocked(now.Add(240*time.Millisecond), 500, 665_000, s.minRTT, rtt.srtt, rtt.latest, 0, 18, 36, 84.0/389.0, true)
+
+	// R3: deliv grows +73% (2.48 -> 4.28 MB/s) while CWND caps send rate well below 2.77x pacing.
+	s.roundCount = 3
+	s.lastRoundDeliv = 4_280_000
+	s.roundAcked, s.roundLost = 430, 123
+	s.stepRoundLocked(now.Add(360*time.Millisecond), 1050, 711_000, s.minRTT, rtt.srtt, rtt.latest, 0, 18, 36, 123.0/553.0, true)
+
+	if s.inPolicer {
+		s.mu.Unlock()
+		t.Fatalf("20%% physical loss with R1 FEC hold falsely locked inPolicer (phys=%.3f)", s.physLossEst)
+	}
+	if s.physLossEst < 0.14 {
+		s.mu.Unlock()
+		t.Fatalf("expected physLossEst >= 0.14 by R3, got %.3f", s.physLossEst)
+	}
+
+	// 2. Long uncongested ProbeBW Cruise (25 rounds > 2*bwWindowRounds) at 20% physical loss
+	// without probing must NOT decay maxBWBps geometrically via (1-p)^k.
+	s.resetBWToLocked(24_000_000) // 192 Mbps
+	s.enterProbeBWLocked(now.Add(500 * time.Millisecond))
+	s.probeAt = now.Add(60 * time.Second)
+	for r := range 25 {
+		s.roundCount++
+		pace := s.clampRate(uint64(float64(s.maxBWBps) * s.pacingGain))
+		s.pacingBps.Store(pace)
+		deliv := uint64(float64(pace) * 0.80)
+		s.recordBWSampleLocked(deliv)
+		s.lastRoundDeliv = deliv
+		s.roundAcked, s.roundLost = 800, 200
+		s.stepRoundLocked(now.Add(time.Duration(620+r*120)*time.Millisecond), congestion.PacketNumber(2000+r*1000),
+			congestion.ByteCount(float64(pace)*0.12), s.minRTT, rtt.srtt, rtt.latest, 0, 18, 36, 0.20, true)
+	}
+	cruiseBW := s.maxBWBps
+	s.mu.Unlock()
+	if cruiseBW < 22_500_000 {
+		t.Fatalf("25 rounds of 20%% physical-loss Cruise decayed maxBWBps to %d B/s (want >= 22.5 MB/s)", cruiseBW)
+	}
+
+	// 3. Even if inPolicer locked with confirmed physical loss, subUp must be able to climb
+	// instead of being mathematically trapped by 1.12 * (1 - 0.20) < 1.05.
+	s2 := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	s2.SetRTTStatsProvider(rtt)
+	s2.OnOWDFeedback(0)
+	s2.mu.Lock()
+	s2.minRTT = 120 * time.Millisecond
+	s2.minRTTStamp = now
+	s2.inPolicer = true
+	s2.policerPhysLoss = true
+	s2.physLossEst = 0.20
+	s2.policerLockBW = 10_000_000
+	s2.policerPeakBW = 10_000_000
+	s2.resetBWToLocked(10_000_000)
+	s2.enterProbeBWLocked(now)
+	s2.subState = subRefill
+	s2.roundAcked, s2.roundLost = 80, 20
+	s2.lastRoundDeliv = 8_000_000
+	s2.stepRoundLocked(now.Add(120*time.Millisecond), 100, 1_200_000, s2.minRTT, rtt.srtt, rtt.latest, 0, 18, 36, 0.20, true)
+	if s2.pacingGain < 1.18 {
+		s2.mu.Unlock()
+		t.Fatalf("inPolicer+policerPhysLoss subUp pacingGain=%.2f too low to climb under 20%% loss", s2.pacingGain)
+	}
+	s2.upRounds = 1
+	probePace := uint64(float64(s2.policerLockBW) * s2.pacingGain) // 12 MB/s
+	s2.pacingBps.Store(probePace)
+	s2.lastRoundDeliv = uint64(float64(probePace) * 0.80) // 9.6 MB/s (> 10M * 0.80 * 1.05 = 8.4M)
+	s2.roundAcked, s2.roundLost = 80, 20
+	s2.stepRoundLocked(now.Add(240*time.Millisecond), 200, 1_400_000, s2.minRTT, rtt.srtt, rtt.latest, 0, 18, 36, 0.20, true)
+	climbedBW := s2.policerLockBW
+	s2.mu.Unlock()
+	if climbedBW <= 10_500_000 {
+		t.Fatalf("inPolicer+policerPhysLoss failed to climb on clean 20%%-loss probe: lockBW=%d", climbedBW)
+	}
+}
+
+func TestHighBDPZeroLossMidRoundStartupExitPreservesBW(t *testing.T) {
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 160 * time.Millisecond, latest: 160 * time.Millisecond, srtt: 160 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(0)
+
+	t0 := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 160 * time.Millisecond
+	s.minRTTStamp = t0
+	s.roundCount = 8
+	s.roundEndPN = 99999
+	s.startupBaseQ = 0
+	s.resetBWToLocked(117_000_000) // 936 Mbps
+	s.lastRoundDeliv = 73_500_000  // single stretched mid-round ACK (588 Mbps)
+	s.mu.Unlock()
+
+	// At 160ms RTT, 2*highQ = 80ms. At 85ms queue (> 80ms) with ZERO drops, must enter Drain
+	// BEFORE overflowing a 1-BDP FIFO, WITHOUT slashing maxBWBps (936 Mbps) toward a single
+	// stretched 588 Mbps ACK sample.
+	rtt.latest = 245 * time.Millisecond
+	rtt.srtt = 245 * time.Millisecond
+	s.OnOWDFeedback(85)
+	s.OnPacketSent(t0, 1400, 10, 1400, true)
+	s.OnCongestionEventEx(20_000_000, t0.Add(245*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 10, BytesAcked: 1400}}, nil)
+	snap := s.Snapshot()
+	if snap.State != "drain" {
+		t.Fatalf("expected Drain at 85ms queue (> 2*highQ=80ms), got state=%s", snap.State)
+	}
+	if snap.MaxBWBps < 115_000_000 {
+		t.Fatalf("zero-loss mid-round Startup exit slashed MaxBWBps from 117MB/s to %d B/s", snap.MaxBWBps)
+	}
+}
+
+func TestFullDuplexRevQDrainPreventsBWOverestimateAndPreservesCWND(t *testing.T) {
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	// Base RTT=60ms; reverse upload holds 71ms queue while forward has 11ms queue (srtt=142ms).
+	rtt := &fakeRTT{minRTT: 60 * time.Millisecond, latest: 142 * time.Millisecond, srtt: 142 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(11)
+
+	t0 := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 60 * time.Millisecond
+	s.minRTTStamp = t0
+	s.resetBWToLocked(60_000_000) // 480 Mbps
+	s.enterProbeBWLocked(t0)
+	s.subState = subUp
+	s.pacingGain = probeUpGain
+	s.pacingBps.Store(75_000_000) // 600 Mbps probe on a 500 Mbps link
+	s.mu.Unlock()
+
+	// Seed deliveredAt/deliveredRevQ at t0 with revQ = 142 - 60 - 11 = 71ms.
+	s.OnPacketSent(t0, 1400, 1, 1400, true)
+	s.OnCongestionEventEx(1400, t0.Add(142*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1400}}, nil)
+
+	// Send 10.3 MB over 137ms (600 Mbps pacing), arriving at receiver over 165ms (500 Mbps link).
+	// Meanwhile reverse queue drains from 71ms -> 24ms (-47ms), compressing ackDt to 118ms!
+	tSendStart := t0.Add(143 * time.Millisecond)
+	s.OnPacketSent(tSendStart, 8_000_000, 2, 1400, true)
+	s.OnPacketSent(tSendStart.Add(137*time.Millisecond), 8_000_000, 3, 10_300_000, true)
+
+	rtt.latest = 118 * time.Millisecond
+	rtt.srtt = 118 * time.Millisecond
+	s.OnOWDFeedback(34) // 118 - 60 - 34 = 24ms revQ (dropped 47ms from 71ms!)
+	s.OnCongestionEventEx(10_300_000, t0.Add(142*time.Millisecond+118*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 3, BytesAcked: 10_300_000}}, nil)
+
+	snap := s.Snapshot()
+	// True link is 500 Mbps (62.5 MB/s); without revQ compensation, compressed ackDt=118ms
+	// and sendDt=137ms would inflate MaxBWBps to 75 MB/s (600 Mbps).
+	if snap.MaxBWBps > 66_000_000 {
+		t.Fatalf("reverse-queue drain ACK compression inflated MaxBWBps to %d B/s (want <= 66 MB/s)", snap.MaxBWBps)
+	}
+
+	// Verify pipeRTTLocked still preserves reverse ACK delay when forward OWD >= highQ (27ms):
+	// minRTT=60ms, fwdQ=40ms (>=27ms), revQ=100ms -> srtt=200ms -> pipeRTT must be ~160ms!
+	rtt.latest = 200 * time.Millisecond
+	rtt.srtt = 200 * time.Millisecond
+	s.OnOWDFeedback(40)
+	s.mu.Lock()
+	s.enterProbeBWLocked(t0.Add(500 * time.Millisecond))
+	pipeRTT := s.pipeRTTLocked(s.minRTT, rtt.srtt)
+	// Verify rising forward OWD during Startup does NOT hallucinate upward revQ from median lag.
+	s.lastOWDMs = 7
+	s.lastRevQ = 0
+	rtt.latest = 228 * time.Millisecond
+	rtt.srtt = 228 * time.Millisecond
+	s.owdMsAtom.Store(37)
+	s.owdAtNs.Store(time.Now().UnixNano())
+	s.owdAtRTTNs.Store(int64(228 * time.Millisecond))
+	risingRevQ := s.currentRevQLocked(160*time.Millisecond, 228*time.Millisecond, 228*time.Millisecond)
+	s.mu.Unlock()
+	if pipeRTT < 150*time.Millisecond {
+		t.Fatalf("pipeRTTLocked dropped reverse-path ACK delay when fwdQ>=highQ: got %v want ~160ms", pipeRTT)
+	}
+	if risingRevQ != 0 {
+		t.Fatalf("rising forward OWD hallucinated revQ=%v on unidirectional path (want 0)", risingRevQ)
+	}
+
+	// Verify unidirectional lagging OWD (RTT rising 200ms -> 220ms while OWD catches up 0ms -> 60ms)
+	// does NOT trigger revDrop ackDt inflation or deflate MaxBWBps.
+	s2 := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt2 := &fakeRTT{minRTT: 160 * time.Millisecond, latest: 200 * time.Millisecond, srtt: 200 * time.Millisecond}
+	s2.SetRTTStatsProvider(rtt2)
+	s2.OnOWDFeedback(0) // stale 0ms OWD while latestRTT is already 200ms
+	s2.mu.Lock()
+	s2.minRTT = 160 * time.Millisecond
+	s2.minRTTStamp = t0
+	s2.roundCount = 2
+	s2.resetBWToLocked(100_000_000)
+	s2.mu.Unlock()
+	s2.OnPacketSent(t0, 1400, 1, 1400, true)
+	s2.OnCongestionEventEx(1400, t0.Add(200*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1400}}, nil)
+	s2.OnPacketSent(t0.Add(201*time.Millisecond), 16_000_000, 2, 1400, true)
+	s2.OnPacketSent(t0.Add(201*time.Millisecond+100*time.Millisecond), 16_000_000, 3, 20_000_000, true)
+	// Now OWD catches up to 60ms while latestRTT rises to 220ms (unidirectional forward queue growth).
+	rtt2.latest = 220 * time.Millisecond
+	rtt2.srtt = 220 * time.Millisecond
+	s2.OnOWDFeedback(60)
+	s2.OnCongestionEventEx(20_000_000, t0.Add(200*time.Millisecond+160*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 3, BytesAcked: 20_000_000}}, nil)
+	// 20 MB over 160ms = 125 MB/s; if stale 40ms revQ had inflated ackDt to 200ms, it would drop to 100 MB/s.
+	if got := s2.Snapshot().MaxBWBps; got < 120_000_000 {
+		t.Fatalf("unidirectional lagging OWD falsely inflated ackDt and deflated MaxBWBps to %d B/s (want ~125 MB/s)", got)
+	}
+}
+
+func TestHighRateZeroLossPolicerBurstToCeilingJumpDoesNotPoisonPhysLoss(t *testing.T) {
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 20 * time.Millisecond, latest: 21 * time.Millisecond, srtt: 21 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(0)
+
+	t0 := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 20 * time.Millisecond
+	s.minRTTStamp = t0
+	s.roundCount = 2
+	s.prevRoundLoss = 0
+	s.prevRoundDeliv = 15_000_000 // 120 Mbps clean Round 2
+	s.resetBWToLocked(15_000_000)
+	s.pacingBps.Store(40_000_000)
+	s.roundStartPacing = 40_000_000
+
+	// Round 3: 0% -> 10% burst clip at 450 Mbps (delivery grew > 1.25x, zero queue).
+	// Must engage policerSmoothRounds, mute FEC (InCongDrop=true), and NOT poison physLossEst.
+	s.roundCount = 3
+	s.roundAcked = 90
+	s.roundLost = 10
+	s.lastRoundDeliv = 56_000_000
+	s.stepRoundLocked(t0.Add(20*time.Millisecond), 100, 1_500_000,
+		20*time.Millisecond, 21*time.Millisecond, 21*time.Millisecond, 1, 8, 26, 0.10, true)
+	r3Smooth := s.policerSmoothRounds
+	r3Phys := s.physLossEst
+	r3Cong := s.congDropAtm.Load()
+
+	// Round 4: micro-paced jump from 450 Mbps -> 900 Mbps hits 1000 Mbps policer ceiling (18% loss).
+	// Single growing high-loss round after suddenStartupPolicerClip must NOT clear policerSmoothRounds
+	// or poison physLossEst.
+	s.roundCount = 4
+	s.roundAcked = 82
+	s.roundLost = 18
+	s.roundStartPacing = 150_000_000
+	s.pacingBps.Store(150_000_000)
+	s.lastRoundDeliv = 112_000_000
+	s.stepRoundLocked(t0.Add(40*time.Millisecond), 200, 2_500_000,
+		20*time.Millisecond, 21*time.Millisecond, 21*time.Millisecond, 1, 8, 26, 0.18, true)
+	r4Smooth := s.policerSmoothRounds
+	r4Phys := s.physLossEst
+	s.mu.Unlock()
+
+	if r3Smooth == 0 || !r3Cong || r3Phys > 0.005 {
+		t.Fatalf("Round 3 0%%->10%% policer burst clip failed to engage smooth/mute FEC: smooth=%d cong=%v phys=%.3f", r3Smooth, r3Cong, r3Phys)
+	}
+	if r4Smooth == 0 || r4Phys > 0.005 {
+		t.Fatalf("Round 4 single burst->ceiling policer jump falsely cleared smooth or poisoned physLossEst: smooth=%d phys=%.3f", r4Smooth, r4Phys)
+	}
+}
+
+func TestPolicerMidRoundMuteAndProbeBWSawtoothBurstConfirmation(t *testing.T) {
+	// 1. Mid-round sudden 0% -> >=2% zero-queue policer burst clip must engage micro-pacing
+	// and mute FEC IMMEDIATELY before the round ends (preventing baselinePhysLoss poisoning).
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 20 * time.Millisecond, latest: 21 * time.Millisecond, srtt: 21 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(0)
+
+	t0 := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 20 * time.Millisecond
+	s.minRTTStamp = t0
+	s.roundCount = 3
+	s.roundEndPN = 99999 // mid-round
+	s.prevRoundLoss = 0
+	s.resetBWToLocked(50_000_000)
+	s.mu.Unlock()
+
+	for i := 1; i <= 50; i++ {
+		s.OnPacketSent(t0.Add(time.Duration(i)*100*time.Microsecond), 1_500_000, congestion.PacketNumber(i), 1400, true)
+	}
+	acked := make([]congestion.AckedPacketInfo, 0, 45)
+	lost := make([]congestion.LostPacketInfo, 0, 5)
+	for i := 1; i <= 50; i++ {
+		if i%10 == 0 {
+			lost = append(lost, congestion.LostPacketInfo{PacketNumber: congestion.PacketNumber(i), BytesLost: 1400})
+		} else {
+			acked = append(acked, congestion.AckedPacketInfo{PacketNumber: congestion.PacketNumber(i), BytesAcked: 1400})
+		}
+	}
+	s.OnCongestionEventEx(1_500_000, t0.Add(21*time.Millisecond), acked, lost)
+	if !s.InCongestionTailDrop() || s.PolicerPacingRate() == 0 {
+		t.Fatalf("mid-round 0%%->10%% policer clip failed to mute FEC / engage micro-pacing: cong=%v pace=%d",
+			s.InCongestionTailDrop(), s.PolicerPacingRate())
+	}
+
+	// 1b. Low-rate / app-limited 4 Mbps flow (e.g. Gate 1 UDP) experiencing a sudden 0% -> 6%
+	// physical burst loss must NEVER trigger mid-round policer muting or blind FEC!
+	sLow := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rttLow := &fakeRTT{minRTT: 120 * time.Millisecond, latest: 121 * time.Millisecond, srtt: 121 * time.Millisecond}
+	sLow.SetRTTStatsProvider(rttLow)
+	sLow.OnOWDFeedback(0)
+	sLow.mu.Lock()
+	sLow.minRTT = 120 * time.Millisecond
+	sLow.minRTTStamp = t0
+	sLow.roundCount = 2
+	sLow.roundEndPN = 99999
+	sLow.prevRoundLoss = 0
+	sLow.resetBWToLocked(500_000) // 4 Mbps
+	sLow.pacingBps.Store(1_400_000)
+	sLow.mu.Unlock()
+	for i := 1; i <= 50; i++ {
+		sLow.OnPacketSent(t0.Add(time.Duration(i)*2*time.Millisecond), 20*1200, congestion.PacketNumber(i), 1200, true)
+	}
+	lowAcked := make([]congestion.AckedPacketInfo, 0, 47)
+	lowLost := make([]congestion.LostPacketInfo, 0, 3)
+	for i := 1; i <= 50; i++ {
+		if i <= 3 {
+			lowLost = append(lowLost, congestion.LostPacketInfo{PacketNumber: congestion.PacketNumber(i), BytesLost: 1200})
+		} else {
+			lowAcked = append(lowAcked, congestion.AckedPacketInfo{PacketNumber: congestion.PacketNumber(i), BytesAcked: 1200})
+		}
+	}
+	sLow.OnCongestionEventEx(20*1200, t0.Add(121*time.Millisecond), lowAcked, lowLost)
+	if sLow.InCongestionTailDrop() || sLow.PolicerPacingRate() != 0 {
+		t.Fatalf("low-rate 4 Mbps physical loss falsely triggered policer FEC mute: cong=%v pace=%d",
+			sLow.InCongestionTailDrop(), sLow.PolicerPacingRate())
+	}
+
+	// 2. In ProbeBW, if turning micro-pacing off reproduces a zero-queue burst clip
+	// (burstPolicerHits >= 2), CC must lock inPolicer permanently and keep FEC muted instead
+	// of oscillating 2ms bursts <-> 4 smooth rounds.
+	s2 := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	s2.SetRTTStatsProvider(rtt)
+	s2.OnOWDFeedback(0)
+	s2.mu.Lock()
+	s2.minRTT = 20 * time.Millisecond
+	s2.minRTTStamp = t0
+	s2.roundCount = 5
+	s2.prevRoundLoss = 0
+	s2.resetBWToLocked(120_000_000) // 960 Mbps
+	s2.enterProbeBWLocked(t0)
+	s2.probeAt = t0.Add(30 * time.Second)
+	s2.burstPolicerHits = 1 // Startup already observed 1 burst clip earlier
+	s2.pacingBps.Store(120_000_000)
+	s2.lastRoundDeliv = 108_000_000 // 10% unsmoothed burst drop
+	s2.roundAcked, s2.roundLost = 90, 10
+	s2.stepRoundLocked(t0.Add(40*time.Millisecond), 500, 2_400_000,
+		20*time.Millisecond, 21*time.Millisecond, 21*time.Millisecond, 0, 8, 26, 0.10, true)
+	locked := s2.inPolicer
+	cong := s2.congDropAtm.Load()
+	lockBW := s2.policerLockBW
+	s2.mu.Unlock()
+	if !locked || !cong || lockBW < 110_000_000 {
+		t.Fatalf("repeated ProbeBW burst clip failed to confirm inPolicer cleanly: locked=%v cong=%v lockBW=%d", locked, cong, lockBW)
+	}
+}
+
+func TestRound0BurstLossACKTrainPreventsLowRatePolicerCollapse(t *testing.T) {
+	// 500 Mbps / 120ms RTT link experiencing a 22% Round-0 burst loss (e.g. GE burst=6):
+	// Round-0 ACK-train dispersion must remain active (<=32% loss) so measured BW stays
+	// ~28-30 Mbps instead of collapsing to CWND-diluted IW/120ms (~4 Mbps) and locking inPolicer.
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 120 * time.Millisecond, latest: 121 * time.Millisecond, srtt: 121 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(0)
+
+	t0 := monotime.Now()
+	const pkts = 64
+	for i := range pkts {
+		sentAt := t0.Add(time.Duration(i) * 312 * time.Microsecond)
+		s.OnPacketSent(sentAt, congestion.ByteCount(i+1)*1200, congestion.PacketNumber(i+1), 1200, true)
+	}
+	// Drop a 14-packet burst (21.9% loss) in the middle; surviving 50 packets arrive over 20ms.
+	for i := 0; i < pkts; i += 2 {
+		ackAt := t0.Add(120*time.Millisecond + time.Duration(i+1)*312*time.Microsecond)
+		var acked []congestion.AckedPacketInfo
+		var lost []congestion.LostPacketInfo
+		for j := i; j < i+2; j++ {
+			pn := congestion.PacketNumber(j + 1)
+			if j >= 20 && j < 34 {
+				lost = append(lost, congestion.LostPacketInfo{PacketNumber: pn, BytesLost: 1200})
+			} else {
+				acked = append(acked, congestion.AckedPacketInfo{PacketNumber: pn, BytesAcked: 1200})
+			}
+		}
+		s.OnCongestionEventEx(congestion.ByteCount(pkts-i)*1200, ackAt, acked, lost)
+	}
+	snap := s.Snapshot()
+	if snap.InPolicer {
+		t.Fatalf("Round-0 22%% burst loss falsely locked inPolicer: %+v", snap)
+	}
+	if snap.MaxBWBps < 2_500_000 { // >= 20 Mbps (vs collapsed 4 Mbps)
+		t.Fatalf("Round-0 22%% burst loss collapsed MaxBWBps to %d B/s (want >= 2.5 MB/s)", snap.MaxBWBps)
+	}
+}
+
+func TestInPolicerPhysLossClimbsUnderBinomialVariance(t *testing.T) {
+	// On a 20 Mbps / 120ms / 20% physical-loss link (~135 pkts/round, sigma=3.4%),
+	// a +1.2-sigma probe round (24% loss) must STILL climb policerLockBW instead of
+	// being rejected by excessLoss < 2% or slashed by probeUpPolicer.
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 120 * time.Millisecond, latest: 122 * time.Millisecond, srtt: 122 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(0)
+
+	now := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 120 * time.Millisecond
+	s.minRTTStamp = now
+	s.inPolicer = true
+	s.policerPhysLoss = true
+	s.physLossEst = 0.20
+	s.policerLockBW = 1_600_000 // ~12.8 Mbps
+	s.policerPeakBW = 1_600_000
+	s.resetBWToLocked(1_600_000)
+	s.enterProbeBWLocked(now)
+	s.subState = subUp
+	s.upRounds = 1
+	s.pacingGain = 1.20
+	probePace := uint64(float64(s.policerLockBW) * 1.20) // 1.92 MB/s
+	s.pacingBps.Store(probePace)
+	// 24% random loss (+4% binomial fluctuation above 20% mean): delivers 76% of 1.92 MB/s = 1.459 MB/s
+	// (> 1.6 MB/s * 0.80 * 1.05 = 1.344 MB/s).
+	s.lastRoundDeliv = uint64(float64(probePace) * 0.76)
+	s.roundAcked, s.roundLost = 103, 32
+	s.stepRoundLocked(now.Add(120*time.Millisecond), 200, 240_000, s.minRTT, rtt.srtt, rtt.latest, 0, 18, 36, 32.0/135.0, true)
+	climbedBW := s.policerLockBW
+	s.mu.Unlock()
+
+	if climbedBW <= 1_650_000 {
+		t.Fatalf("inPolicer+policerPhysLoss failed to climb under +4%% binomial variance: lockBW=%d", climbedBW)
+	}
+}
+
+func TestStartupConfirmedRevQPreventsAsymmetricDuplexStarvation(t *testing.T) {
+	// 1. Asymmetric full-duplex (500M DL + 100M UL, minRTT=60ms): UL saturates reverse path
+	// to 120ms revQ (srtt=180ms) while DL forward OWD stays 1ms (< targetQ=9ms) across >=2
+	// fresh OWD feedbacks. Startup CWND must expand to cover min(gain,1.45)*(minRTT+revQ)
+	// while pipeRTTLocked remains pinned to minRTT.
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 60 * time.Millisecond, latest: 180 * time.Millisecond, srtt: 180 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	t0 := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 60 * time.Millisecond
+	s.minRTTStamp = t0
+	s.roundCount = 2
+	s.resetBWToLocked(20_000_000) // 160 Mbps mid-Startup
+	s.mu.Unlock()
+
+	for i := range 2 {
+		s.OnOWDFeedback(1)
+		pn := congestion.PacketNumber(i + 1)
+		s.OnPacketSent(t0.Add(time.Duration(i*30)*time.Millisecond), 2_000_000, pn, 1400, true)
+		s.OnCongestionEventEx(2_000_000, t0.Add(time.Duration(180+i*30)*time.Millisecond),
+			[]congestion.AckedPacketInfo{{PacketNumber: pn, BytesAcked: 1400}}, nil)
+	}
+	s.mu.Lock()
+	pipeStartup := s.pipeRTTLocked(s.minRTT, rtt.srtt)
+	cwndStartup := s.getCwndLocked()
+	s.mu.Unlock()
+	if pipeStartup != 60*time.Millisecond {
+		t.Fatalf("pipeRTTLocked must remain at minRTT (60ms) in Startup, got %v", pipeStartup)
+	}
+	// Without revQ expansion, CWND would be 20MB/s * 0.06s * 2.0 = 2.4 MB (< 1.0x over 180ms = 3.6 MB!).
+	// With confirmed revQ=119ms, CWND must be >= 20MB/s * 0.179s * 1.45 ~= 5.19 MB!
+	if cwndStartup < 4_800_000 {
+		t.Fatalf("confirmed asymmetric duplex revQ failed to prevent Startup CWND starvation: cwnd=%d", cwndStartup)
+	}
+
+	// 2. Symmetric jitter (minRTT=100ms, srtt=120ms, owd=20ms, latestRTT spikes to 140ms)
+	// in bandwidth priority (targetQ=35ms) must NOT trigger startupRevQ expansion.
+	sj := NewSender(Config{IsServer: true, Priority: PriorityBandwidth})
+	rttJ := &fakeRTT{minRTT: 100 * time.Millisecond, latest: 140 * time.Millisecond, srtt: 120 * time.Millisecond}
+	sj.SetRTTStatsProvider(rttJ)
+	sj.mu.Lock()
+	sj.minRTT = 100 * time.Millisecond
+	sj.minRTTStamp = t0
+	sj.roundCount = 2
+	sj.resetBWToLocked(20_000_000)
+	sj.mu.Unlock()
+	for i := range 3 {
+		sj.OnOWDFeedback(20)
+		pn := congestion.PacketNumber(i + 1)
+		sj.OnPacketSent(t0.Add(time.Duration(i*30)*time.Millisecond), 2_000_000, pn, 1400, true)
+		sj.OnCongestionEventEx(2_000_000, t0.Add(time.Duration(140+i*30)*time.Millisecond),
+			[]congestion.AckedPacketInfo{{PacketNumber: pn, BytesAcked: 1400}}, nil)
+	}
+	sj.mu.Lock()
+	jitStreak := sj.startupRevQStreak
+	sj.mu.Unlock()
+	if jitStreak != 0 {
+		t.Fatalf("symmetric jitter falsely triggered startupRevQStreak=%d (want 0)", jitStreak)
+	}
+}

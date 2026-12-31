@@ -569,3 +569,115 @@ func TestControllerPreservesRealPhysicalLossUnderCongestionTailDropSmallACKs(t *
 		t.Fatalf("excess congestion spike inflated FEC redundancy to %.3f (want <= 0.35)", rAfterSpike)
 	}
 }
+
+func TestTrackDecoderRecoveryQueuePreservesHighRateMaskOverflow(t *testing.T) {
+	dec := NewTrackDecoder(TrackStream)
+	// Recover symbols >64 IDs apart before QFAST_FEEDBACK is drained even once (simulates 500M-2G burst).
+	dec.noteRecovered(100)
+	dec.noteRecovered(102)
+	dec.noteRecovered(200) // > 100+63 -> must push {100, mask=0b101} to recQueue instead of dropping!
+	dec.noteRecovered(300) // > 200+63 -> must push {200, mask=0b1} to recQueue!
+
+	seen := map[uint64]bool{}
+	for range 12 {
+		base, mask, ok := dec.DrainRecovered()
+		if !ok {
+			break
+		}
+		for i := range uint64(64) {
+			if mask&(uint64(1)<<i) != 0 {
+				seen[base+i] = true
+			}
+		}
+	}
+	for _, want := range []uint64{100, 102, 200, 300} {
+		if !seen[want] {
+			t.Fatalf("recovered symbol %d was silently dropped from recMask queue (seen=%v)", want, seen)
+		}
+	}
+
+	// Regression: after DrainRecovered sends sym 500, recovering unsent sym 510 and then
+	// jumping to sym 620 (diff=120 >= 64) must preserve sym 510 in recQueue, AND a delayed
+	// out-of-order recovery of sym 540 (< recBase=620, back=80 >= 64) must also be preserved!
+	dec2 := NewTrackDecoder(TrackStream)
+	dec2.noteRecovered(500)
+	if _, _, ok := dec2.DrainRecovered(); !ok {
+		t.Fatal("expected initial DrainRecovered to succeed")
+	}
+	dec2.noteRecovered(510) // unsent bit added to partially drained window
+	dec2.noteRecovered(620) // diff=120 >= 64 -> must queue window containing 510
+	dec2.noteRecovered(540) // delayed symID < recBase (back=80 >= 64) -> must also queue
+
+	seen2 := map[uint64]bool{}
+	for range 16 {
+		base, mask, ok := dec2.DrainRecovered()
+		if !ok {
+			break
+		}
+		for i := range uint64(64) {
+			if mask&(uint64(1)<<i) != 0 {
+				seen2[base+i] = true
+			}
+		}
+	}
+	for _, want := range []uint64{510, 540, 620} {
+		if !seen2[want] {
+			t.Fatalf("unsent/out-of-order recovered symbol %d was dropped (seen=%v)", want, seen2)
+		}
+	}
+}
+
+func TestControllerSplitACKBurstAndCleanShortWinDecay(t *testing.T) {
+	ctrl := NewController(ControllerConfig{Enabled: true, Priority: PriorityZeroRetx})
+	now := time.Now()
+	// Simulate 4-packet contiguous bursts split across 4 consecutive ACKs: (1,1),(1,0),(1,0),(1,0).
+	for b := range 4 {
+		ctrl.OnWireOutcomes(now, 40, 1, 1, false, 100*time.Millisecond)
+		now = now.Add(5 * time.Millisecond)
+		for range 3 {
+			ctrl.OnWireOutcomes(now, 2, 1, 0, false, 100*time.Millisecond)
+			now = now.Add(2 * time.Millisecond)
+		}
+		_ = b
+	}
+	_, burst := ctrl.EstimatedLoss(now)
+	if burst < 2.5 {
+		t.Fatalf("split-ACK 4-packet burst underreported meanBurst=%.2f (want >= 2.5)", burst)
+	}
+	// Following an overwhelmingly clean high-rate short window (<0.25% loss over >=768 packets)
+	// once the old burst has aged past shortWin (240ms) while still inside medWin (2000ms),
+	// stale burst memory must not keep redundancy inflated.
+	now = now.Add(350 * time.Millisecond)
+	ctrl.OnWireOutcomes(now, 900, 1, 1, false, 20*time.Millisecond)
+	pAfter, burstAfter := ctrl.EstimatedLoss(now)
+	if burstAfter > 1.5 || pAfter > 0.05 {
+		t.Fatalf("clean high-rate short window failed to decay stale spike: pEst=%.4f burst=%.2f", pAfter, burstAfter)
+	}
+}
+
+func TestControllerHighRateIsolatedBlipFastDecayToZero(t *testing.T) {
+	// Isolated <0.1% blip on a 2 Gbps link (9 lost out of 13865 = 0.065%) followed by
+	// >=2048 consecutive clean packets must decay to 0% immediately (even within 20ms < 400ms)
+	// so full UDP_SEGMENT GSO resumes without stalling throughput for 400ms.
+	ctrl := NewController(ControllerConfig{Enabled: true, Priority: PriorityZeroRetx})
+	now := time.Now()
+	ctrl.OnWireOutcomes(now, 13856, 9, 2, false, 80*time.Millisecond)
+	now = now.Add(15 * time.Millisecond)
+	ctrl.OnWireOutcomes(now, 2500, 0, 0, false, 80*time.Millisecond)
+	rBlip, _, _, _ := ctrl.Redundancy(TrackStream, now, 20000)
+	if rBlip != 0 {
+		t.Fatalf("isolated 0.065%% blip followed by 2500 clean packets failed fast decay: r=%.4f", rBlip)
+	}
+
+	// Genuine 0.3% persistent physical loss (42 / 14000) must stay protected!
+	ctrl03 := NewController(ControllerConfig{Enabled: true, Priority: PriorityZeroRetx})
+	t0 := time.Now()
+	for range 10 {
+		ctrl03.OnWireOutcomes(t0, 1396, 4, 4, false, 80*time.Millisecond)
+		t0 = t0.Add(20 * time.Millisecond)
+	}
+	r03, _, _, _ := ctrl03.Redundancy(TrackStream, t0, 20000)
+	if r03 <= 0.01 {
+		t.Fatalf("genuine 0.3%% physical loss lost FEC protection: r=%.4f", r03)
+	}
+}

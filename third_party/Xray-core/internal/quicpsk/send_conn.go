@@ -92,6 +92,28 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	return err
 }
 
+type batchPacketWriter interface {
+	WritePacketBatch(b []byte, addr net.Addr, packetInfoOOB []byte, segSize uint16, ecn protocol.ECN) (int, error)
+}
+
+type batchSendConn interface {
+	WriteBatch(b []byte, segSize uint16, ecn protocol.ECN) error
+}
+
+func (c *sconn) WriteBatch(p []byte, segSize uint16, ecn protocol.ECN) error {
+	bw, ok := c.rawConn.(batchPacketWriter)
+	if !ok {
+		return c.Write(p, segSize, ecn)
+	}
+	ai := c.remoteAddrInfo.Load()
+	_, err := bw.WritePacketBatch(p, ai.addr, ai.oob, segSize, ecn)
+	if err != nil && !c.wroteFirstPacket && isPermissionError(err) {
+		_, err = bw.WritePacketBatch(p, ai.addr, ai.oob, segSize, ecn)
+	}
+	c.wroteFirstPacket = true
+	return err
+}
+
 func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) error {
 	_, err := c.WritePacket(p, addr, oob, gsoSize, ecn)
 	if err != nil && !c.wroteFirstPacket && isPermissionError(err) {

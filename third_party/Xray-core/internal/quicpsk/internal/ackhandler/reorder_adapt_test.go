@@ -113,3 +113,41 @@ func TestPSKSequentialPNAndAdaptiveAckFrequency(t *testing.T) {
 		t.Fatalf("expected adaptive ACK decimation to coalesce 160 high-rate packets into <=24 ACKs, got %d", bulkAcks)
 	}
 }
+
+func TestRecordLostRun1RTTPreservesHighBitsOnDelayedOldLoss(t *testing.T) {
+	h := NewSentPacketHandler(
+		0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false,
+		func(protocol.PacketNumber) {}, protocol.PerspectiveClient, false, nil, utils.DefaultLogger,
+	).(*sentPacketHandler)
+
+	// Record losses 105..232 so lostRunBase advances to 105 and bit for 232 sits at the top of lostRunHi.
+	if d := h.recordLostRun1RTT(105); d != 1 {
+		t.Fatalf("expected +1 for initial lost pn=105, got %d", d)
+	}
+	if d := h.recordLostRun1RTT(232); d != 1 {
+		t.Fatalf("expected +1 for new lost pn=232, got %d", d)
+	}
+	// Delayed FEC CanStillRecover failure for pn=100 (< lostRunBase=105) MUST NOT shift
+	// lostRunBase backwards and erase pn=232 from lostRunHi!
+	if d := h.recordLostRun1RTT(100); d != 1 {
+		t.Fatalf("expected +1 for isolated old pn=100, got %d", d)
+	}
+	// Now pn=233 arrives immediately adjacent to pn=232 -> MUST extend pn=232's run (delta=0)!
+	if d := h.recordLostRun1RTT(233); d != 0 {
+		t.Fatalf("delayed old loss erased high-PN bit: expected 0 extending pn=232->233, got %d", d)
+	}
+	// Contiguous burst split across calls: 234, 235 extend the same run.
+	if d := h.recordLostRun1RTT(234); d != 0 {
+		t.Fatalf("expected 0 extending pn=233->234, got %d", d)
+	}
+	// Adjacent to base (pn == lostRunBase-1 when base bit is set) returns 0 without shifting backwards.
+	h.lostRunBase = 500
+	h.lostRunLo = 1
+	h.lostRunHi = 1 << 63
+	if d := h.recordLostRun1RTT(499); d != 0 {
+		t.Fatalf("expected 0 for pn adjacent below base, got %d", d)
+	}
+	if h.lostRunBase != 500 || h.lostRunHi != (1<<63) {
+		t.Fatalf("expected lostRunBase/lostRunHi unchanged, got base=%d hi=%#x", h.lostRunBase, h.lostRunHi)
+	}
+}

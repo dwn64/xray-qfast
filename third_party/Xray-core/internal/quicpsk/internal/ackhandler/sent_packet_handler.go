@@ -114,10 +114,13 @@ type sentPacketHandler struct {
 	adaptiveReorderTime   time.Duration
 	adaptiveReorderTimeAt monotime.Time
 
-	fecHooks        FECHooks
-	fecSrcBySym     [2]map[uint64]protocol.PacketNumber
-	lastLostCount   int
-	lastLostRuns    int
+	fecHooks      FECHooks
+	fecSrcBySym   [2]map[uint64]protocol.PacketNumber
+	lastLostCount int
+	lastLostRuns  int
+	lostRunBase   protocol.PacketNumber
+	lostRunLo     uint64
+	lostRunHi     uint64
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -187,6 +190,7 @@ func NewSentPacketHandler(
 		connStats:                      connStats,
 		congestion:                     congestion,
 		ignorePacketsBelow:             ignorePacketsBelow,
+		lostRunBase:                    protocol.InvalidPacketNumber,
 		perspective:                    pers,
 		qlogger:                        qlogger,
 		logger:                         logger,
@@ -522,13 +526,15 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		}
 	}
 
-	if encLevel == protocol.Encryption1RTT && h.fecHooks != nil && (wireAcked > 0 || h.lastLostCount > 0) {
-		h.fecHooks.OnWireOutcomes(rcvTime.ToTime(), wireAcked, h.lastLostCount, h.lastLostRuns, h.rttStats.SmoothedRTT())
-	}
-
 	if cex, ok := h.getCongestionControl().(congestion.SendAlgorithmEx); ok &&
 		(len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0) {
 		cex.OnCongestionEventEx(priorInFlight, rcvTime, h.ackedPacketsInfo, h.lostPacketsInfo)
+	}
+
+	// Update FEC wire outcomes AFTER CC processes this ACK so InCongestionTailDrop()
+	// reflects the current window's congestion/policer classification without 1-RTT lag.
+	if encLevel == protocol.Encryption1RTT && h.fecHooks != nil && (wireAcked > 0 || h.lastLostCount > 0) {
+		h.fecHooks.OnWireOutcomes(rcvTime.ToTime(), wireAcked, h.lastLostCount, h.lastLostRuns, h.rttStats.SmoothedRTT())
 	}
 
 	// detect spurious losses for application data packets, if the ACK was not reordered
@@ -606,9 +612,9 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime mon
 	}
 	if h.reorderAdaptEnabled.Load() {
 		if maxPacketReordering > 0 {
-			// Cellular/5G (RLC-AM/HARQ) and ECMP links can reorder 50-200 packets with 0% real loss.
-			// Widen the packet reordering threshold based on verified spurious-loss ACK arrivals.
-			const maxAdaptiveReorderPkt = 256
+			// Cellular/5G (RLC-AM/HARQ), ECMP, and high-rate +/-30ms jitter links can reorder
+			// >256 packets with 0% real loss. Widen packet reordering threshold on verified spurious losses.
+			const maxAdaptiveReorderPkt = 512
 			want := min(int64(maxPacketReordering)+16, maxAdaptiveReorderPkt)
 			if want > h.adaptiveReorderPkt {
 				h.adaptiveReorderPkt = want
@@ -1006,6 +1012,67 @@ func (h *sentPacketHandler) DisablePacketNumberSkipping() {
 	}
 }
 
+func (h *sentPacketHandler) hasLostRunBit(pn protocol.PacketNumber) bool {
+	if h.lostRunBase == protocol.InvalidPacketNumber || pn < h.lostRunBase {
+		return false
+	}
+	off := uint64(pn - h.lostRunBase)
+	if off < 64 {
+		return (h.lostRunLo & (uint64(1) << off)) != 0
+	}
+	if off < 128 {
+		return (h.lostRunHi & (uint64(1) << (off - 64))) != 0
+	}
+	return false
+}
+
+// recordLostRun1RTT updates a 128-bit monotonic sliding lost-PN bitmap, returning +1 for
+// a new isolated lost run or 0 when pn duplicates, extends, or bridges an already-recorded
+// adjacent lost packet (across split ACKs or FEC CanStillRecover holds). Never shifts the
+// bitmap backwards so delayed older losses never erase recent high-PN burst state.
+func (h *sentPacketHandler) recordLostRun1RTT(pn protocol.PacketNumber) int {
+	if h.lostRunBase == protocol.InvalidPacketNumber {
+		h.lostRunBase = pn
+		h.lostRunLo = 1
+		h.lostRunHi = 0
+		return 1
+	}
+	if pn < h.lostRunBase {
+		if pn == h.lostRunBase-1 && (h.lostRunLo&1) != 0 {
+			return 0
+		}
+		return 1
+	}
+	if pn >= h.lostRunBase+128 {
+		shift := uint64(pn - (h.lostRunBase + 127))
+		if shift >= 128 {
+			h.lostRunLo, h.lostRunHi = 0, 0
+		} else if shift >= 64 {
+			h.lostRunLo = h.lostRunHi >> (shift - 64)
+			h.lostRunHi = 0
+		} else {
+			h.lostRunLo = (h.lostRunLo >> shift) | (h.lostRunHi << (64 - shift))
+			h.lostRunHi >>= shift
+		}
+		h.lostRunBase += protocol.PacketNumber(shift)
+	}
+	if h.hasLostRunBit(pn) {
+		return 0
+	}
+	hasPrev := pn > 0 && h.hasLostRunBit(pn-1)
+	hasNext := h.hasLostRunBit(pn + 1)
+	off := uint64(pn - h.lostRunBase)
+	if off < 64 {
+		h.lostRunLo |= uint64(1) << off
+	} else if off < 128 {
+		h.lostRunHi |= uint64(1) << (off - 64)
+	}
+	if !hasPrev && !hasNext {
+		return 1
+	}
+	return 0
+}
+
 func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protocol.EncryptionLevel) {
 	h.lostPacketsInfo = h.lostPacketsInfo[:0]
 	h.lastLostCount, h.lastLostRuns = 0, 0
@@ -1155,10 +1222,14 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 				if !p.IsPathMTUProbePacket {
 					cc.OnCongestionEvent(pn, p.Length, priorInFlight)
 					h.lastLostCount++
-					if prevLostPN == protocol.InvalidPacketNumber || pn != prevLostPN+1 {
-						h.lastLostRuns++
+					if encLevel == protocol.Encryption1RTT {
+						h.lastLostRuns += h.recordLostRun1RTT(pn)
+					} else {
+						if prevLostPN == protocol.InvalidPacketNumber || pn != prevLostPN+1 {
+							h.lastLostRuns++
+						}
+						prevLostPN = pn
 					}
-					prevLostPN = pn
 				}
 				h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
 					PacketNumber: congestionExt.PacketNumber(pn),
@@ -1194,13 +1265,12 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		}
 		// Early retransmit or time loss detection
 		h.detectLostPackets(now, encLevel)
-		if encLevel == protocol.Encryption1RTT && h.fecHooks != nil && h.lastLostCount > 0 {
-			h.fecHooks.OnWireOutcomes(now.ToTime(), 0, h.lastLostCount, h.lastLostRuns, h.rttStats.SmoothedRTT())
-		}
-
 		if cex, ok := h.getCongestionControl().(congestion.SendAlgorithmEx); ok &&
 			len(h.lostPacketsInfo) != 0 {
 			cex.OnCongestionEventEx(priorInFlight, now, nil, h.lostPacketsInfo)
+		}
+		if encLevel == protocol.Encryption1RTT && h.fecHooks != nil && h.lastLostCount > 0 {
+			h.fecHooks.OnWireOutcomes(now.ToTime(), 0, h.lastLostCount, h.lastLostRuns, h.rttStats.SmoothedRTT())
 		}
 		return nil
 	}

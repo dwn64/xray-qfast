@@ -2835,6 +2835,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 	buf := getLargePacketBuffer()
 	maxSize := c.maxPacketSize()
 	var gsoSize protocol.ByteCount
+	hasFECSource := false
 	pp, _ := c.packer.(*packetPacker)
 	if pp != nil {
 		defer pp.SetFECFullMaxPacketSize(0)
@@ -2849,7 +2850,8 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 			// frame that may require the full connection maxPacketSize.
 			if (c.qfastFEC != nil && c.qfastFEC.HasPendingRepairs()) ||
 				(c.datagramQueue != nil && c.datagramQueue.Peek() != nil) {
-				c.sendQueue.SendPaced(buf, uint16(gsoSize), ecn, c.sentPacketHandler.PolicerPacingRate())
+				policerRate := c.sentPacketHandler.PolicerPacingRate()
+				c.sendQueue.SendPacedBatch(buf, uint16(gsoSize), ecn, policerRate, hasFECSource)
 				if c.sendQueue.WouldBlock() {
 					return nil
 				}
@@ -2863,6 +2865,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 				buf = getLargePacketBuffer()
 				maxSize = c.maxPacketSize()
 				gsoSize = 0
+				hasFECSource = false
 				ecn = c.sentPacketHandler.ECNMode(true)
 				continue
 			}
@@ -2885,10 +2888,15 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 				return nil
 			}
 			dontSendMore = true
-		} else if startLen == 0 && isFECSource && size >= maxSize-24 && size < maxSize {
-			// Only latch a sub-maxSize GSO segment size on the very first packet of an empty
-			// buffer; latching mid-batch after maxSize packets would mis-slice earlier segments!
-			gsoSize = size
+		} else {
+			if isFECSource {
+				hasFECSource = true
+			}
+			if startLen == 0 && isFECSource && size >= maxSize-24 && size < maxSize {
+				// Only latch a sub-maxSize GSO segment size on the very first packet of an empty
+				// buffer; latching mid-batch after maxSize packets would mis-slice earlier segments!
+				gsoSize = size
+			}
 		}
 
 		if !dontSendMore {
@@ -2927,7 +2935,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 			continue
 		}
 
-		c.sendQueue.SendPaced(buf, uint16(segSize), ecn, policerRate)
+		c.sendQueue.SendPacedBatch(buf, uint16(segSize), ecn, policerRate, hasFECSource)
 
 		if dontSendMore {
 			return nil
@@ -2948,6 +2956,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		ecn = nextECN
 		maxSize = c.maxPacketSize()
 		gsoSize = 0
+		hasFECSource = false
 		buf = getLargePacketBuffer()
 	}
 }

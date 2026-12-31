@@ -711,3 +711,85 @@ func TestSendQueuePreservesPacingDebtAndBoundedSleepConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestOOBConnWritePacketBatchIPv4AndDualStack(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rxNet  string
+		rxAddr string
+		txNet  string
+		txAddr string
+		ecn    protocol.ECN
+	}{
+		{"ipv4", "udp4", "127.0.0.1:0", "udp4", "127.0.0.1:0", protocol.ECNUnsupported},
+		{"dualstack_v6", "udp", "[::1]:0", "udp", "[::1]:0", protocol.ECNUnsupported},
+		{"dualstack_v6_to_v4_ecn", "udp4", "127.0.0.1:0", "udp", ":0", protocol.ECT0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rx, err := net.ListenPacket(tc.rxNet, tc.rxAddr)
+			if err != nil {
+				t.Skipf("listen %s unavailable: %v", tc.rxNet, err)
+			}
+			defer rx.Close()
+			txRaw, err := net.ListenPacket(tc.txNet, tc.txAddr)
+			if err != nil {
+				t.Skipf("tx listen %s unavailable: %v", tc.txNet, err)
+			}
+			defer txRaw.Close()
+
+			rc, err := wrapConn(txRaw, false)
+			if err != nil {
+				t.Fatalf("wrapConn: %v", err)
+			}
+			bw, ok := rc.(batchPacketWriter)
+			if !ok {
+				t.Skip("platform does not use oobConn batchPacketWriter")
+			}
+			ecn := tc.ecn
+			if ecn != protocol.ECNUnsupported && !rc.capabilities().ECN {
+				ecn = protocol.ECNUnsupported
+			}
+
+			const segSize = 200
+			const segs = 6
+			payload := make([]byte, segSize*segs-37) // final segment shorter than segSize
+			for i := range payload {
+				payload[i] = byte(i*17 + 3)
+			}
+			n, err := bw.WritePacketBatch(payload, rx.LocalAddr(), nil, segSize, ecn)
+			if err != nil {
+				t.Fatalf("WritePacketBatch: %v", err)
+			}
+			if n != len(payload) {
+				t.Fatalf("WritePacketBatch wrote %d bytes, want %d", n, len(payload))
+			}
+
+			_ = rx.SetReadDeadline(time.Now().Add(2 * time.Second))
+			var buf [512]byte
+			gotBytes := 0
+			for i := range segs {
+				rn, _, rerr := rx.ReadFrom(buf[:])
+				if rerr != nil {
+					t.Fatalf("ReadFrom seg %d: %v", i, rerr)
+				}
+				wantLen := segSize
+				if i == segs-1 {
+					wantLen = segSize - 37
+				}
+				if rn != wantLen {
+					t.Fatalf("seg %d len=%d want %d", i, rn, wantLen)
+				}
+				off := i * segSize
+				for j := range rn {
+					if buf[j] != payload[off+j] {
+						t.Fatalf("seg %d byte %d mismatch", i, j)
+					}
+				}
+				gotBytes += rn
+			}
+			if gotBytes != len(payload) {
+				t.Fatalf("received %d bytes, want %d", gotBytes, len(payload))
+			}
+		})
+	}
+}

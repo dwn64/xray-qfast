@@ -11,7 +11,7 @@
 - **彻底打破 V1 外层 FEC 黑盒**：移除外层 `fec.PacketConn`，将 `*net.UDPConn` 直接接入 `internal/quicpsk`，自动恢复原生 Linux `UDP_SEGMENT` GSO、`DF` 位 DPLPMTUD 与 `ECN`；所有 FEC 保护、恢复反馈、OWD 延迟遥测均为加密 1-RTT QUIC 内部原生帧。
 - **全链路冷启动 0-RTT + 极速首屏启动**：
   - 跳过 TLS 握手与 HTTP/3 认证，客户端以 `PSK + 20B ConnID` 经 HKDF-SHA256 瞬时派生 1-RTT 密钥；默认硬件加速 `aegis-128l`（可选 `aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`）。
-  - 服务端首轮发包 `64` 包（~80 KB）平滑发送窗口、客户端 `32` 包（~40 KB），`2.77×` BBRv3 Startup 增长（对非拥塞物理丢包免疫）、前 64 包主动冷启动护航 + 尾包快速补发（Tail Repair）以及纯内存 5 分钟 TTL **Careful Resume** 温启动。
+  - 服务端首轮发包 `64` 包（~80 KB）平滑发送窗口、客户端 `48` 包（~58 KB），配合 `flightID` ACK-Train 弥散测速（消除高 RTT 首轮与空闲后 `+RTT` 稀释）、`2.77×`（`bandwidth` `2.89×`）BBRv3 Startup 增长（对非拥塞物理丢包免疫）、前 64 包主动冷启动护航 + 尾包快速补发（Tail Repair）以及纯内存 5 分钟 TTL **Careful Resume** 温启动。
 - **双轨严格隔离 + 零误杀重传**：
   - `TrackStream = 0`（可靠 STREAM/控制帧）与 `TrackDatagram = 1`（不可靠 UDP DATAGRAM）各自独立滑动编码窗、独立 $\text{GF}(2^8)$ RREF 增量解码器与独立冗余率控制。
   - QUIC `sentPacketHandler` 精确持有每个在途源包与覆盖校验包元数据：能被在途校验包恢复时短暂等待 `QFAST_FEEDBACK` 取消重传，不可恢复时立即触发标准快速重传；收端恢复后立即发回重复确认位图，彻底消除虚假重传与 1-RTT 等待。
@@ -81,8 +81,8 @@ cidTagKey    = HKDF-Expand(HKDF-Extract(salt = "qfast-cid-tag-v2", ikm), "qfast-
 1. **双轨滑动窗 $\text{GF}(2^8)$ Extended-Cauchy FEC（`internal/quicpsk/internal/fec/`）**
    - 编码系数：`seed = 0` 全 `1`（纯 XOR SIMD `subtle.XORBytes` 零乘法快路径）；`seed = 1..127` 采用扩展 Cauchy 矩阵 $c(s, i) = \text{inv}\big((i \bmod 128) \oplus (0x80 \mid (s - 1))\big)$，任意 $k$ 个校验与丢失组合 100% 满秩可逆（MDS）。
    - 发送端维护 32 槽编码窗 + 动态扩缩容在途元数据环（`512..16384` 槽）与在途校验记录环（`256..4096` 槽），分数信用累加器平滑出包；队列排空且有未覆盖源包时自动触发 Tail Repair（Stream `6ms` / Datagram `8ms`）；收端采用增量 $\text{GF}(2^8)$ RREF 求解器（最多 32 活跃方程、跨度 64、主元碰撞自动重插级联求解）。
-   - 打包优先级严格隔离：`TrackDatagram` 校验 > `DATAGRAM`（最多 8 包连续，不因 `ACK` 竞争静默丢包）> `TrackStream` 校验 > `STREAM`；保护 `STREAM` / `DATAGRAM` 时按最坏 4 字节包号长度与校验帧头精确预留空间（`<= 20B`），并按需为 `QFAST_FEEDBACK`/`OWD_TS` 预留字节，兼顾 100% 单帧 `FEC_REPAIR` 覆盖与完整 Linux `UDP_SEGMENT` GSO 批量合包。
-   - **单调闭合冗余控制器**：双时间窗（`shortWin ≈ max(240ms, 2·srtt)`、`medWin = 2s`）Wilson 上界物理丢包估计 + 精确 Gilbert-Elliott 突发长度 EWMA（`lost / lossRuns`，正常突发间隔期不错误衰减），闭合求解：
+   - 打包优先级严格隔离：`TrackDatagram` 校验 > `DATAGRAM`（最多 8 包连续，不因 `ACK` 竞争静默丢包）> `TrackStream` 校验 > `STREAM`；保护 `STREAM` / `DATAGRAM` 时按最坏 4 字节包号长度与校验帧头精确预留空间（`<= 20B`），并按需为 `QFAST_FEEDBACK`/`OWD_TS` 预留字节；零丢包（`0%` 冗余）启用完整 Linux `UDP_SEGMENT` GSO 单次系统调用合包，开启 FEC 保护时自动切换单次 `sendmmsg` 独立 `sk_buff` 批量发送，彻底消除 GSO 整批丢包放大。
+   - **单调闭合冗余控制器**：双时间窗（`shortWin ≈ max(240ms, 2·srtt)`、`medWin = 2s`）Wilson 上界物理丢包估计 + 基于 128-bit 丢包位图的精确 Gilbert-Elliott 突发长度 EWMA（`lost / lossRuns`，正常突发间隔期不错误衰减），`TrackStream` 使用 `W=32` 滑动窗、`TrackDatagram` 使用 `W=24` 滑动窗，闭合求解：
      $$N = W + R,\quad \mu = Np,\quad \sigma = \sqrt{Np(1-p)\cdot\text{VIF}},\quad R = \max(\mu + k\sigma,\ \lceil B\rceil),\quad r = \min(R/W,\ r_{\max})$$
      - `zero-retx`：Stream $k=2.2,\ r_{\max}=60\%$（干净衰减至 `0%`）；Datagram $k=3.0,\ r_{\max}=80\%$（独立 `15%` 保底）。
      - `bandwidth`：Stream $k=1.2,\ r_{\max}=35\%$；Datagram $k=2.2,\ r_{\max}=50\%$（按需 `5%` 保底）。
