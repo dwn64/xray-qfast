@@ -28,6 +28,7 @@ type Listener struct {
 	listener   *quic.PSKListener
 	connsMu    sync.RWMutex
 	conns      map[*quic.Conn]struct{}
+	resume     *serverResumeCache
 	lastCC     atomic.Pointer[bbrv3.Sender]
 	closedQUIC quicTotals
 	closeOnce  sync.Once
@@ -130,12 +131,37 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 
 	// Pre-install server default BBRv3-QFast CC immediately before awaiting the 0-RTT
 	// TLV v2 control stream so any out-of-order first-flight replies never fall back to Reno.
+	// Seed from server-side (userID, clientIP) Careful Resume memory immediately so clients
+	// that restarted or lost local memory still warm-start cleanly without cross-device pollution.
+	userID := conn.PSKIdentity()
+	if userID == "" && user != nil {
+		userID = user.Email
+	}
+	clientIP := clientIPFingerprint(conn.RemoteAddr())
+	srvSeedBps, srvSeedRTT, _ := l.resume.Get(userID, clientIP, time.Now())
+	onServerSafeBW := func(safeBps uint64, minRTT time.Duration) {
+		if curIP := clientIPFingerprint(conn.RemoteAddr()); curIP != "" {
+			l.resume.Update(userID, curIP, safeBps, minRTT, time.Now())
+		}
+	}
+
+	var activeCC atomic.Pointer[bbrv3.Sender]
+	defer func() {
+		if curCC := activeCC.Load(); curCC != nil {
+			snap := curCC.Snapshot()
+			if snap.SafeBps > 0 && snap.MinRTT > 0 {
+				onServerSafeBW(snap.SafeBps, snap.MinRTT)
+			}
+		}
+	}()
+
 	srvUpBps, udpIdle := l.config.upAndIdle()
 	defCC := l.config.EffectiveCongestion()
 	defPrio := l.config.EffectivePriority()
 	defLossComp := l.config != nil && l.config.BrutalLossComp
-	cc := installCongestion(conn, defCC, defPrio, srvUpBps, defLossComp, true, 0, 0, nil)
+	cc := installCongestion(conn, defCC, defPrio, srvUpBps, defLossComp, true, srvSeedBps, srvSeedRTT, onServerSafeBW)
 	if cc != nil {
+		activeCC.Store(cc)
 		l.lastCC.Store(cc)
 		conn.SetQFastSafeRateHooks(cc.SafeBWBps, nil)
 	}
@@ -160,15 +186,22 @@ func (l *Listener) serveConn(conn *quic.Conn) {
 	if srvUpBps > 0 && (capBps == 0 || srvUpBps < capBps) {
 		capBps = srvUpBps
 	}
-	hasWarmHint := prof.HintDownBps > 0 && prof.HintMinRTT > 0
+	seedBps, seedRTT := srvSeedBps, srvSeedRTT
+	if prof.HintDownBps > 0 && prof.HintMinRTT > 0 {
+		// Prefer fresh client-side device hint when available (distinguishes devices behind the
+		// same NAT IP), falling back seamlessly to server (userID, clientIP) memory otherwise.
+		seedBps, seedRTT = prof.HintDownBps, prof.HintMinRTT
+	}
 	needReinstallCC := prof.Congestion != defCC || prof.Priority != defPrio ||
-		capBps != srvUpBps || prof.BrutalLossComp != defLossComp || hasWarmHint
+		capBps != srvUpBps || prof.BrutalLossComp != defLossComp ||
+		seedBps != srvSeedBps || seedRTT != srvSeedRTT
 	if needReinstallCC {
 		prevCC := cc
 		cc = installCongestion(
 			conn, prof.Congestion, prof.Priority, capBps, prof.BrutalLossComp, true,
-			prof.HintDownBps, prof.HintMinRTT, nil,
+			seedBps, seedRTT, onServerSafeBW,
 		)
+		activeCC.Store(cc)
 		if cc != nil {
 			l.lastCC.Store(cc)
 			conn.SetQFastSafeRateHooks(cc.SafeBWBps, nil)
@@ -233,7 +266,8 @@ func Listen(
 	}
 	l := &Listener{
 		ctx: ctx, config: cfg, validator: validator, addConn: handler, rawConn: rawPkt,
-		tr: tr, listener: ln, conns: make(map[*quic.Conn]struct{}), stopStats: make(chan struct{}),
+		tr: tr, listener: ln, conns: make(map[*quic.Conn]struct{}), resume: newServerResumeCache(),
+		stopStats: make(chan struct{}),
 	}
 	l.statsDone = startStatsExporter("server", "server:"+ln.Addr().String(), l.stopStats, l.snapshotStats,
 		func() (bbrv3.Stats, bool) {

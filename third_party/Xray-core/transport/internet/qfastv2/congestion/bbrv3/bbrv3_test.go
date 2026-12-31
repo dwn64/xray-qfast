@@ -1583,3 +1583,216 @@ func TestStartupConfirmedRevQPreventsAsymmetricDuplexStarvation(t *testing.T) {
 		t.Fatalf("symmetric jitter falsely triggered startupRevQStreak=%d (want 0)", jitStreak)
 	}
 }
+
+func TestRound0MissedACKTrainDoesNotDeadlockAt135xCWND(t *testing.T) {
+	// Real 200ms RTT high-speed link where Round 0 has compressed ACKs (ACK-train rejected):
+	// Previously: maxBWBps collapsed to IW/220ms (~350 KB/s), Round 1 clamped gain=1.35 (~94KB),
+	// growing <1.25x -> fullBWRounds=1 -> plateauCap=1.35 deadlocked Rounds 2-3 -> exited Startup
+	// at <500 KB/s! Must now hold 2x IW CWND on Round 1, stay in Startup, and ramp cleanly >1 MB/s.
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 200 * time.Millisecond, latest: 200 * time.Millisecond, srtt: 200 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(0)
+
+	t0 := monotime.Now()
+	const r0Pkts = 64
+	var pn congestion.PacketNumber
+	for i := range r0Pkts {
+		pn++
+		s.OnPacketSent(t0.Add(time.Duration(i)*312*time.Microsecond), congestion.ByteCount(i+1)*1200, pn, 1200, true)
+	}
+	// Compressed Round-0 ACKs arrive in 2ms (< sendSpan/2) -> ACK-train skipped.
+	s.OnCongestionEventEx(r0Pkts*1200, t0.Add(200*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1200}}, nil)
+	rest := make([]congestion.AckedPacketInfo, 0, r0Pkts-1)
+	for i := 2; i <= r0Pkts; i++ {
+		rest = append(rest, congestion.AckedPacketInfo{PacketNumber: congestion.PacketNumber(i), BytesAcked: 1200})
+	}
+	s.OnCongestionEventEx((r0Pkts-1)*1200, t0.Add(202*time.Millisecond), rest, nil)
+
+	r1Cwnd := s.GetCongestionWindow()
+	if r1Cwnd < 128*congestion.InitialPacketSize {
+		t.Fatalf("Round 1 CWND after compressed Round 0 too small: got %d want >= %d (2x IW)", r1Cwnd, 128*congestion.InitialPacketSize)
+	}
+
+	// Simulate Rounds 1, 2, 3 still receiving compressed ACKs (worst case: no ACK-train at all!).
+	// Even without ACK-train, CWND must double each RTT (never locked at 1.35x plateauCap!) and stay in Startup.
+	curTime := t0.Add(202 * time.Millisecond)
+	for r := 1; r <= 3; r++ {
+		cwnd := s.GetCongestionWindow()
+		nPkts := max(int(cwnd/1200), 1)
+		var acked []congestion.AckedPacketInfo
+		for i := range nPkts {
+			pn++
+			s.OnPacketSent(curTime.Add(time.Duration(i)*100*time.Microsecond), congestion.ByteCount(i+1)*1200, pn, 1200, true)
+			acked = append(acked, congestion.AckedPacketInfo{PacketNumber: pn, BytesAcked: 1200})
+		}
+		curTime = curTime.Add(200 * time.Millisecond)
+		s.OnCongestionEventEx(cwnd, curTime, acked, nil)
+	}
+	snap := s.Snapshot()
+	if snap.State != "startup" {
+		t.Fatalf("compressed-ACK high-RTT cold start exited Startup prematurely at %d B/s (state=%s)", snap.MaxBWBps, snap.State)
+	}
+	if snap.MaxBWBps < 2_000_000 {
+		t.Fatalf("compressed-ACK high-RTT cold start trapped below 2 MB/s after 3 RTTs: MaxBWBps=%d B/s", snap.MaxBWBps)
+	}
+}
+
+func TestRound0ModerateJitterStillSamplesACKTrain(t *testing.T) {
+	// 120ms RTT with 18ms normal jitter (targetQ=18ms, highQ=36ms): Round-0 ACK-train
+	// must NOT be disabled by 18ms forward jitter and collapse to IW/RTT (~600 KB/s).
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 120 * time.Millisecond, latest: 138 * time.Millisecond, srtt: 138 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(18)
+
+	t0 := monotime.Now()
+	const pkts = 64
+	for i := range pkts {
+		s.OnPacketSent(t0.Add(time.Duration(i)*312*time.Microsecond), congestion.ByteCount(i+1)*1200, congestion.PacketNumber(i+1), 1200, true)
+	}
+	for i := 0; i < pkts; i += 2 {
+		ackAt := t0.Add(138*time.Millisecond + time.Duration(i+1)*312*time.Microsecond)
+		s.OnCongestionEventEx(congestion.ByteCount(pkts-i)*1200, ackAt, []congestion.AckedPacketInfo{
+			{PacketNumber: congestion.PacketNumber(i + 1), BytesAcked: 1200},
+			{PacketNumber: congestion.PacketNumber(i + 2), BytesAcked: 1200},
+		}, nil)
+	}
+	if snap := s.Snapshot(); snap.MaxBWBps < 3_000_000 {
+		t.Fatalf("18ms jitter disabled Round-0 ACK-train and collapsed MaxBWBps to %d B/s (want >= 3 MB/s)", snap.MaxBWBps)
+	}
+}
+
+func TestLowRateProbeBWImmediatelyReentersStartupOnBulkDemand(t *testing.T) {
+	// Reused connection stuck in low-rate ProbeBW Cruise (300 KB/s) after 1s of light pings
+	// (sendGap=200ms < 1.5s, fullGap=1s >= 800ms): the instant bulk speedtest demand saturates
+	// flight, must immediately jump to StateStartup with >= initBps/2 pacing (no ~1s <1M stall!).
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 150 * time.Millisecond, latest: 152 * time.Millisecond, srtt: 151 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(1)
+
+	now := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 150 * time.Millisecond
+	s.minRTTStamp = now
+	s.resetBWToLocked(300_000) // 300 KB/s stale ProbeBW rate (< 1 MB/s)
+	s.enterProbeBWLocked(now)
+	s.probeAt = now.Add(1400 * time.Millisecond)
+	s.lastFullFlightAt = now
+	s.lastSendActiveAt = now
+	s.mu.Unlock()
+
+	// Send light 1-packet pings every 200ms for 1s (so sendGap stays 200ms < 1.5s!).
+	for i := 1; i <= 5; i++ {
+		s.OnPacketSent(now.Add(time.Duration(i*200)*time.Millisecond), 1200, congestion.PacketNumber(i), 1200, true)
+	}
+	// Now speedtest starts at t = +1050ms and fills flight past appLimitThreshold!
+	s.OnPacketSent(now.Add(1050*time.Millisecond), 45_000, 10, 1200, true)
+
+	snap := s.Snapshot()
+	if snap.State != "startup" {
+		t.Fatalf("low-rate ProbeBW Cruise failed to immediately re-enter Startup on bulk demand: state=%s pacing=%d", snap.State, snap.PacingBps)
+	}
+	if snap.PacingBps < s.initBps/2 {
+		t.Fatalf("re-entered Startup pacing still too low: got %d want >= %d", snap.PacingBps, s.initBps/2)
+	}
+}
+
+func TestProbeBWSubUpEscalatesUnderBaselinePhysicalLoss(t *testing.T) {
+	// 2% random physical loss WAN link cleanly absorbing +25% ProbeBW_UP (zero excess loss,
+	// low queue) must STILL escalate to StateStartup instead of requiring s.roundLost == 0.
+	s := NewSender(Config{IsServer: true, Priority: PriorityZeroRetx})
+	rtt := &fakeRTT{minRTT: 100 * time.Millisecond, latest: 102 * time.Millisecond, srtt: 101 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(1)
+
+	now := monotime.Now()
+	s.mu.Lock()
+	s.minRTT = 100 * time.Millisecond
+	s.minRTTStamp = now
+	s.physLossEst = 0.02
+	s.resetBWToLocked(5_000_000)
+	s.enterProbeBWLocked(now)
+	s.subState = subUp
+	s.upRounds = 1
+	s.fullBW = 5_000_000
+	s.pacingGain = probeUpGain
+	s.pacingBps.Store(6_250_000)
+	s.resetBWToLocked(6_125_000)
+	s.lastRoundDeliv = 6_125_000
+	s.roundAcked, s.roundLost = 98, 2 // 2% physical loss matching baseline (0% excess)
+	s.stepRoundLocked(now.Add(100*time.Millisecond), 200, 625_000, s.minRTT, rtt.srtt, rtt.latest, 1, 15, 33, 0.02, true)
+	escalated := s.state == StateStartup
+	s.mu.Unlock()
+	if !escalated {
+		t.Fatalf("ProbeBW subUp failed to escalate under 2%% baseline physical loss: state=%s", s.Snapshot().State)
+	}
+}
+
+func TestCarefulResumeSurvivesSmallPacketsAndSafeRetreatFloor(t *testing.T) {
+	// 1. 15 small app-limited RTTs (TLS ServerHello + latency pings > bwWindowRounds=10)
+	// must NOT burn Careful Resume or let bwRing[0] expire before the speedtest download starts!
+	s := NewSender(Config{
+		IsServer:    true,
+		Priority:    PriorityZeroRetx,
+		SeedSafeBps: 40_000_000, // 320 Mbps remembered
+		SeedMinRTT:  120 * time.Millisecond,
+	})
+	rtt := &fakeRTT{minRTT: 120 * time.Millisecond, latest: 122 * time.Millisecond, srtt: 121 * time.Millisecond}
+	s.SetRTTStatsProvider(rtt)
+	s.OnOWDFeedback(1)
+
+	now := monotime.Now()
+	var pn congestion.PacketNumber
+	for range 15 {
+		pn++
+		s.OnPacketSent(now, 1200, pn, 1200, true)
+		now = now.Add(120 * time.Millisecond)
+		s.OnCongestionEventEx(1200, now, []congestion.AckedPacketInfo{{PacketNumber: pn, BytesAcked: 1200}}, nil)
+	}
+	snap := s.Snapshot()
+	if snap.State != "careful_resume" {
+		t.Fatalf("15 small app-limited RTTs burned Careful Resume early: got state=%s", snap.State)
+	}
+	if snap.PacingBps < 25_000_000 { // 0.65 * 40 MB/s = 26 MB/s
+		t.Fatalf("remembered bandwidth expired across 15 small RTTs: pacing=%d", snap.PacingBps)
+	}
+
+	// 2. First real bulk round validates Careful Resume and transitions seamlessly into Startup!
+	var bulkAcked []congestion.AckedPacketInfo
+	for i := range 40 {
+		pn++
+		s.OnPacketSent(now.Add(time.Duration(i)*100*time.Microsecond), congestion.ByteCount(i+1)*1400, pn, 1400, true)
+		bulkAcked = append(bulkAcked, congestion.AckedPacketInfo{PacketNumber: pn, BytesAcked: 1400})
+	}
+	now = now.Add(120 * time.Millisecond)
+	s.OnCongestionEventEx(40*1400, now, bulkAcked, nil)
+	if st := s.Snapshot().State; st != "startup" {
+		t.Fatalf("validated bulk round in Careful Resume should transition to startup, got %s", st)
+	}
+
+	// 3. Safe Retreat on rttBlown during a tiny app-limited packet must enter Drain WITHOUT
+	// crushing MaxBWBps down to 25 KB/s (tiny 1-packet deliv).
+	s2 := NewSender(Config{
+		IsServer:    true,
+		Priority:    PriorityZeroRetx,
+		SeedSafeBps: 40_000_000,
+		SeedMinRTT:  100 * time.Millisecond,
+	})
+	rtt2 := &fakeRTT{minRTT: 100 * time.Millisecond, latest: 280 * time.Millisecond, srtt: 280 * time.Millisecond}
+	s2.SetRTTStatsProvider(rtt2)
+	s2.OnOWDFeedback(180)
+	t2 := monotime.Now()
+	s2.OnPacketSent(t2, 1200, 1, 1200, true)
+	s2.OnCongestionEventEx(1200, t2.Add(280*time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1200}}, nil)
+	snap2 := s2.Snapshot()
+	if snap2.State != "drain" {
+		t.Fatalf("expected Safe Retreat to drain on blown RTT, got %+v", snap2)
+	}
+	if snap2.MaxBWBps < s2.initBps/2 {
+		t.Fatalf("Safe Retreat on tiny 1-pkt app-limited flight crushed MaxBWBps to %d (want >= %d)", snap2.MaxBWBps, s2.initBps/2)
+	}
+}

@@ -11,7 +11,7 @@
 - **彻底打破 V1 外层 FEC 黑盒**：移除外层 `fec.PacketConn`，将 `*net.UDPConn` 直接接入 `internal/quicpsk`，自动恢复原生 Linux `UDP_SEGMENT` GSO、`DF` 位 DPLPMTUD 与 `ECN`；所有 FEC 保护、恢复反馈、OWD 延迟遥测均为加密 1-RTT QUIC 内部原生帧。
 - **全链路冷启动 0-RTT + 极速首屏启动**：
   - 跳过 TLS 握手与 HTTP/3 认证，客户端以 `PSK + 20B ConnID` 经 HKDF-SHA256 瞬时派生 1-RTT 密钥；默认硬件加速 `aegis-128l`（可选 `aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`）。
-  - 服务端首轮发包 `64` 包（~80 KB）平滑发送窗口、客户端 `48` 包（~58 KB），配合 `flightID` ACK-Train 弥散测速（消除高 RTT 首轮与空闲后 `+RTT` 稀释）、`2.77×`（`bandwidth` `2.89×`）BBRv3 Startup 增长（对非拥塞物理丢包免疫）、前 64 包主动冷启动护航 + 尾包快速补发（Tail Repair）以及纯内存 5 分钟 TTL **Careful Resume** 温启动。
+  - 服务端首轮发包 `64` 包（~80 KB）平滑发送窗口、客户端 `48` 包（~58 KB），配合 `flightID` ACK-Train 弥散测速（消除高 RTT 首轮与空闲后 `+RTT` 稀释，容忍常规抖动并避免首轮 `1.35×` 死锁）、低速复用连接突发满载即时重进 `Startup`、`2.77×`（`bandwidth` `2.89×`）BBRv3 Startup 增长（对非拥塞物理丢包免疫）、前 64 包主动冷启动护航 + 尾包快速补发（Tail Repair）以及双端纯内存 **Careful Resume** 温启动（服务端按 `(用户身份, 客户端 IP)` 30 分钟 TTL 隔离记忆 + 客户端 15 分钟 TTL）。
 - **双轨严格隔离 + 零误杀重传**：
   - `TrackStream = 0`（可靠 STREAM/控制帧）与 `TrackDatagram = 1`（不可靠 UDP DATAGRAM）各自独立滑动编码窗、独立 $\text{GF}(2^8)$ RREF 增量解码器与独立冗余率控制。
   - QUIC `sentPacketHandler` 精确持有每个在途源包与覆盖校验包元数据：能被在途校验包恢复时短暂等待 `QFAST_FEEDBACK` 取消重传，不可恢复时立即触发标准快速重传；收端恢复后立即发回重复确认位图，彻底消除虚假重传与 1-RTT 等待。
@@ -95,8 +95,8 @@ cidTagKey    = HKDF-Expand(HKDF-Extract(salt = "qfast-cid-tag-v2", ikm), "qfast-
      - 低排队 + 高丢包 + 非应用受限交付停滞 → 浅桶 Policer：锁定 `0.96×` 观测速率、`tightFloor = 2·MDS` 并启用 `sendQueue` 亚毫秒级微块/单包平滑（Linux 有界并发 `nanosleep` + `EINTR` 重试相位自校准），在抑制纯 Policer 边缘抖动的同时保留对 Policer 链路真实持续物理丢包的 FEC 保护。
      - 高排队 + 低丢包 → 纯 Bufferbloat：`0.85×` 轻柔排空排队。
      - 低排队 + 丢包 + 交付正常增长 → 纯物理线损：CC **完全不降速**，交由滑动窗 FEC 吸收。
-   - **状态机**：`CarefulResume`（以记忆 `0.5×safeBW` 起步，若 RTT 翻倍或高排队丢包立即安全回撤至 `Drain`）→ `Startup`（`2.77×` pacing / `2.0×` CWND）→ `Drain` → `ProbeBW`（`Cruise / Refill / Up / Down`，多流共享公平收敛）→ 每 10s 轻量 `ProbeRTT`（同步刷新 `minRTT` 与 OWD 基线）。
-   - **纯内存 Careful Resume 缓存**：按服务端地址缓存 5 分钟 TTL，本地 IP 前缀变化（WiFi ↔ 5G 切换）自动失效，绝不落盘。
+   - **状态机**：`CarefulResume`（以记忆 `0.65×safeBW` 起步，小包/握手期间保持记忆不提前消耗也不因 10 轮滑窗过期，待真实满载轮次验证后再衔接 `Startup`；若 RTT 翻倍或高排队丢包立即安全回撤至 `Drain`）→ `Startup`（`2.77×` pacing / `2.0×` CWND）→ `Drain` → `ProbeBW`（`Cruise / Refill / Up / Down`，多流共享公平收敛，低速巡航遇突发满载即时重进 `Startup`，容忍基准物理丢包）→ 每 10s 轻量 `ProbeRTT`（同步刷新 `minRTT` 与 OWD 基线）。
+   - **双端纯内存 Careful Resume 缓存**：服务端按 `(用户身份, 客户端 IP)`（IPv4 精确 `/32`、IPv6 `/64`）缓存 30 分钟 TTL（隔离共用同一节点的手机蜂窝与电脑宽带，且客户端重启/切节点后仍可直接温启动）；客户端按服务端地址缓存 15 分钟 TTL（仅在真实 RTT 测量完成后写入，本地 IP 前缀变化如 WiFi ↔ 5G 切换自动失效），双端均绝不落盘。
 
 ---
 

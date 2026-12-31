@@ -3608,6 +3608,11 @@ func (c *Conn) RTTStats() (smoothed, minRTT, latest time.Duration) {
 	return c.rttStats.SmoothedRTT(), c.rttStats.MinRTT(), c.rttStats.LatestRTT()
 }
 
+// HasRTTMeasurement reports whether at least one real RTT sample has been observed.
+func (c *Conn) HasRTTMeasurement() bool {
+	return c.rttStats.HasMeasurement()
+}
+
 // InitialPacketSize returns the datagram size the connection starts out with,
 // before path MTU discovery raises it. This is the value the connection's own
 // congestion controller is seeded with, and it is not always the package

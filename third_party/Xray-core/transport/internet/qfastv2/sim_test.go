@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/internal/quicpsk"
 	"github.com/xtls/xray-core/transport/internet/qfastv2/congestion/bbrv3"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 // --- Realistic Weak-Network PacketConn Simulator ---
@@ -389,7 +391,7 @@ func newSimPair(t *testing.T, upCfg, downCfg simDirCfg, cliCfg, srvCfg *Config, 
 		},
 	)
 	cliConn.SetQFastSafeRateHooks(nil, func(downSafeBps uint64) {
-		if rc != nil {
+		if rc != nil && cliConn.HasRTTMeasurement() {
 			_, minRTT, _ := cliConn.RTTStats()
 			if minRTT > 0 {
 				rc.UpdateDownlink(serverKey, localPrefix, downSafeBps, minRTT, time.Now())
@@ -1157,4 +1159,271 @@ func TestSim_ShallowPolicerAndTwoFlowFairness(t *testing.T) {
 			t.Fatalf("Gate 6B FAILED: Jain fairness %.3f < 0.90 (%.2f MB vs %.2f MB)", jain, x1/1e6, x2/1e6)
 		}
 	})
+}
+
+type simStaticValidator struct {
+	id   string
+	key  []byte
+	user *protocol.MemoryUser
+}
+
+func (v *simStaticValidator) KeyRing() []quic.PSKIdentity {
+	return []quic.PSKIdentity{quic.NewPSKIdentityV2(v.id, v.key)}
+}
+
+func (v *simStaticValidator) LookupUser(id string) (*protocol.MemoryUser, context.Context) {
+	if id == v.id {
+		return v.user, nil
+	}
+	return nil, nil
+}
+
+// Gate 7: Server-side (User, ClientIP) memory survives client restart & isolates different client IPs
+// sharing the exact same user credential (e.g. PC broadband vs Phone 5G).
+func TestSim_ServerMemoryUserIPIsolationAndClientRestartWarmStart(t *testing.T) {
+	linkCfg := simDirCfg{
+		bps:         50_000_000 / 8, // 50 Mbps
+		oneWayDelay: 45 * time.Millisecond,
+		lossRate:    0.01,
+		meanBurst:   1.5,
+	}
+	srvAddr := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 77), Port: 4437}
+	pcAddr1 := &net.UDPAddr{IP: net.IPv4(10, 10, 1, 10), Port: 51001}
+	pcAddr2 := &net.UDPAddr{IP: net.IPv4(10, 10, 1, 10), Port: 51002}   // same PC IP, new UDP port after client restart
+	phoneAddr := &net.UDPAddr{IP: net.IPv4(10, 20, 2, 20), Port: 52001} // different client IP (e.g. phone 5G), SAME user!
+
+	srvEP := newSimEndpoint(srvAddr)
+	pcEP1 := newSimEndpoint(pcAddr1)
+	pcEP2 := newSimEndpoint(pcAddr2)
+	phoneEP := newSimEndpoint(phoneAddr)
+
+	upPC1 := newSimDir(linkCfg, 701, srvEP)
+	downPC1 := newSimDir(linkCfg, 702, pcEP1)
+	upPC2 := newSimDir(linkCfg, 703, srvEP)
+	downPC2 := newSimDir(linkCfg, 704, pcEP2)
+	upPhone := newSimDir(linkCfg, 705, srvEP)
+	downPhone := newSimDir(linkCfg, 706, phoneEP)
+
+	pcEP1.dir = upPC1
+	pcEP2.dir = upPC2
+	phoneEP.dir = upPhone
+	srvEP.peerFn = func(dst net.Addr) (*simDir, *simEndpoint) {
+		switch dst.String() {
+		case pcAddr1.String():
+			return downPC1, pcEP1
+		case pcAddr2.String():
+			return downPC2, pcEP2
+		case phoneAddr.String():
+			return downPhone, phoneEP
+		}
+		return nil, nil
+	}
+
+	psk := "shared-node-user-psk"
+	val := &simStaticValidator{id: "alice@example.com", key: []byte(psk), user: &protocol.MemoryUser{Email: "alice@example.com"}}
+	cfg := &Config{Priority: PriorityZeroRetx}
+
+	srvPSK, srvTr := openQUICStack(srvEP, cfg, "", val, true)
+	qln, err := srvTr.ListenPSK(srvPSK, cfg.BuildQUICConfig(true))
+	if err != nil {
+		t.Fatalf("ListenPSK: %v", err)
+	}
+	l := &Listener{
+		ctx:       context.Background(),
+		config:    cfg,
+		validator: val,
+		addConn: func(_ context.Context, sc stat.Connection) {
+			go func() {
+				defer sc.Close()
+				var cmd [4]byte
+				if _, rerr := io.ReadFull(sc, cmd[:]); rerr != nil {
+					return
+				}
+				switch string(cmd[:]) {
+				case "warm":
+					chunk := make([]byte, 32*1024)
+					for range 160 { // ~5 MiB so server calibrates safeBW
+						if _, werr := sc.Write(chunk); werr != nil {
+							return
+						}
+					}
+				case "ping":
+					_, _ = sc.Write([]byte("pong"))
+				case "fast":
+					_, _ = sc.Write(make([]byte, 512*1024))
+				}
+			}()
+		},
+		rawConn:   srvEP,
+		tr:        srvTr,
+		listener:  qln,
+		conns:     make(map[*quic.Conn]struct{}),
+		resume:    newServerResumeCache(),
+		stopStats: make(chan struct{}),
+	}
+	go l.acceptLoop()
+	t.Cleanup(func() {
+		_ = l.Close()
+		_ = pcEP1.Close()
+		_ = pcEP2.Close()
+		_ = phoneEP.Close()
+	})
+
+	dialFreshZeroHint := func(ep *simEndpoint) (*quic.Conn, *quic.Transport) {
+		cPSK, cTr := openQUICStack(ep, cfg, psk, nil, false)
+		qc, derr := cTr.DialPSK(context.Background(), srvAddr, cPSK, cfg.BuildQUICConfig(false))
+		if derr != nil {
+			t.Fatalf("DialPSK: %v", derr)
+		}
+		installCongestion(qc, CongestionAuto, PriorityZeroRetx, 0, false, false, 0, 0, nil)
+		// Send ZERO client hint (simulating fresh/restarted client with empty local cache).
+		ust, _ := qc.OpenUniStream()
+		_, _ = ust.Write(encodeClientProfile(clientProfileFromConfig(cfg, 0, 0)))
+		_ = ust.Close()
+		return qc, cTr
+	}
+
+	// Phase 1: PC warms up the server's (alice, 10.10.1.10) memory.
+	c1, tr1 := dialFreshZeroHint(pcEP1)
+	st1, _ := c1.OpenStream()
+	_, _ = st1.Write([]byte("warm"))
+	_ = st1.Close()
+	if _, err := io.Copy(io.Discard, st1); err != nil {
+		t.Fatalf("Phase 1 warm download failed: %v", err)
+	}
+	_ = c1.CloseWithError(0, "")
+	_ = tr1.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var memBps uint64
+	for time.Now().Before(deadline) {
+		if bps, rtt, ok := l.resume.Get("alice@example.com", "10.10.1.10", time.Now()); ok && bps > 0 && rtt > 0 {
+			memBps = bps
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if memBps < 2_500_000 {
+		t.Fatalf("Phase 1 FAILED: server (user, IP) cache did not record PC safeBW: got %d B/s", memBps)
+	}
+	t.Logf("Gate 7 Phase 1 server memory recorded (alice, 10.10.1.10) = %.1f Mbps", float64(memBps)*8/1e6)
+
+	// Phase 2: PC restarts completely (ZERO client hint, new port, same IP 10.10.1.10),
+	// sends 12 small ping RTTs BEFORE downloading -> server must stay in careful_resume
+	// across all 12 small RTTs and blast 512 KB quickly!
+	c2, tr2 := dialFreshZeroHint(pcEP2)
+	defer func() { _ = c2.CloseWithError(0, ""); _ = tr2.Close() }()
+	for range 12 {
+		sp, _ := c2.OpenStream()
+		_, _ = sp.Write([]byte("ping"))
+		_ = sp.Close()
+		var pong [4]byte
+		if _, err := io.ReadFull(sp, pong[:]); err != nil {
+			t.Fatalf("Phase 2 ping failed: %v", err)
+		}
+	}
+	snapBeforeBulk := l.lastCC.Load().Snapshot()
+	if snapBeforeBulk.State != "careful_resume" {
+		t.Fatalf("Phase 2 FAILED: expected server to remain in careful_resume after 12 small pings, got %+v", snapBeforeBulk)
+	}
+	t0 := time.Now()
+	st2, _ := c2.OpenStream()
+	_, _ = st2.Write([]byte("fast"))
+	_ = st2.Close()
+	n2, err := io.Copy(io.Discard, st2)
+	warmDur := time.Since(t0)
+	if err != nil || n2 != 512*1024 {
+		t.Fatalf("Phase 2 fast download failed: n=%d err=%v", n2, err)
+	}
+	t.Logf("Gate 7 Phase 2 client-restart warm 512KB after 12 pings: %v (%.1f Mbps), pre-bulk CC=%+v",
+		warmDur.Round(time.Millisecond), float64(n2)*8/warmDur.Seconds()/1e6, snapBeforeBulk)
+	if warmDur > 450*time.Millisecond {
+		t.Fatalf("Phase 2 FAILED: warm 512KB download took %v > 450ms", warmDur)
+	}
+
+	// Phase 3: Phone on DIFFERENT IP (10.20.2.20) using the EXACT SAME user credential ("alice@example.com")
+	// must NOT inherit PC's server memory (must start in startup, NOT careful_resume)!
+	c3, tr3 := dialFreshZeroHint(phoneEP)
+	defer func() { _ = c3.CloseWithError(0, ""); _ = tr3.Close() }()
+	sp3, _ := c3.OpenStream()
+	_, _ = sp3.Write([]byte("ping"))
+	_ = sp3.Close()
+	var pong3 [4]byte
+	if _, err := io.ReadFull(sp3, pong3[:]); err != nil {
+		t.Fatalf("Phase 3 phone ping failed: %v", err)
+	}
+	phoneSnap := l.lastCC.Load().Snapshot()
+	if phoneSnap.State == "careful_resume" {
+		t.Fatalf("Phase 3 FAILED: phone on different IP inherited PC's server memory! cc=%+v", phoneSnap)
+	}
+	t.Logf("Gate 7 Phase 3 phone isolation verified (same user, different IP): state=%s", phoneSnap.State)
+}
+
+// Gate 8: First-second cold-start throughput under real-world jitter + loss (no <1 MB/s first-second stall!).
+func TestSim_FirstSecondFastStartUnderJitter(t *testing.T) {
+	linkCfg := simDirCfg{
+		bps:         50_000_000 / 8, // 50 Mbps (6.25 MB/s)
+		oneWayDelay: 80 * time.Millisecond,
+		jitter:      16 * time.Millisecond, // normal WAN/Wi-Fi jitter (previously disabled Round-0 ACK-train!)
+		lossRate:    0.01,
+		meanBurst:   1.5,
+	}
+	cfg := &Config{Priority: PriorityZeroRetx}
+	p := newSimPair(t, linkCfg, linkCfg, cfg, cfg, nil, 801)
+
+	stop := make(chan struct{})
+	go func() {
+		st, err := p.srvConn.AcceptStream(p.srvConn.Context())
+		if err != nil {
+			return
+		}
+		defer st.Close()
+		var req [4]byte
+		_, _ = io.ReadFull(st, req[:])
+		chunk := make([]byte, 32*1024)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := st.Write(chunk); err != nil {
+				return
+			}
+		}
+	}()
+
+	st, err := p.cliConn.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, _ = st.Write([]byte("go!!"))
+	var firstSecBytes atomic.Uint64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 32*1024)
+		for {
+			n, rerr := st.Read(buf)
+			if n > 0 && time.Since(start) <= time.Second {
+				firstSecBytes.Add(uint64(n))
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(1100 * time.Millisecond)
+	close(stop)
+	_ = st.Close()
+	<-done
+
+	mbFirstSec := float64(firstSecBytes.Load()) / 1e6
+	mbpsFirstSec := mbFirstSec * 8.0
+	t.Logf("Gate 8 First-Second Cold Start (50M, 160ms RTT, 16ms jitter, 1%% loss): %.2f MB in first 1.0s (%.1f Mbps), cc=%+v",
+		mbFirstSec, mbpsFirstSec, p.srvCC.Snapshot())
+	if mbFirstSec < 1.8 {
+		t.Fatalf("Gate 8 FAILED: first-second cold start stalled at %.2f MB/s (< 1.8 MB/s)", mbFirstSec)
+	}
 }

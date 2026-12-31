@@ -157,7 +157,10 @@ type Sender struct {
 	trainActive        bool
 	round0TrainValid   bool
 	round1HoldInitPace bool
+	round1HoldInitPrev bool
+	reStartupFloorBps  uint64
 	lastSendActiveAt   monotime.Time
+	lastFullFlightAt   monotime.Time
 	sentRing           []sentMeta
 	sentRingMask       uint64
 	sentRingHighAt     monotime.Time
@@ -265,8 +268,9 @@ func NewSender(cfg Config) *Sender {
 	initBps := s.initStartupWireBps()
 	s.initBps = initBps
 	if cfg.SeedSafeBps > 0 && cfg.SeedMinRTT > 0 {
-		// RFC 9000 Careful Resume: start safely at 0.5x remembered safe bandwidth.
-		resumeBps := s.clampRate(max(cfg.SeedSafeBps/2, initBps))
+		// RFC 9000 Careful Resume: launch warmly at 0.65x remembered safe bandwidth
+		// (keeping 35% safety margin for Safe Retreat while avoiding sluggish 0.5x starts).
+		resumeBps := s.clampRate(max((cfg.SeedSafeBps*65)/100, initBps))
 		s.state = StateCarefulResume
 		s.resumeRateBps = resumeBps
 		s.resumeMinRTT = cfg.SeedMinRTT
@@ -518,7 +522,17 @@ func (s *Sender) appLimitThresholdLocked() congestion.ByteCount {
 		srtt, _, _, _ := s.readRTT()
 		pipeRTT := s.pipeRTTLocked(s.minRTT, srtt)
 		bdp := congestion.ByteCount(float64(s.maxBWBps) * pipeRTT.Seconds())
-		if bdpThresh := max(4*mds, (bdp*3)/4); bdpThresh < halfCwnd {
+		minThresh := 4 * mds
+		if s.state == StateStartup && !s.inPolicer && s.roundLost == 0 {
+			// Prevent tiny webpage/ping bursts from being misclassified as non-app-limited
+			// during Startup when maxBWBps is temporarily depressed (which would increment
+			// fullBWRounds and prematurely exit Startup into low-rate ProbeBW).
+			targetQ, _ := s.queueThresholdsLocked(s.minRTT)
+			if s.lastQueueMs < targetQ {
+				minThresh = max(minThresh, (s.initCwndPkts()*mds)/2)
+			}
+		}
+		if bdpThresh := max(minThresh, (bdp*3)/4); bdpThresh < halfCwnd {
 			return bdpThresh
 		}
 	}
@@ -569,7 +583,7 @@ func (s *Sender) OnPacketSent(
 	if sendGap >= 1500*time.Millisecond {
 		// Idle-resume fast re-probe: after >=1.5s quiet gap, probe promptly for freed bandwidth
 		// instead of waiting up to 2s in stale ProbeBW Cruise.
-		if s.state == StateProbeBW && !s.inPolicer {
+		if s.state == StateProbeBW && (!s.inPolicer || sendGap >= 5*time.Second) {
 			s.probeFlatStreak = 0
 			rtt := s.minRTT
 			if rtt <= 0 {
@@ -585,8 +599,59 @@ func (s *Sender) OnPacketSent(
 	s.lastSentPN = pn
 	// Detect application-limited sending without misclassifying pace-limited ProbeBW Cruise
 	// (where steady inFlight ~= 1.0*BDP < cwnd/2 when cwndGain = 2.25 in bandwidth priority).
-	if bytesInFlight < s.appLimitThresholdLocked() {
+	appThresh := s.appLimitThresholdLocked()
+	if bytesInFlight < appThresh {
 		s.appLimitedEnd = pn
+	} else {
+		// Transition from light/idle/app-limited traffic (e.g. webpage load, speedtest pings)
+		// to saturated bulk demand while stuck in low-rate ProbeBW Cruise: immediately re-enter
+		// exponential Startup (or pull probeAt forward) instead of stalling <1 MB/s for ~1s.
+		fullGap := time.Duration(0)
+		if !s.lastFullFlightAt.IsZero() && sentTime.After(s.lastFullFlightAt) {
+			fullGap = sentTime.Sub(s.lastFullFlightAt)
+		}
+		if s.state == StateProbeBW && s.subState == subCruise && !s.inPolicer &&
+			s.policerSmoothRounds == 0 && !s.congDropAtm.Load() && fullGap >= 800*time.Millisecond {
+			rtt := s.minRTT
+			if rtt <= 0 {
+				rtt = 100 * time.Millisecond
+			}
+			targetQ, _ := s.queueThresholdsLocked(rtt)
+			if s.lastQueueMs < targetQ {
+				if s.maxBWBps < s.initBps && (s.maxWireBps == 0 || s.maxBWBps < (s.maxWireBps*85)/100) {
+					s.state = StateStartup
+					s.subState = subCruise
+					s.pacingGain = s.startupPacingGain()
+					s.cwndGain = 2.0
+					s.fullBW = s.maxBWBps
+					s.fullBWRounds = 0
+					s.probeFlatStreak = 0
+					s.startupBaseQ = s.lastQueueMs
+					s.inflightHi = 0
+					s.trainActive = false
+					if s.maxBWBps < s.initBps/2 {
+						s.reStartupFloorBps = s.clampRate(s.initBps / 2)
+					} else {
+						s.reStartupFloorBps = 0
+					}
+					rate := s.clampRate(uint64(float64(s.maxBWBps) * s.pacingGain))
+					if s.reStartupFloorBps > rate {
+						rate = s.reStartupFloorBps
+					}
+					s.pacingBps.Store(rate)
+					s.stateAtom.Store(uint32(s.state))
+					s.fastProbeAtom.Store(true)
+					s.advanceFlightLocked()
+				} else {
+					s.probeFlatStreak = 0
+					soon := sentTime.Add(clampDur(rtt, 50*time.Millisecond, 150*time.Millisecond))
+					if s.probeAt.IsZero() || soon.Before(s.probeAt) {
+						s.probeAt = soon
+					}
+				}
+			}
+		}
+		s.lastFullFlightAt = sentTime
 	}
 	s.maybeShrinkSentRingLocked(sentTime)
 	s.growSentRingLocked(pn, sentTime)
@@ -626,7 +691,7 @@ func (s *Sender) getCwndLocked() congestion.ByteCount {
 	}
 	if !hasRTT || rtt <= 0 {
 		if s.state == StateCarefulResume && s.resumeMinRTT > 0 {
-			const maxWarmPreRTT = congestion.ByteCount(4 * 1024 * 1024)
+			const maxWarmPreRTT = congestion.ByteCount(8 * 1024 * 1024)
 			bdp := congestion.ByteCount(float64(s.resumeRateBps) * s.resumeMinRTT.Seconds() * 1.5)
 			return min(max(bdp, s.initCwndPkts()*mds), maxWarmPreRTT)
 		}
@@ -637,29 +702,32 @@ func (s *Sender) getCwndLocked() congestion.ByteCount {
 		gain = 2.0
 	}
 	if s.state == StateStartup {
-		if (s.roundCount <= 1 || (s.policerStrikes > 0 && s.prevRoundLoss >= 0.35)) && gain > 1.35 {
-			// On Round 0/1 (when BW is seeded from a short 20ms ACK-train), 2.77x pacing with
-			// 2.0x BDP CWND injects 1.28*BDP peak queue before RTT #1 feedback arrives, overflowing
-			// 1-BDP FIFOs by ~200+ packets. 1.35x BDP bounds peak queue to 0.86*BDP (< 1 BDP)
-			// while still launching a ~0.49*RTT full-2.77x train on fast high-BDP links!
+		// Only apply the 1.35x Round-0/1 CWND cap when BW was genuinely seeded high from a
+		// short 20ms ACK-train (to protect 1-BDP FIFOs), or after a heavy policer strike.
+		// When Round-0 ACK-train did NOT fire (e.g. jitter/ACK compression collapsed maxBWBps
+		// to diluted IW/RTT), clamping to 1.35x starves Round 1 below 1.25x growth and trips
+		// fullBWRounds -> plateauCap deadlock!
+		highTrainSeed := s.round0TrainValid && s.maxBWBps >= s.initBps/2
+		if ((s.roundCount <= 1 && highTrainSeed) || (s.policerStrikes > 0 && s.prevRoundLoss >= 0.35)) && gain > 1.35 {
 			gain = 1.35
 		} else if s.fullBWRounds >= 1 {
-			// Once Startup delivery has stopped scaling by >=1.25x (waiting to confirm full pipe),
-			// avoid jumping CWND to 2.0*BDP right before Round-1 queued ACKs arrive — keep CWND
-			// near 1.35*BDP/(1-1.5*effLoss) so clean 1-BDP FIFOs (effLoss==0) stay at 1.35x while
-			// 10-20% physical-loss paths retain >1.25x post-loss delivery headroom across FEC holds.
+			// Apply plateauCap only when Startup is genuinely near a pipe/buffer limit
+			// (either high-rate ACK-train seed, non-trivial queue, or packet loss), never
+			// when a clean zero-queue flow is still CWND-limited below initBps/2.
 			targetQ, _ := s.queueThresholdsLocked(rtt)
-			effLoss := s.physLossEst
-			if s.lastQueueMs < targetQ && s.prevRoundLoss > effLoss && s.prevRoundLoss < 0.35 {
-				effLoss = s.prevRoundLoss
-			}
-			lossScale := 1.0
-			if effLoss >= 0.12 {
-				lossScale = 1.5
-			}
-			plateauCap := min(2.0, 1.35/max(1.0-effLoss*lossScale, 0.50))
-			if gain > plateauCap {
-				gain = plateauCap
+			if highTrainSeed || s.maxBWBps >= s.initBps/2 || s.lastQueueMs >= targetQ/2 || s.roundLost > 0 {
+				effLoss := s.physLossEst
+				if s.lastQueueMs < targetQ && s.prevRoundLoss > effLoss && s.prevRoundLoss < 0.35 {
+					effLoss = s.prevRoundLoss
+				}
+				lossScale := 1.0
+				if effLoss >= 0.12 {
+					lossScale = 1.5
+				}
+				plateauCap := min(2.0, 1.35/max(1.0-effLoss*lossScale, 0.50))
+				if gain > plateauCap {
+					gain = plateauCap
+				}
 			}
 		}
 	}
@@ -715,6 +783,12 @@ func (s *Sender) getCwndLocked() congestion.ByteCount {
 			if jitCwnd := congestion.ByteCount(float64(s.maxBWBps) * jitRTT.Seconds()); jitCwnd > cwnd {
 				cwnd = jitCwnd
 			}
+		}
+		if s.round1HoldInitPace && s.roundCount == 1 {
+			// Pair Round-1 initBps pacing hold with 2x initial flight CWND (~153KB server /
+			// ~115KB client) so compressed-ACK/jittery cold starts actually probe at initBps
+			// over ~40ms instead of stalling idle on initCwnd for the rest of the RTT.
+			cwnd = max(cwnd, s.initCwndPkts()*2*mds)
 		}
 		cwnd = max(cwnd, s.initCwndPkts()*mds)
 	}
@@ -1031,11 +1105,12 @@ func (s *Sender) OnCongestionEventEx(
 		s.trainActive = false
 	}
 	if hasTrainMeta && !latestAckedSent.IsZero() && s.state == StateStartup && !s.inPolicer &&
-		startupQ < targetQ && revQMs < targetQ && lowRoundLoss {
+		startupQ < highQ && revQMs < targetQ && lowRoundLoss {
 		// Flight-scoped ACK-train dispersion sampler: avoids +RTT denominator dilution on
 		// Round-0 and post-idle bursts (e.g. 64 pkts paced over 20ms on a 220ms RTT link).
-		// Gated on uncongested queue (< targetQ) and low loss, capped by the flight's actual
-		// send rate, and gated on ackSpan >= sendSpan/2 so ACK compression cannot inflate rates.
+		// Forward queue stretches ackSpan (conservative, never inflates), so gate on
+		// startupQ < highQ (tolerating normal 10-25ms WAN/Wi-Fi/5G jitter) while still
+		// requiring low reverse queue (revQMs < targetQ), ackSpan >= sendSpan/2, and sendCap.
 		if !s.trainActive || trainMetaFlight > s.trainFlightID {
 			s.trainActive = true
 			s.trainFlightID = trainMetaFlight
@@ -1091,6 +1166,7 @@ func (s *Sender) OnCongestionEventEx(
 
 	// 3. Advance round boundary & record delivery rate sample.
 	roundEnded := false
+	s.round1HoldInitPrev = s.round1HoldInitPace
 	if s.roundEndPN < 0 && s.lastSentPN >= 0 {
 		s.roundEndPN = s.lastSentPN
 	}
@@ -1098,17 +1174,19 @@ func (s *Sender) OnCongestionEventEx(
 		roundEnded = true
 		s.roundCount++
 		s.roundEndPN = s.lastSentPN
+		s.reStartupFloorBps = 0
 		if s.roundCount == 1 {
 			if s.measuredBWBps > 0 && s.maxBWBps > s.measuredBWBps {
 				// Clear the synthetic Round-0 initBps floor once Round 1 begins.
 				s.maxBWBps = s.measuredBWBps
 			}
-			// If Round 0 finished with zero loss and zero queue yet ACK-train could not sample
-			// (e.g. cold ARP / Wi-Fi / 4G-5G RRC wakeup released the flight in a burst whose ACKs
-			// returned compressed), keep Round-1 pacing at 1.0x initBps (CWND remains initCwnd)
-			// instead of collapsing to 1-2 Mbps for 3+ wasted RTTs.
+			// If Round 0 finished without congestion/heavy loss yet ACK-train could not sample
+			// (e.g. cold ARP / Wi-Fi / 4G-5G RRC wakeup released compressed ACKs or mild jitter),
+			// hold Round-1 pacing at 1.0x initBps (with 2x IW CWND) so Startup does not collapse
+			// to <1 MB/s for 3+ wasted RTTs.
+			r0LowLoss := s.roundLost <= 2 || s.roundLost*100 <= max(s.roundAcked+s.roundLost, 1)*8
 			if !s.round0TrainValid && s.state == StateStartup && !s.inPolicer &&
-				s.roundLost == 0 && startupQ < targetQ {
+				r0LowLoss && startupQ < highQ {
 				s.round1HoldInitPace = true
 			}
 		} else if s.roundCount >= 2 {
@@ -1139,6 +1217,7 @@ func (s *Sender) OnCongestionEventEx(
 			stepQ = max(stepQ, instQueueMs)
 		}
 		s.stepRoundLocked(eventTime, maxAckedPN, priorInFlight, effMinRTT, srtt, latestRTT, stepQ, targetQ, highQ, roundLoss, notAppLim)
+		s.round1HoldInitPrev = false
 		s.roundAcked, s.roundLost, s.roundNotAppLimited = 0, 0, false
 		s.roundMinRTT = 0
 		policerSuppressFEC := (s.inPolicer && (!s.policerPhysLoss || s.subState == subUp || s.subState == subRefill || s.policerCooldownRounds > 0)) ||
@@ -1158,7 +1237,8 @@ func (s *Sender) OnCongestionEventEx(
 		// low-rate or app-limited physical-loss flows (e.g. 4-30 Mbps UDP/TCP).
 		s.policerSmoothRounds = max(s.policerSmoothRounds, 4)
 		s.congDropAtm.Store(true)
-	} else if s.state == StateStartup && s.roundCount >= 1 && startupQ > s.startupBaseQ+highQ*2 {
+	} else if s.state == StateStartup && s.roundCount >= 1 && startupQ > s.startupBaseQ+highQ*2 &&
+		priorInFlight >= s.initCwndPkts()*mds {
 		// Immediate mid-round Startup exit if fresh forward queue exceeds 2*highQ so
 		// high-RTT / 1-BDP FIFO paths enter Drain BEFORE overflowing the router buffer.
 		// Never slash maxBWBps on zero-loss exits (a single mid-round stretched ACK must not
@@ -1221,10 +1301,18 @@ func (s *Sender) OnCongestionEventEx(
 		rate = s.clampRate(uint64(float64(s.maxBWBps) * effGain))
 	}
 	if s.round1HoldInitPace {
-		if s.state != StateStartup || s.roundCount != 1 || s.roundLost > 0 || startupQ >= targetQ || s.inPolicer {
+		if s.state != StateStartup || s.roundCount != 1 || startupQ >= highQ || s.inPolicer ||
+			(s.roundLost > 3 && s.roundLost*100 > max(s.roundAcked+s.roundLost, 1)*12) {
 			s.round1HoldInitPace = false
 		} else if rate < s.initBps {
 			rate = s.initBps
+		}
+	}
+	if s.reStartupFloorBps > 0 {
+		if s.state != StateStartup || s.inPolicer || startupQ >= targetQ || s.roundLost > 0 {
+			s.reStartupFloorBps = 0
+		} else if rate < s.reStartupFloorBps {
+			rate = s.reStartupFloorBps
 		}
 	}
 	s.pacingBps.Store(rate)
@@ -1249,16 +1337,34 @@ func (s *Sender) OnCongestionEventEx(
 		(s.state == StateProbeBW && (s.subState == subRefill || s.subState == subUp || s.subState == subDown ||
 			revQMs >= targetQ || queueMs >= targetQ)))
 
-	// Publish calibrated safe bandwidth for Careful Resume cache once in steady ProbeBW.
-	if s.state == StateProbeBW && s.maxBWBps >= minWireBps && effMinRTT > 0 {
-		if s.safeBWBps == 0 {
-			s.safeBWBps = s.maxBWBps
-		} else {
-			s.safeBWBps = (s.safeBWBps*3 + s.maxBWBps) / 4
-		}
-		s.safeBpsAtom.Store(s.safeBWBps)
-		if s.bwUpdateFn != nil && roundEnded {
-			notifyFn, notifySafe, notifyRTT = s.bwUpdateFn, s.safeBWBps, effMinRTT
+	// Publish calibrated safe bandwidth for Careful Resume cache (server & client memory).
+	// Primary calibration happens in steady ProbeBW; also publish a conservative Startup/Drain
+	// measurement after >=2 rounds of real non-app-limited delivery so short speedtests/bursts
+	// populate warm-start memory even before reaching ProbeBW.
+	if effMinRTT > 0 && hasRTT {
+		if s.state == StateProbeBW && s.maxBWBps >= minWireBps {
+			if s.safeBWBps == 0 {
+				s.safeBWBps = s.maxBWBps
+			} else {
+				s.safeBWBps = (s.safeBWBps*3 + s.maxBWBps) / 4
+			}
+			s.safeBpsAtom.Store(s.safeBWBps)
+			if s.bwUpdateFn != nil && roundEnded {
+				notifyFn, notifySafe, notifyRTT = s.bwUpdateFn, s.safeBWBps, effMinRTT
+			}
+		} else if roundEnded && (s.state == StateDrain || (s.state == StateStartup && s.roundCount >= 2)) &&
+			s.measuredBWBps >= minWireBps && s.lastRoundDeliv >= minWireBps &&
+			!s.inPolicer && !s.congDropAtm.Load() && queueMs < highQ &&
+			priorInFlight >= s.appLimitThresholdLocked() {
+			est := min(s.measuredBWBps, s.lastRoundDeliv)
+			est = s.clampRate((est * 80) / 100)
+			if est > s.safeBWBps {
+				s.safeBWBps = est
+				s.safeBpsAtom.Store(s.safeBWBps)
+				if s.bwUpdateFn != nil {
+					notifyFn, notifySafe, notifyRTT = s.bwUpdateFn, s.safeBWBps, effMinRTT
+				}
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -1443,10 +1549,10 @@ func (s *Sender) stepRoundLocked(
 		roundLoss < 0.25 && deliv > 0 && evalPacing > 0 &&
 		float64(deliv) >= float64(evalPacing)*max(1.0-roundLoss, 0.55)*0.75
 	r0BurstThresh := 0.12
-	if s.state == StateStartup && s.roundCount <= 1 {
-		// On Round 0, deliv may be CWND-diluted (IW/RTT << initBps) when ACK-train is
-		// skipped due to 10-20% physical loss; do not fire policerBurstDrop & blind FEC
-		// unless loss is unmistakably policer-level (>=24%).
+	if s.state == StateStartup && (s.roundCount <= 1 || s.round1HoldInitPrev) {
+		// On Round 0 (or held-init-pace Round 1), deliv may be CWND-diluted (IW/RTT << initBps)
+		// when ACK-train is skipped; do not fire policerBurstDrop & blind FEC unless loss is
+		// unmistakably policer-level (>=24%).
 		r0BurstThresh = 0.24
 	}
 	// If delivery scaled >= 1.25x during Startup with <30% loss BEFORE micro-pacing was engaged
@@ -1690,17 +1796,35 @@ func (s *Sender) stepRoundLocked(
 
 	switch s.state {
 	case StateCarefulResume:
-		s.resumeRounds++
 		rttBlown := s.resumeMinRTT > 0 && latestRTT > max(s.resumeMinRTT*2, s.resumeMinRTT+60*time.Millisecond)
 		if rttBlown || (queueMs >= highQ && roundLoss >= 0.05) || policerHit {
-			// Safe Retreat: bottleneck shrank or path changed — immediately drop to observed delivery and Drain.
+			// Safe Retreat: bottleneck shrank or path changed — immediately drop and Drain.
+			// Guard against tiny app-limited packets (e.g. 4KB TLS ServerHello -> 20KB/s deliv)
+			// locking the connection at a microscopic rate on transient wakeup jitter.
 			if deliv > 0 {
-				s.resetBWToLocked(deliv)
+				retreatBW := deliv
+				if !notAppLimited {
+					retreatBW = min(s.resumeRateBps/2, max(deliv, s.initBps/2))
+				}
+				s.resetBWToLocked(retreatBW)
 			}
 			s.inflightHi = max(bdp, 8*congestion.ByteCount(s.mds.Load()))
 			s.enterDrainLocked()
 			return
 		}
+		// Do NOT burn Careful Resume on tiny control/TLS/ping packets before real bulk traffic
+		// starts: keep bwRing refreshed with resumeRateBps across light rounds so the warm
+		// memory never expires after 10 small RTTs!
+		mdsNow := max(congestion.ByteCount(s.mds.Load()), congestion.MinInitialPacketSize)
+		warmTested := notAppLimited || s.roundAcked >= 16 || inFlight >= min(bdp/2, (s.initCwndPkts()*mdsNow)/2)
+		if !warmTested {
+			idx := int(s.roundCount % bwWindowRounds)
+			s.bwRing[idx] = bwSample{round: s.roundCount, bps: s.resumeRateBps}
+			s.maxBWBps = max(s.maxBWBps, s.resumeRateBps)
+			s.measuredBWBps = max(s.measuredBWBps, s.resumeRateBps)
+			return
+		}
+		s.resumeRounds++
 		if s.resumeRounds >= 2 || (s.resumeRounds >= 1 && queueMs < targetQ && excessLoss < 0.03) {
 			// Validated warm path: transition seamlessly to Startup (or ProbeBW if already near cap).
 			if s.maxWireBps > 0 && s.maxBWBps >= (s.maxWireBps*90)/100 {
@@ -1767,10 +1891,10 @@ func (s *Sender) stepRoundLocked(
 			s.enterDrainLocked()
 			return
 		}
-		if s.maxBWBps >= uint64(float64(s.fullBW)*1.25) {
+		if s.measuredBWBps > 0 && s.maxBWBps >= uint64(float64(s.fullBW)*1.25) {
 			s.fullBW = s.maxBWBps
 			s.fullBWRounds = 0
-		} else if notAppLimited && s.lastRoundDeliv > 0 {
+		} else if notAppLimited && s.lastRoundDeliv > 0 && s.measuredBWBps > 0 {
 			s.fullBWRounds++
 		}
 		if s.fullBWRounds >= 3 || (s.maxWireBps > 0 && s.maxBWBps >= s.maxWireBps) {
@@ -1974,13 +2098,15 @@ func (s *Sender) stepRoundLocked(
 				s.downRounds = 0
 				s.pacingGain = probeDownGain
 			} else if !s.inPolicer && !wasInPolicer && s.policerSmoothRounds == 0 && !policerHit && !policerBurstDrop &&
-				s.upRounds >= 2 && s.roundLost == 0 && queueMs < targetQ && !congTailDrop &&
+				excessLoss < 0.02 && roundLoss <= max(s.physLossEst*1.35+0.015, 0.02) && queueMs < targetQ && !congTailDrop &&
 				s.pipeRTTLocked(minRTT, srtt) <= (minRTT*3)/2 &&
-				s.fullBW > 0 && s.maxBWBps >= uint64(float64(s.fullBW)*1.18) &&
+				s.fullBW > 0 &&
+				((s.upRounds >= 2 && s.maxBWBps >= uint64(float64(s.fullBW)*1.18)) ||
+					(s.upRounds >= 1 && s.maxBWBps < s.initBps && deliv >= uint64(float64(s.fullBW)*1.15))) &&
 				(s.maxWireBps == 0 || s.maxBWBps < (s.maxWireBps*92)/100) {
-				// Cleanly absorbed +25% ProbeBW_UP with empty queue and zero congestion:
+				// Cleanly absorbed ProbeBW_UP with empty queue and zero excess congestion loss:
 				// re-enter exponential Startup to claim freed / stepped-up bandwidth in 2-3 RTTs
-				// instead of crawling +25% per second.
+				// instead of crawling +25% per second (tolerate normal physical loss absorbed by FEC).
 				s.state = StateStartup
 				s.subState = subCruise
 				s.pacingGain = s.startupPacingGain()
@@ -2080,6 +2206,7 @@ func (s *Sender) enterDrainLocked() {
 	s.cwndGain = 2.0
 	s.trainActive = false
 	s.round1HoldInitPace = false
+	s.reStartupFloorBps = 0
 	s.startupRevQStreak = 0
 	s.startupRevQ = 0
 }
@@ -2106,6 +2233,10 @@ func (s *Sender) enterProbeBWLocked(now monotime.Time) {
 	s.pacingGain = 1.0
 	s.trainActive = false
 	s.round1HoldInitPace = false
+	s.reStartupFloorBps = 0
+	if s.lastFullFlightAt.IsZero() {
+		s.lastFullFlightAt = now
+	}
 	if s.priority == PriorityBandwidth {
 		s.cwndGain = 2.25
 	} else {

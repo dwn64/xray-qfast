@@ -178,6 +178,9 @@ func (c *client) ensureConnLocked(ctx context.Context) error {
 		},
 	)
 	qc.SetQFastSafeRateHooks(nil, func(downSafeBps uint64) {
+		if !qc.HasRTTMeasurement() {
+			return
+		}
 		_, minRTT, _ := qc.RTTStats()
 		if minRTT > 0 {
 			rc.UpdateDownlink(serverKey, localPrefix, downSafeBps, minRTT, time.Now())
