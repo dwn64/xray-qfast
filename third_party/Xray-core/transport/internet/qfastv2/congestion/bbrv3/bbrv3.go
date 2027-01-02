@@ -155,37 +155,40 @@ type Sender struct {
 	resumeRounds  int
 
 	// Packet delivery-rate estimator (BBR-style).
-	deliveredBytes     uint64
-	deliveredAt        monotime.Time
-	deliveredRevQ      time.Duration
-	deliveredRTT       time.Duration
-	firstSentTime      monotime.Time
-	lastSentPN         congestion.PacketNumber
-	roundEndPN         congestion.PacketNumber
-	roundCount         uint64
-	appLimitedEnd      congestion.PacketNumber
-	flightID           uint32
-	curFlightPace      uint64
-	prevFlightID       uint32
-	prevFlightPace     uint64
-	trainFlightID      uint32
-	trainFirstSent     monotime.Time
-	trainFirstAck      monotime.Time
-	trainFirstDeliv    uint64
-	trainActive        bool
-	round0TrainValid   bool
-	round1HoldInitPace bool
-	round1HoldInitPrev bool
-	reStartupFloorBps  uint64
-	lastSendActiveAt   monotime.Time
-	lastFullFlightAt   monotime.Time
-	sentRing           []sentMeta
-	sentRingMask       uint64
-	sentRingHighAt     monotime.Time
-	delivRing          [delivCheckpointSlots]delivCheckpoint
-	delivRingNext      int
-	lastDelivCPAt      monotime.Time
-	lastDelivCPPN      congestion.PacketNumber
+	deliveredBytes       uint64
+	deliveredAt          monotime.Time
+	deliveredRevQ        time.Duration
+	deliveredRTT         time.Duration
+	firstSentTime        monotime.Time
+	lastSentPN           congestion.PacketNumber
+	roundEndPN           congestion.PacketNumber
+	roundCount           uint64
+	appLimitedEnd        congestion.PacketNumber
+	flightID             uint32
+	curFlightPace        uint64
+	prevFlightID         uint32
+	prevFlightPace       uint64
+	trainFlightID        uint32
+	trainMinSent         monotime.Time
+	trainMaxSent         monotime.Time
+	trainFirstAck        monotime.Time
+	trainFirstDeliv      uint64
+	trainActive          bool
+	round0TrainValid     bool
+	startupDataHoldUsed  bool
+	round1HoldInitPace   bool
+	round1HoldInitPrev   bool
+	round1HoldUntilRound uint64
+	reStartupFloorBps    uint64
+	lastSendActiveAt     monotime.Time
+	lastFullFlightAt     monotime.Time
+	sentRing             []sentMeta
+	sentRingMask         uint64
+	sentRingHighAt       monotime.Time
+	delivRing            [delivCheckpointSlots]delivCheckpoint
+	delivRingNext        int
+	lastDelivCPAt        monotime.Time
+	lastDelivCPPN        congestion.PacketNumber
 
 	// Bandwidth & RTT filters.
 	bwRing           [bwWindowRounds]bwSample
@@ -365,16 +368,16 @@ func (s *Sender) initCwndPkts() congestion.ByteCount {
 
 func (s *Sender) initStartupWireBps() uint64 {
 	mds := max(congestion.ByteCount(s.mds.Load()), congestion.MinInitialPacketSize)
-	// Spread initial 64/48-pkt flight smoothly over 9-15ms so good high-BDP paths launch
-	// near ~51-68 Mbps (server) or ~31-38 Mbps (client) on RTT #0 without slamming 30-50M 1-BDP FIFOs.
-	paceSec := 0.015
+	// Spread initial 64/48-pkt flight over 16-24ms (> typical 15ms WAN jitter, fitting cleanly
+	// inside 20-30 Mbps shallow token-bucket policers while launching near ~33-42 Mbps on RTT #0).
+	paceSec := 0.024
 	if s.isServer {
-		paceSec = 0.012
+		paceSec = 0.020
 		if s.priority == PriorityBandwidth {
-			paceSec = 0.009
+			paceSec = 0.016
 		}
 	} else if s.priority == PriorityBandwidth {
-		paceSec = 0.012
+		paceSec = 0.018
 	}
 	bps := uint64(float64(s.initCwndPkts()*mds) / paceSec)
 	return s.clampRate(bps)
@@ -788,17 +791,11 @@ func (s *Sender) getCwndLocked() congestion.ByteCount {
 	}
 	if s.state == StateStartup {
 		targetQ, _ := s.queueThresholdsLocked(rtt)
-		// Apply 1.35x Round-0/1 CWND cap ONLY when Round-0 already built queue/loss (shallow
-		// 1-BDP FIFO protection) or after a heavy policer strike — NEVER throttle clean zero-queue
-		// good lines! And when Startup is clean (zero loss, low queue, actively growing), align
-		// CWND gain with startupPacingGain (2.77x-2.89x) to eliminate 30% mid-RTT CWND stalls.
+		// Apply 1.35x Round-0/1 CWND cap ONLY when Round-0 already built forward queue or
+		// heavy loss (shallow 1-BDP FIFO / policer protection) — NEVER throttle clean jittery
+		// Round-0 paths whose ACK-train dispersion merely stretched below initBps!
 		highTrainSeed := s.round0TrainValid && s.maxBWBps >= s.initBps/2
-		// If Round-0 ACK-train stretched well below initBps (< 80% of launch pace), Round 0
-		// already observed the link bottleneck ceiling: cap Round 1 CWND at 1.35x so we confirm
-		// smoothly without overflowing a 1-BDP FIFO, while good lines (>= 80% of initBps) and
-		// zero-queue physical/AQM loss paths launch at full unthrottled speed!
-		bottleneckFoundR0 := s.round0TrainValid && s.measuredBWBps > 0 && s.measuredBWBps < (s.initBps*80)/100
-		if ((s.roundCount <= 1 && (bottleneckFoundR0 || (highTrainSeed && (s.lastQueueMs >= targetQ/2 || s.prevRoundLoss >= 0.25)))) ||
+		if ((s.roundCount <= 1 && highTrainSeed && (s.lastQueueMs >= targetQ/2 || s.prevRoundLoss >= 0.25)) ||
 			(s.policerStrikes > 0 && s.prevRoundLoss >= 0.35)) && gain > 1.35 {
 			gain = 1.35
 		} else if s.fullBWRounds >= 1 {
@@ -889,7 +886,7 @@ func (s *Sender) getCwndLocked() congestion.ByteCount {
 				cwnd = jitCwnd
 			}
 		}
-		if s.round1HoldInitPace && s.roundCount == 1 {
+		if s.round1HoldInitPace {
 			// Pair Round-1 initBps pacing hold with 2x initial flight CWND (~153KB server /
 			// ~115KB client) so compressed-ACK/jittery cold starts actually probe at initBps
 			// over ~40ms instead of stalling idle on initCwnd for the rest of the RTT.
@@ -1172,6 +1169,7 @@ func (s *Sender) OnCongestionEventEx(
 	minDt := clampDur(effMinRTT/4, 500*time.Microsecond, 5*time.Millisecond)
 	var maxAckedPN congestion.PacketNumber = -1
 	var bestSampleBps uint64
+	var earliestAckedSent monotime.Time
 	var latestAckedSent monotime.Time
 	var trainMetaFlight uint32
 	hasTrainMeta := false
@@ -1211,10 +1209,19 @@ func (s *Sender) OnCongestionEventEx(
 				sampleAppLimited = false
 			}
 		}
-		if !hasTrainMeta || meta.sentTime.After(latestAckedSent) {
+		if !hasTrainMeta {
+			earliestAckedSent = meta.sentTime
 			latestAckedSent = meta.sentTime
 			trainMetaFlight = meta.flightID
 			hasTrainMeta = true
+		} else {
+			if meta.sentTime.Before(earliestAckedSent) {
+				earliestAckedSent = meta.sentTime
+			}
+			if meta.sentTime.After(latestAckedSent) {
+				latestAckedSent = meta.sentTime
+				trainMetaFlight = meta.flightID
+			}
 		}
 		meta.valid = false
 	}
@@ -1290,11 +1297,18 @@ func (s *Sender) OnCongestionEventEx(
 		if !s.trainActive || trainMetaFlight > s.trainFlightID {
 			s.trainActive = true
 			s.trainFlightID = trainMetaFlight
-			s.trainFirstSent = latestAckedSent
+			s.trainMinSent = earliestAckedSent
+			s.trainMaxSent = latestAckedSent
 			s.trainFirstAck = eventTime
 			s.trainFirstDeliv = s.deliveredBytes
 		} else if trainMetaFlight == s.trainFlightID && s.deliveredBytes > s.trainFirstDeliv {
-			sendSpan := latestAckedSent.Sub(s.trainFirstSent)
+			if earliestAckedSent.Before(s.trainMinSent) {
+				s.trainMinSent = earliestAckedSent
+			}
+			if latestAckedSent.After(s.trainMaxSent) {
+				s.trainMaxSent = latestAckedSent
+			}
+			sendSpan := s.trainMaxSent.Sub(s.trainMinSent)
 			ackSpan := eventTime.Sub(s.trainFirstAck)
 			trainBytes := s.deliveredBytes - s.trainFirstDeliv
 			trainMinDt := max(minDt, 4*time.Millisecond)
@@ -1317,7 +1331,7 @@ func (s *Sender) OnCongestionEventEx(
 				if sendCap > 0 && trainBps > sendCap {
 					trainBps = sendCap
 				}
-				if s.roundCount == 0 {
+				if s.roundCount == 0 || !s.round0TrainValid {
 					s.round0TrainValid = true
 				}
 				if trainBps > bestSampleBps {
@@ -1356,17 +1370,24 @@ func (s *Sender) OnCongestionEventEx(
 				// Clear the synthetic Round-0 initBps floor once Round 1 begins.
 				s.maxBWBps = s.measuredBWBps
 			}
-			// If Round 0 finished without congestion/heavy loss yet ACK-train could not sample
-			// (e.g. cold ARP / Wi-Fi / 4G-5G RRC wakeup released compressed ACKs or mild jitter),
-			// hold Round-1 pacing at 1.0x initBps (with 2x IW CWND) so Startup does not collapse
-			// to <1 MB/s for 3+ wasted RTTs.
-			r0LowLoss := s.roundLost <= 2 || s.roundLost*100 <= max(s.roundAcked+s.roundLost, 1)*8
-			if !s.round0TrainValid && s.state == StateStartup && !s.inPolicer &&
-				r0LowLoss && startupQ < highQ {
-				s.round1HoldInitPace = true
-			}
-		} else if s.roundCount >= 2 {
+		}
+		if s.round1HoldInitPace && s.roundCount >= s.round1HoldUntilRound {
 			s.round1HoldInitPace = false
+		}
+		// Consume the one-shot first-data-flight check on the very first real data round
+		// (>=8 packets acked/lost) so policer loss-recovery rounds can NEVER trigger it later.
+		// If that opening data flight finished cleanly without congestion/heavy loss yet
+		// ACK-train could not sample (or was stretched far below initBps by jitter with zero
+		// queue buildup), hold pacing at 1.0x initBps (with 2x IW CWND) for 1 full data round.
+		if !s.startupDataHoldUsed && s.roundAcked+s.roundLost >= 8 {
+			s.startupDataHoldUsed = true
+			r0LowLoss := s.roundLost <= 2 || s.roundLost*100 <= max(s.roundAcked+s.roundLost, 1)*8
+			if s.state == StateStartup && !s.inPolicer && s.policerStrikes == 0 &&
+				r0LowLoss && s.measuredBWBps < s.initBps/2 &&
+				((!s.round0TrainValid && startupQ < highQ) || startupQ < targetQ) {
+				s.round1HoldInitPace = true
+				s.round1HoldUntilRound = s.roundCount + 1
+			}
 		}
 	}
 
@@ -1490,7 +1511,7 @@ func (s *Sender) OnCongestionEventEx(
 		rate = s.clampRate(uint64(float64(s.maxBWBps) * effGain))
 	}
 	if s.round1HoldInitPace {
-		if s.state != StateStartup || s.roundCount != 1 || startupQ >= highQ || s.inPolicer ||
+		if s.state != StateStartup || s.roundCount >= s.round1HoldUntilRound || startupQ >= highQ || s.inPolicer ||
 			(s.roundLost > 3 && s.roundLost*100 > max(s.roundAcked+s.roundLost, 1)*12) {
 			s.round1HoldInitPace = false
 		} else if rate < s.initBps {
@@ -1629,9 +1650,9 @@ func (s *Sender) stepRoundLocked(
 		}
 	}
 	// In Startup, compare delivery against the phase-aligned actual send rate of that round
-	// (preventing CWND-limited Startup flights from appearing to "miss" an unachievable 2.77x
-	// pacing rate and falsely triggering policerBurstDrop on 6-18% public-internet loss),
-	// while keeping ProbeBW strictly against curPacing so a real policer stalling CWND cannot hide.
+	// floored at 0.70*evalPacing (matching the ~2.0/2.77 CWND-to-pacing geometric ratio so
+	// CWND-limited Startup on 6-18% AQM loss does not falsely trip policerBurstDrop, while
+	// policer-induced CWND stalls can never pull evalPacing down to hide a hard policer wall).
 	if s.state == StateStartup {
 		refSendRate := s.prevRoundSentRate
 		if refSendRate == 0 && s.roundCount <= 1 && s.roundSentBytes > 0 && !s.roundFirstSendAt.IsZero() && now.After(s.roundFirstSendAt) {
@@ -1640,7 +1661,7 @@ func (s *Sender) stepRoundLocked(
 			}
 		}
 		if refSendRate > 0 && refSendRate < evalPacing {
-			evalPacing = refSendRate
+			evalPacing = max(refSendRate, (evalPacing*70)/100)
 		}
 	}
 	deliv := s.lastRoundDeliv
@@ -1687,6 +1708,7 @@ func (s *Sender) stepRoundLocked(
 	}
 	startupGrowing := s.state == StateStartup && deliv > 0 && evalPacing > 0 &&
 		((float64(deliv) >= float64(evalPacing)*max(1.0-roundLoss, 0.60)*0.82 && roundLoss < 0.20 &&
+			(roundLoss < 0.08 || prevDeliv == 0 || float64(deliv) >= float64(prevDeliv)*1.20) &&
 			(s.fullBW == 0 || s.maxBWBps >= uint64(float64(s.fullBW)*1.20))) || persistentHighPhys)
 	probeUpGrowing := s.state == StateProbeBW && s.subState == subUp && deliv > 0 &&
 		s.fullBW > 0 && deliv >= uint64(float64(s.fullBW)*1.12) && roundLoss < 0.35
@@ -1766,14 +1788,16 @@ func (s *Sender) stepRoundLocked(
 	// a >=12% zero-queue drop with deliv < 0.84*evalPacing IS hitting the policer ceiling!
 	startupDelivGrew := s.state == StateStartup && roundLoss < 0.30 &&
 		(s.policerSmoothRounds == 0 || s.physLossEst >= 0.005) &&
-		prevDeliv > 0 && float64(deliv) >= float64(prevDeliv)*1.15
+		prevDeliv > 0 && float64(deliv) >= float64(prevDeliv)*1.25
 	policerBurstDrop := !policerCoolingDown && !startupGrowing && !startupDelivGrew && !r0PhysDeliveryOK && notAppLimited && queueMs < targetQ &&
 		excessLossPre >= r0BurstThresh && deliv > 0 && evalPacing > 0 &&
 		float64(deliv) < float64(evalPacing)*expWireSurv*0.84
 	// On a rate-independent physical/AQM loss link (e.g. 6-15% loss while Startup is still
 	// ramping), delivery matches (1 - roundLoss) * actualSendRate rather than hitting a hard
-	// policer wall; require flat delivery OR >=25% loss before declaring policerBurstDrop.
-	if policerBurstDrop && s.state == StateStartup && roundLoss < 0.25 && !flatDeliv && s.policerSmoothRounds == 0 {
+	// policer wall; only exempt Startup rounds whose delivery actually tracks (1 - roundLoss) * evalPacing.
+	startupTracksPhysLoss := s.state == StateStartup && roundLoss < 0.25 && deliv > 0 && evalPacing > 0 &&
+		float64(deliv) >= float64(evalPacing)*max(1.0-roundLoss, 0.55)*0.72
+	if policerBurstDrop && startupTracksPhysLoss && !flatDeliv && s.policerSmoothRounds == 0 {
 		policerBurstDrop = false
 	}
 	cruiseExcessThresh := max(0.08, 0.08+0.40*s.physLossEst)
@@ -1801,10 +1825,12 @@ func (s *Sender) stepRoundLocked(
 	cruisePhysSample := s.state == StateProbeBW && s.subState == subCruise && s.cruiseRounds >= 1 &&
 		queueMs < targetQ && s.policerStrikes == 0 && s.policerSmoothRounds == 0 &&
 		roundLoss < 0.35 && (s.physLossEst >= 0.03 || prevLoss >= 0.08)
+	startupUncongested := s.state == StateStartup &&
+		(roundLoss < 0.05 || startupGrowing || startupTracksPhysLoss)
 	uncongestedSample := !policerHit && !policerBurstDrop && !suddenStartupPolicerClip &&
 		!policerCoolingDown && !s.inPolicer && s.policerSmoothRounds == 0 &&
 		(drainingCleanFlight ||
-			(queueMs < targetQ && (startupGrowing || probeUpGrowing || s.state == StateStartup)) ||
+			(queueMs < targetQ && (startupGrowing || probeUpGrowing || startupUncongested)) ||
 			cruisePhysSample)
 	if uncongestedSample {
 		alpha := 0.25
@@ -1925,12 +1951,15 @@ func (s *Sender) stepRoundLocked(
 	}
 	wasInPolicer := s.inPolicer
 	policerClimbed := false
-	// A drop-on-arrival token-bucket policer never builds a sustained deep FIFO queue:
-	// if sustained router queuing (>= highQ for 2 rounds, or >= 2*highQ immediately) forms
-	// while inPolicer, we are on a buffered bottleneck (e.g. post-storm recovery) — exit policer!
-	if s.inPolicer && queueMs >= highQ {
+	// A drop-on-arrival token-bucket policer never builds a sustained FIFO queue (nor a clean
+	// zero-loss queue during subUp probes): if queueMs >= highQ (or zero-loss queue >= targetQ/2
+	// during subUp / >= targetQ anytime) forms while inPolicer, we are on a buffered bottleneck
+	// (e.g. post-storm FIFO recovery) — exit policer cleanly!
+	bufferedQueueSignal := queueMs >= highQ ||
+		(s.roundLost == 0 && (queueMs >= targetQ || (probeUpSampled && queueMs >= max(targetQ/2, 6))))
+	if s.inPolicer && bufferedQueueSignal {
 		s.policerHighQCount++
-		if s.policerHighQCount >= 2 || queueMs >= highQ*2 {
+		if s.policerHighQCount >= 2 || queueMs >= highQ*2 || (s.roundLost == 0 && queueMs >= targetQ) {
 			s.inPolicer = false
 			s.policerLockBW = 0
 			s.policerPeakBW = 0
@@ -2014,16 +2043,16 @@ func (s *Sender) stepRoundLocked(
 				}
 				// Escape valve out of false / transient policer jail:
 				//   - On physical/AQM loss links (policerPhysLoss): 2 consecutive probes scaling >= 1.08x.
-				//   - On clean/recovered links (e.g. post-storm or post-reordering): 3 consecutive probes
-				//     scaling >= 1.08x (a real fixed policer cannot pass 1.08^3 = 1.26x cleanly without
-				//     hitting its ceiling!), OR 2 clean climbs already back >= 95% of policerPeakBW.
-				needProbes := 3
-				if s.policerPhysLoss || (s.policerPeakBW > 0 && effDeliv >= (s.policerPeakBW*95)/100 && s.roundLost == 0) {
-					needProbes = 2
-				}
-				if effDeliv >= (oldLock*108)/100 {
+				//   - On clean links: ONLY count exit probes once delivery strictly exceeds the
+				//     previously proven policer ceiling (effDeliv >= 1.15*policerPeakBW) — climbing
+				//     back from a low lock (e.g. 1.27 -> 1.62 MB/s) below policerPeakBW must keep
+				//     inPolicer micro-pacing active! (Real buffered links like post-storm FIFOs
+				//     also exit immediately once queueMs >= highQ forms.)
+				canExit := s.policerPhysLoss || s.policerPeakBW == 0 ||
+					(effDeliv >= (s.policerPeakBW*115)/100 && s.roundLost == 0)
+				if canExit && effDeliv >= (oldLock*108)/100 {
 					s.policerCleanProbes++
-					if s.policerCleanProbes >= needProbes {
+					if s.policerCleanProbes >= 2 {
 						s.inPolicer = false
 						s.policerLockBW = 0
 						s.policerPeakBW = 0
@@ -2180,7 +2209,7 @@ func (s *Sender) stepRoundLocked(
 			newBDP := safeByteCount(float64(s.maxBWBps) * s.pipeRTTLocked(minRTT, srtt).Seconds())
 			s.inflightHi = max((newBDP*15)/10, 8*congestion.ByteCount(s.mds.Load()))
 			s.enterProbeBWLocked(now)
-			s.probeAt = now.Add(max(minRTT*10, 300*time.Millisecond))
+			s.probeAt = now.Add(max(minRTT*4, 250*time.Millisecond))
 			return
 		}
 		if s.roundCount == 1 {
@@ -2405,7 +2434,7 @@ func (s *Sender) stepRoundLocked(
 					} else {
 						s.pacingGain = 1.28
 					}
-				} else if s.policerCleanProbes >= 1 {
+				} else if s.policerCleanProbes >= 1 || (s.policerPeakBW > 0 && s.policerLockBW < (s.policerPeakBW*85)/100) {
 					s.pacingGain = 1.20
 				} else {
 					s.pacingGain = 1.12
@@ -2512,9 +2541,9 @@ func (s *Sender) stepRoundLocked(
 					s.pacingGain = 1.0
 					if policerClimbed {
 						if s.roundLost == 0 || s.policerPhysLoss {
-							s.probeAt = now.Add(max(minRTT*5, 150*time.Millisecond))
+							s.probeAt = now.Add(max(minRTT*3, 150*time.Millisecond))
 						} else {
-							s.probeAt = now.Add(max(minRTT*10, 350*time.Millisecond))
+							s.probeAt = now.Add(max(minRTT*8, 300*time.Millisecond))
 						}
 					} else if s.policerPhysLoss {
 						s.probeAt = now.Add(max(minRTT*8, 350*time.Millisecond))

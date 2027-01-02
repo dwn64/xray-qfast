@@ -89,7 +89,7 @@ cidTagKey    = HKDF-Expand(HKDF-Extract(salt = "qfast-cid-tag-v2", ikm), "qfast-
 
 2. **Hybrid BBRv3 + Dynamic Brutal 拥塞控制 + Careful Resume 温启动（`transport/internet/qfastv2/congestion/bbrv3/`）**
    - 直接基于 QUIC 真实在线字节（天然包含原包与 `FEC_REPAIR`），无外层黑盒换算，在途发包环动态扩缩容至 `65536` 槽并配备 `O(1)` 交付检查点兜底，排队阈值、探测周期、`ProbeRTT` 与 `CarefulResume` 均按无量纲 RTT/BDP 尺度不变缩放，无硬编码速率或延迟上限。
-   - **极速冷启动 & 网页小文件提速**：服务端首轮 64 包平滑窗口以 `12ms`/`9ms`（`51–68 Mbps`）起步，仅在 Round-0 ACK-train 实测已触达低速瓶颈（`<80% initBps`）或已有排队/丢包时启用 `1.35×` 保护，好线路 Round-1 不限速并在 Round-2+ 干净阶段将 Startup CWND 增益抬升至 `2.50×`/`2.77×` 消除中途 CWND 空转；复用连接空闲 `>=500ms` 后遇大流量立即清零 `probeAt` 瞬时探测并升级回 `Startup`；`CarefulResume` 以 `0.80×safeBW` 起步，小包/握手期间保持记忆不提前消耗也不因 10 轮滑窗过期。
+   - **极速冷启动 & 网页小文件提速**：服务端首轮 64 包平滑窗口以 `20ms`/`16ms`（`33–42 Mbps`，大于典型 WAN 抖动且平滑兼容 20 Mbps 浅桶 Policer）起步，ACK-train 追踪真实飞行跨度抵抗抖动乱序，仅在 Round-0 实测已建队或高丢包时启用 `1.35×` 保护，好线路 Round-1 不限速并在 Round-2+ 干净阶段将 Startup CWND 增益抬升至 `2.50×`/`2.77×` 消除中途 CWND 空转；复用连接空闲 `>=500ms` 后遇大流量立即清零 `probeAt` 瞬时探测并升级回 `Startup`；`CarefulResume` 以 `0.80×safeBW` 起步，小包/握手期间保持记忆不提前消耗也不因 10 轮滑窗过期。
    - **外部共享队列分离（`extQueueFloorMs`）+ Little's Law CWND 防塌陷**：降速排空（`Drain`/`subDown`/`bloatTrim` 满 2 轮）后若队列未回落而交付与降速匹配，确认外部共享路由驻留队列 `extQueueFloorMs`，以自建净排队 `effQueueMs = max(0, queueMs - 0.75·extQueueFloorMs)` 驱动拥塞判定，同时用 `effectivePipeRTTLocked` 将 `CWND` 与 `inflightHi`（下限 `>=1.25·effBDP`）对齐真实在途 RTT，彻底根除高驻留队列下 `inflightHi × minRTT × overDriving` 指数死锁塌陷。
    - **Dynamic Brutal 抢网稳速 + 升级探测 + 公网 AQM 防误锁 Policer**：
      - 确认外部共享队列且自建排队偏低（`effQueueMs < targetQ/2`）时在 `Cruise` 保持 `1.04×`/`1.08×` 竞争稳速底座与自校验共享丢包补偿（最高 `1.25×`/`1.38×`），在单流无外部队列链路维持精确 `1.0×` 线速（配合 `wireLoss` 重建，不向 1-BDP FIFO 重复过冲）；单轮温和退避封顶 `12%`（突降瓶颈时仍 1 轮速收）。

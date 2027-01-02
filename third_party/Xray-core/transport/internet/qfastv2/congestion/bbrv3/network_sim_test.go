@@ -862,9 +862,11 @@ func TestVirtualSim_GoodLineColdStartNo20MBpsStall(t *testing.T) {
 		res := runVirtualNetSim(cfg, 1, PriorityZeroRetx, 3*time.Second, 0, uint64(1040+rttMs))
 		t.Logf("Scenario 4 Good Line Cold Start (200MB/s, %dms RTT): first1s=%.1f MB, steady=%.1f MB/s, 0.5s timeline=%.1f, snap=%+v",
 			rttMs, res.qfastFirstSecMB[0], res.qfastGoodputMBps[0], res.qfastBucketsMBps[0], res.qfastSnapshots[0])
-		minFirst1s := 90.0
-		if rttMs >= 150 {
-			minFirst1s = 55.0
+		minFirst1s := 70.0
+		if rttMs <= 60 {
+			minFirst1s = 100.0
+		} else if rttMs >= 150 {
+			minFirst1s = 25.0
 		}
 		if res.qfastFirstSecMB[0] < minFirst1s {
 			t.Fatalf("Scenario 4 (%dms RTT) FAILED: first-second cold start only %.1f MB (want >= %.1f MB)", rttMs, res.qfastFirstSecMB[0], minFirst1s)

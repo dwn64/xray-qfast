@@ -461,10 +461,11 @@ func (c *Controller) RepairWindowForLayer(
 	if baseW <= 8 || r <= 0 {
 		return baseW
 	}
-	// Layer 1 (Fast Local Layer) must be at least as wide as the inter-repair spacing
-	// ceil(1/r) + ceil(meanBurst) so no source packet emitted since the previous repair
-	// is skipped; only split into dual layers when Layer 1 is meaningfully tighter than baseW.
-	if !coldEscort && r < 0.18 {
+	// Incremental RREF already solves isolated 1-packet drops with zero extra wait using full
+	// baseW macro equations. Only split off narrow Layer-1 local repairs when redundancy is
+	// abundant (r >= 0.45, e.g. heavy loss / low-speed up to 200%) or during Stream cold-start
+	// escort — never thin out modest-redundancy TrackDatagram (e.g. 2% UDP) burst-bridging capacity.
+	if !(coldEscort && track == TrackStream) && r < 0.45 {
 		return baseW
 	}
 	b := max(meanBurst, 1.0)
@@ -474,15 +475,12 @@ func (c *Controller) RepairWindowForLayer(
 	if wFast >= (baseW*2)/3 {
 		return baseW
 	}
-	// Adaptive Dual-Layer cadence: under heavy bursts (B >= 2.5), dedicate 75% of repairs to
-	// the wide macro layer (W=32) so 10-15 packet consecutive bursts never starve for wide
-	// MDS equations, while interleaving 25-33% fast local Layer-1 equations for instant
-	// low-latency recovery and RREF cascading.
-	fastEvery := uint64(3)
+	// Adaptive Dual-Layer cadence: dedicate 75-80% of repairs to the wide macro layer (W=24/32)
+	// so multi-packet bursts never starve for wide MDS equations, while interleaving 20-25%
+	// fast local Layer-1 equations for instant recovery and RREF cascading under heavy bursts.
+	fastEvery := uint64(4)
 	if b >= 3.0 {
 		fastEvery = 5
-	} else if b >= 2.5 {
-		fastEvery = 4
 	}
 	if repairSeq%fastEvery == 0 {
 		return wFast
