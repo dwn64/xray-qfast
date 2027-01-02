@@ -3,8 +3,9 @@ package fec
 import "crypto/subtle"
 
 var (
-	gfInv    [256]byte
-	gfMulTbl [256][256]byte
+	gfInv      [256]byte
+	gfMulTbl   [256][256]byte
+	gfSplitTbl [256][32]byte // [0:16] = c * (0..15), [16:32] = c * ((0..15)<<4) for SIMD PSHUFB/VTBL
 )
 
 func init() {
@@ -26,6 +27,10 @@ func init() {
 		gfInv[a] = expTbl[255-la]
 		for b := 1; b < 256; b++ {
 			gfMulTbl[a][b] = expTbl[la+logTbl[b]]
+		}
+		for nib := range 16 {
+			gfSplitTbl[a][nib] = gfMulTbl[a][nib]
+			gfSplitTbl[a][16+nib] = gfMulTbl[a][nib<<4]
 		}
 	}
 }
@@ -51,13 +56,21 @@ func coeffFor(seed uint16, symID uint64) byte {
 
 // gfMulAdd computes dst[i] ^= gfMul(src[i], c) for i in 0..len(src)-1.
 func gfMulAdd(dst, src []byte, c byte) {
-	if c == 0 || len(src) == 0 {
+	n := len(src)
+	if c == 0 || n == 0 {
 		return
 	}
 	if c == 1 {
-		subtle.XORBytes(dst[:len(src)], dst[:len(src)], src)
+		subtle.XORBytes(dst[:n], dst[:n], src)
 		return
 	}
+	done := gfMulAddSIMD(dst[:n], src, c)
+	if done < n {
+		gfMulAddScalar(dst[done:n], src[done:n], c)
+	}
+}
+
+func gfMulAddScalar(dst, src []byte, c byte) {
 	row := &gfMulTbl[c]
 	n := len(src)
 	i := 0
@@ -84,21 +97,32 @@ func gfScaleInPlace(dst []byte, c byte) {
 	case 1:
 		return
 	default:
-		row := &gfMulTbl[c]
 		n := len(dst)
-		i := 0
-		for ; i+8 <= n; i += 8 {
-			dst[i] = row[dst[i]]
-			dst[i+1] = row[dst[i+1]]
-			dst[i+2] = row[dst[i+2]]
-			dst[i+3] = row[dst[i+3]]
-			dst[i+4] = row[dst[i+4]]
-			dst[i+5] = row[dst[i+5]]
-			dst[i+6] = row[dst[i+6]]
-			dst[i+7] = row[dst[i+7]]
+		if n == 0 {
+			return
 		}
-		for ; i < n; i++ {
-			dst[i] = row[dst[i]]
+		done := gfScaleSIMD(dst, c)
+		if done < n {
+			gfScaleScalar(dst[done:], c)
 		}
+	}
+}
+
+func gfScaleScalar(dst []byte, c byte) {
+	row := &gfMulTbl[c]
+	n := len(dst)
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		dst[i] = row[dst[i]]
+		dst[i+1] = row[dst[i+1]]
+		dst[i+2] = row[dst[i+2]]
+		dst[i+3] = row[dst[i+3]]
+		dst[i+4] = row[dst[i+4]]
+		dst[i+5] = row[dst[i+5]]
+		dst[i+6] = row[dst[i+6]]
+		dst[i+7] = row[dst[i+7]]
+	}
+	for ; i < n; i++ {
+		dst[i] = row[dst[i]]
 	}
 }

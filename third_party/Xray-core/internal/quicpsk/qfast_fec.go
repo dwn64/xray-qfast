@@ -263,7 +263,7 @@ func (e *qfastFECEngine) OnSourcePacked(track uint8, pn uint64, protectedPayload
 	symID, due := enc.AddSource(pn, protectedPayload, now, r, cold)
 	e.txSources.Add(1)
 	if due > 0 {
-		e.pendingRepairs[track] = min(e.pendingRepairs[track]+due, 8)
+		e.pendingRepairs[track] = min(e.pendingRepairs[track]+due, 16)
 	}
 	return symID
 }
@@ -284,9 +284,11 @@ func (e *qfastFECEngine) PopPendingRepairTrack(tr uint8, now time.Time, maxPaylo
 		return nil, false
 	}
 	e.cfgMu.Lock()
-	_, W, _, _ := e.ctrl.Redundancy(tr, now, enc.SinceIdleSources(now))
+	r, W, _, cold := e.ctrl.Redundancy(tr, now, enc.SinceIdleSources(now))
+	_, meanBurst := e.ctrl.EstimatedLoss(now)
+	layerW := e.ctrl.RepairWindowForLayer(tr, W, r, meanBurst, enc.RepairSeq(), cold)
 	e.cfgMu.Unlock()
-	rp, ok := enc.BuildRepairStrict(e.txRepairBuf[:], now, W, maxPayload, strictFit)
+	rp, ok := enc.BuildRepairStrict(e.txRepairBuf[:], now, layerW, maxPayload, strictFit)
 	if !ok {
 		return nil, false
 	}
@@ -365,7 +367,7 @@ func (e *qfastFECEngine) CheckTailRepairs(now time.Time) bool {
 	any := false
 	for t := range fec.NumTracks {
 		if n := e.txEnc[t].ConsumeTailDue(now); n > 0 {
-			e.pendingRepairs[t] = min(e.pendingRepairs[t]+n, 8)
+			e.pendingRepairs[t] = min(e.pendingRepairs[t]+n, 16)
 			any = true
 		}
 	}

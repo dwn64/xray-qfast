@@ -64,7 +64,7 @@ cidTagKey    = HKDF-Expand(HKDF-Extract(salt = "qfast-cid-tag-v2", ikm), "qfast-
 | `0x03` | `DownBps` | varint (B/s) | 可选下行线速上限 / Brutal 目标速率 |
 | `0x04` | `BrutalLossComp` | 1B (`0/1`) | 可选 Brutal 丢包补偿 |
 | `0x05` | `FECMode` | 1B (`0=auto`, `1=off`) | 原生滑动窗 FEC 开关 |
-| `0x06` | `FECMaxOverhead` | 1B (`0..100`) | 可选最大冗余上限（`0` = 跟随 `priority` 默认） |
+| `0x06` | `FECMaxOverhead` | 1B (`0..200`) | 可选最大冗余上限（`0` = 跟随 `priority` 默认） |
 | `0x07` | `MaxMTU` | varint (`1200..1452`) | DPLPMTUD 上限提示（绝不因不一致断连） |
 | `0x08` | `HintDownBps` | varint (B/s) | Careful Resume 记忆的下行安全速率 |
 | `0x09` | `HintMinRTTUs` | varint (µs) | Careful Resume 记忆的最小 RTT |
@@ -76,27 +76,26 @@ cidTagKey    = HKDF-Expand(HKDF-Extract(salt = "qfast-cid-tag-v2", ikm), "qfast-
 
 ---
 
-## 3. 核心算法体系（Native Sliding-Window FEC × BBRv3-QFast）
+## 3. 核心算法体系（Dual-Layer SIMD FEC × Hybrid BBRv3-Brutal）
 
-1. **双轨滑动窗 $\text{GF}(2^8)$ Extended-Cauchy FEC（`internal/quicpsk/internal/fec/`）**
-   - 编码系数：`seed = 0` 全 `1`（纯 XOR SIMD `subtle.XORBytes` 零乘法快路径）；`seed = 1..127` 采用扩展 Cauchy 矩阵 $c(s, i) = \text{inv}\big((i \bmod 128) \oplus (0x80 \mid (s - 1))\big)$，任意 $k$ 个校验与丢失组合 100% 满秩可逆（MDS）。
-   - 发送端维护 32 槽编码窗 + 动态扩缩容在途元数据环（`512..16384` 槽）与在途校验记录环（`256..4096` 槽），分数信用累加器平滑出包；队列排空且有未覆盖源包时自动触发 Tail Repair（Stream `6ms` / Datagram `8ms`）；收端采用增量 $\text{GF}(2^8)$ RREF 求解器（最多 32 活跃方程、跨度 64、主元碰撞自动重插级联求解）。
-   - 打包优先级严格隔离：`TrackDatagram` 校验 > `DATAGRAM`（最多 8 包连续，不因 `ACK` 竞争静默丢包）> `TrackStream` 校验 > `STREAM`；保护 `STREAM` / `DATAGRAM` 时按最坏 4 字节包号长度与校验帧头精确预留空间（`<= 20B`），并按需为 `QFAST_FEEDBACK`/`OWD_TS` 预留字节；零丢包（`0%` 冗余）启用完整 Linux `UDP_SEGMENT` GSO 单次系统调用合包，开启 FEC 保护时自动切换单次 `sendmmsg` 独立 `sk_buff` 批量发送，彻底消除 GSO 整批丢包放大。
-   - **单调闭合冗余控制器**：双时间窗（`shortWin ≈ max(240ms, 2·srtt)`、`medWin = 2s`）Wilson 上界物理丢包估计 + 基于 128-bit 丢包位图的精确 Gilbert-Elliott 突发长度 EWMA（`lost / lossRuns`，正常突发间隔期不错误衰减），`TrackStream` 使用 `W=32` 滑动窗、`TrackDatagram` 使用 `W=24` 滑动窗，闭合求解：
+1. **双层滑动窗 + 硬件 SIMD $\text{GF}(2^8)$ Extended-Cauchy FEC（`internal/quicpsk/internal/fec/`）**
+   - **硬件 SIMD 加速**：`seed = 0` 走纯 XOR SIMD（`subtle.XORBytes`）；`seed = 1..127` 采用 4-bit split-nibble 查表算法（`amd64` **AVX2 `VPSHUFB` 32B/指令** + **SSSE3 `PSHUFB` 16B/指令**，`arm64` **NEON `VTBL` 16B/指令**，其他架构纯 Go 标量回退），扩展 Cauchy 矩阵 $c(s, i) = \text{inv}\big((i \bmod 128) \oplus (0x80 \mid (s - 1))\big)$ 任意 $k$ 个校验与丢失组合 100% 满秩可逆（MDS）。
+   - **双层滑动窗调度（零线协议变更）**：在统一增量 $\text{GF}(2^8)$ RREF 解码器上按实时突发与冗余比自动交错两层校验——**Layer 1 极速局部窗**（覆盖最新 $\max(\lceil 1/r\rceil + \lceil B\rceil,\ \lceil 2.5B\rceil)$ 个未确认符号，面向网页小文件与实时 UDP 零等待就地恢复并级联消元）与 **Layer 2 宽宏突发窗**（Stream `W=32` / Datagram `W=24`，重突发期占 `75%` 校验预算以桥接 10–15 包连续丢包）；发送端动态扩缩容在途元数据环（`512..65536` 槽）与在途校验环（`256..32768` 槽）支持超高 BDP 不回卷。
+   - 打包优先级严格隔离：`TrackDatagram` 校验 > `DATAGRAM`（最多 8 包连续，不因 `ACK` 竞争静默丢包）> `TrackStream` 校验 > `STREAM`；零丢包（`0%` 冗余）启用完整 Linux `UDP_SEGMENT` GSO 单次系统调用合包，开启 FEC 保护时自动切换单次 `sendmmsg` 独立 `sk_buff` 批量发送，彻底消除 GSO 整批丢包放大。
+   - **速率感知动态冗余控制器（最高 1:2 = 200% / 3× 发包，干净链路自动归 0%）**：双时间窗 Wilson 上界物理丢包估计 + 128-bit 位图 Gilbert-Elliott 突发长度 EWMA + 实时线速 `ewmaWirePPS` 感知：
      $$N = W + R,\quad \mu = Np,\quad \sigma = \sqrt{Np(1-p)\cdot\text{VIF}},\quad R = \max(\mu + k\sigma,\ \lceil B\rceil),\quad r = \min(R/W,\ r_{\max})$$
-     - `zero-retx`：Stream $k=2.2,\ r_{\max}=60\%$（干净衰减至 `0%`）；Datagram $k=3.0,\ r_{\max}=80\%$（独立 `15%` 保底）。
-     - `bandwidth`：Stream $k=1.2,\ r_{\max}=35\%$；Datagram $k=2.2,\ r_{\max}=50\%$（按需 `5%` 保底）。
-     - 仅在 CC 确认为拥塞尾丢包 / Policer 限速时过滤超出 `baselinePhysLoss` 的拥塞丢包，绝不冻结或抹平物理线损基底。
+     - 高速轻损区间保持紧凑带宽效率；当链路低速（`<14 Mbps`）或遭遇严重高丢包（`>=20%`）时动态放开 `rMax` 至最高 **`200%`（1:2 = 三倍发包，Stream/Datagram 独立求解）**（`bandwidth` 倾向最高 `150%`），配合首 16 包加强冷启动护航（`35%`/`18%`）与 2–3 包 Tail Repair，将网页小文件与恶劣公网的 0-RTT 恢复率推至接近 100%；干净链路仍迅速衰减至 **`0%` + 全速 GSO**。
+     - 仅在 CC 确认为单流自建拥塞尾丢包 / 干净 Policer 限速时过滤超额拥塞丢包；确认存在共享公网外部队列（`extQueueFloorMs > 5ms`）时保持 FEC 开启，避免公网共享 AQM/RED 丢包引发 1-RTT 重传停顿。
 
-2. **BBRv3-QFast 拥塞控制 + Careful Resume 温启动（`transport/internet/qfastv2/congestion/bbrv3/`）**
-   - 直接基于 QUIC 真实在线字节（天然包含原包与 `FEC_REPAIR`），彻底删除 V1 `wireBudgetSender` 比例换算层。
-   - **精准 2×2 丢包与排队分类器**（配合 15s 滑窗中值 OWD 追踪器）：
-     - 高排队 + 丢包 → 拥塞尾丢包：收紧 `inflightHi = 0.85·inFlight`、回撤带宽，通知 FEC 忽略超额拥塞丢包。
-     - 低排队 + 高丢包 + 非应用受限交付停滞 → 浅桶 Policer：锁定 `0.96×` 观测速率、`tightFloor = 2·MDS` 并启用 `sendQueue` 亚毫秒级微块/单包平滑（Linux 有界并发 `nanosleep` + `EINTR` 重试相位自校准），在抑制纯 Policer 边缘抖动的同时保留对 Policer 链路真实持续物理丢包的 FEC 保护。
-     - 高排队 + 低丢包 → 纯 Bufferbloat：`0.85×` 轻柔排空排队。
-     - 低排队 + 丢包 + 交付正常增长 → 纯物理线损：CC **完全不降速**，交由滑动窗 FEC 吸收。
-   - **状态机**：`CarefulResume`（以记忆 `0.65×safeBW` 起步，小包/握手期间保持记忆不提前消耗也不因 10 轮滑窗过期，待真实满载轮次验证后再衔接 `Startup`；若 RTT 翻倍或高排队丢包立即安全回撤至 `Drain`）→ `Startup`（`2.77×` pacing / `2.0×` CWND）→ `Drain` → `ProbeBW`（`Cruise / Refill / Up / Down`，多流共享公平收敛，低速巡航遇突发满载即时重进 `Startup`，容忍基准物理丢包）→ 每 10s 轻量 `ProbeRTT`（同步刷新 `minRTT` 与 OWD 基线）。
-   - **双端纯内存 Careful Resume 缓存**：服务端按 `(用户身份, 客户端 IP)`（IPv4 精确 `/32`、IPv6 `/64`）缓存 30 分钟 TTL（隔离共用同一节点的手机蜂窝与电脑宽带，且客户端重启/切节点后仍可直接温启动）；客户端按服务端地址缓存 15 分钟 TTL（仅在真实 RTT 测量完成后写入，本地 IP 前缀变化如 WiFi ↔ 5G 切换自动失效），双端均绝不落盘。
+2. **Hybrid BBRv3 + Dynamic Brutal 拥塞控制 + Careful Resume 温启动（`transport/internet/qfastv2/congestion/bbrv3/`）**
+   - 直接基于 QUIC 真实在线字节（天然包含原包与 `FEC_REPAIR`），无外层黑盒换算，在途发包环动态扩缩容至 `65536` 槽并配备 `O(1)` 交付检查点兜底，排队阈值、探测周期、`ProbeRTT` 与 `CarefulResume` 均按无量纲 RTT/BDP 尺度不变缩放，无硬编码速率或延迟上限。
+   - **极速冷启动 & 网页小文件提速**：服务端首轮 64 包平滑窗口以 `12ms`/`9ms`（`51–68 Mbps`）起步，仅在 Round-0 ACK-train 实测已触达低速瓶颈（`<80% initBps`）或已有排队/丢包时启用 `1.35×` 保护，好线路 Round-1 不限速并在 Round-2+ 干净阶段将 Startup CWND 增益抬升至 `2.50×`/`2.77×` 消除中途 CWND 空转；复用连接空闲 `>=500ms` 后遇大流量立即清零 `probeAt` 瞬时探测并升级回 `Startup`；`CarefulResume` 以 `0.80×safeBW` 起步，小包/握手期间保持记忆不提前消耗也不因 10 轮滑窗过期。
+   - **外部共享队列分离（`extQueueFloorMs`）+ Little's Law CWND 防塌陷**：降速排空（`Drain`/`subDown`/`bloatTrim` 满 2 轮）后若队列未回落而交付与降速匹配，确认外部共享路由驻留队列 `extQueueFloorMs`，以自建净排队 `effQueueMs = max(0, queueMs - 0.75·extQueueFloorMs)` 驱动拥塞判定，同时用 `effectivePipeRTTLocked` 将 `CWND` 与 `inflightHi`（下限 `>=1.25·effBDP`）对齐真实在途 RTT，彻底根除高驻留队列下 `inflightHi × minRTT × overDriving` 指数死锁塌陷。
+   - **Dynamic Brutal 抢网稳速 + 升级探测 + 公网 AQM 防误锁 Policer**：
+     - 确认外部共享队列且自建排队偏低（`effQueueMs < targetQ/2`）时在 `Cruise` 保持 `1.04×`/`1.08×` 竞争稳速底座与自校验共享丢包补偿（最高 `1.25×`/`1.38×`），在单流无外部队列链路维持精确 `1.0×` 线速（配合 `wireLoss` 重建，不向 1-BDP FIFO 重复过冲）；单轮温和退避封顶 `12%`（突降瓶颈时仍 1 轮速收）。
+     - `ProbeBW_UP` 采用动态升级增益（`1.30×→1.65×` / `1.40×→1.85×`）与更紧凑探测间隔，吸收增长即重入 `Startup`，且探顶不惩罚基准带宽。
+     - Policer 判定在 `Startup` 阶段对比相位对齐的上一轮**真实发包速率**（`prevRoundSentRate`）而非未达成的 `2.77×` 理论 pacing，彻底消除公网 6–18% 丢包在 Startup 阶段误锁 `inPolicer` 跌至 `2 MB/s` 的问题；即使因短暂丢包风暴或重排误入 `inPolicer`，在出现真实队列（`>=highQ`）、持续物理/AQM 丢包或连续清洁爬升后都会迅速退出 Policer 锁，同时保留对真正浅桶零丢包 Policer 的 `95–96%` 亚毫秒微块平滑锁速与阶跃降速跟随。
+   - **双端纯内存 Careful Resume 缓存**：服务端按 `(用户身份, 客户端 IP)`（IPv4 精确 `/32`、IPv6 `/64`）缓存 30 分钟 TTL；客户端按服务端地址缓存 15 分钟 TTL（仅在真实 RTT 测量完成后写入，本地 IP 前缀变化自动失效），双端均绝不落盘。
 
 ---
 
@@ -164,7 +163,7 @@ cidTagKey    = HKDF-Expand(HKDF-Extract(salt = "qfast-cid-tag-v2", ikm), "qfast-
 | `upMbps` / `downMbps` | `0` | `auto` 下为可选线速上限（`0` = 不限速，支持别名 `maxUpMbps`/`maxDownMbps`）；`brutal` 下 `>0` 为固定线速 |
 | `brutalLossComp` | `false` | 仅 `congestion = "brutal"` 生效 |
 | `fec.mode` | `"auto"` | `"auto"`（原生双轨滑动窗 FEC，默认）/ `"off"` |
-| `fec.maxOverhead` | `0`（按 `priority` 自动） | 可选最大冗余上限百分比（`0..100`） |
+| `fec.maxOverhead` | `0`（按 `priority` 自动） | 可选最大冗余上限百分比（`0..200`，最高 1:2 三倍发包） |
 | `replayWindowSec` | `300` | 时间戳防重放窗口秒数（`0` 关闭时间戳校验，仅内存去重） |
 | `idleTimeoutSec` | `30` | 连接空闲超时秒 |
 | `keepAliveSec` | `10` | 按需心跳秒（仅在存在活跃 TCP 流或 UDP 会话时发送，完全空闲时静音释放；`0` 关闭） |

@@ -47,6 +47,80 @@ func TestControlStreamTLVV2RoundTripAndForwardCompat(t *testing.T) {
 	}
 }
 
+func TestControlStreamTLVV2FECMaxOverheadBounds(t *testing.T) {
+	for _, overhead := range []uint8{0, 1, 100, 150, 200} {
+		in := clientProfile{
+			Priority:       PriorityZeroRetx,
+			Congestion:     CongestionAuto,
+			FECMode:        FECModeAuto,
+			FECMaxOverhead: overhead,
+			MaxMTU:         DefaultMaxMTU,
+			Caps:           defaultV2Caps,
+		}
+		got, err := decodeClientProfile(encodeClientProfile(in))
+		if err != nil {
+			t.Fatalf("FECMaxOverhead=%d roundtrip failed: %v", overhead, err)
+		}
+		if got.FECMaxOverhead != overhead {
+			t.Fatalf("FECMaxOverhead=%d roundtrip got %d", overhead, got.FECMaxOverhead)
+		}
+		if fc := got.toQFastFECConfig(); fc.MaxOverheadPct != int(overhead) {
+			t.Fatalf("FECMaxOverhead=%d toQFastFECConfig got %d", overhead, fc.MaxOverheadPct)
+		}
+	}
+
+	// Config -> clientProfile -> wire -> decode -> QFastFECConfig end-to-end up to 200%.
+	cfg := &Config{Fec: &FECConfig{Mode: FECModeAuto, MaxOverhead: 200}}
+	prof := clientProfileFromConfig(cfg, 0, 0)
+	if prof.FECMaxOverhead != 200 {
+		t.Fatalf("clientProfileFromConfig MaxOverhead=200 got %d", prof.FECMaxOverhead)
+	}
+	got, err := decodeClientProfile(encodeClientProfile(prof))
+	if err != nil || got.FECMaxOverhead != 200 {
+		t.Fatalf("encoded profile MaxOverhead=200 got (%d, %v)", got.FECMaxOverhead, err)
+	}
+
+	// Encode must clamp out-of-range struct values (>200) to 200.
+	clamped := clientProfile{
+		Priority:       PriorityZeroRetx,
+		Congestion:     CongestionAuto,
+		FECMode:        FECModeAuto,
+		FECMaxOverhead: 255,
+		MaxMTU:         DefaultMaxMTU,
+		Caps:           defaultV2Caps,
+	}
+	gotClamped, err := decodeClientProfile(encodeClientProfile(clamped))
+	if err != nil || gotClamped.FECMaxOverhead != 200 {
+		t.Fatalf("encode clamp for FECMaxOverhead=255 got (%d, %v), want 200", gotClamped.FECMaxOverhead, err)
+	}
+
+	// Decode must accept boundary 200 and reject 201, 255, and invalid TLV lengths.
+	valid200 := appendTLVByte([]byte{ctrlMagicByte, ctrlVersionV2}, tlvFECMaxOverhead, 200)
+	if got200, err := decodeClientProfile(valid200); err != nil || got200.FECMaxOverhead != 200 {
+		t.Fatalf("decode raw FECMaxOverhead=200 got (%d, %v)", got200.FECMaxOverhead, err)
+	}
+	for _, bad := range []byte{201, 255} {
+		raw := appendTLVByte([]byte{ctrlMagicByte, ctrlVersionV2}, tlvFECMaxOverhead, bad)
+		if _, err := decodeClientProfile(raw); err == nil {
+			t.Fatalf("expected decodeClientProfile to reject FECMaxOverhead=%d", bad)
+		}
+	}
+	// Empty value (len=0) and oversized value (len=2) for tlvFECMaxOverhead must be rejected.
+	emptyVal := []byte{ctrlMagicByte, ctrlVersionV2}
+	emptyVal = quicvarint.Append(emptyVal, tlvFECMaxOverhead)
+	emptyVal = quicvarint.Append(emptyVal, 0)
+	if _, err := decodeClientProfile(emptyVal); err == nil {
+		t.Fatal("expected decodeClientProfile to reject empty fecMaxOverhead TLV")
+	}
+	twoByteVal := []byte{ctrlMagicByte, ctrlVersionV2}
+	twoByteVal = quicvarint.Append(twoByteVal, tlvFECMaxOverhead)
+	twoByteVal = quicvarint.Append(twoByteVal, 2)
+	twoByteVal = append(twoByteVal, 0, 200)
+	if _, err := decodeClientProfile(twoByteVal); err == nil {
+		t.Fatal("expected decodeClientProfile to reject 2-byte fecMaxOverhead TLV")
+	}
+}
+
 func TestResumeCacheTTLAndPrefixInvalidation(t *testing.T) {
 	rc := newResumeCache()
 	t0 := time.Now()

@@ -16,7 +16,7 @@ const (
 	ctrlVersionV2 byte = 0x02
 
 	maxControlFrameBytes = 1024
-	maxClientDownBps     = uint64(4_000_000_000) // 32 Gbps safety cap
+	maxClientDownBps     = uint64(1) << 53 // ~9 PB/s overflow-safe upper bound
 	ctrlReadTimeout      = 5 * time.Second
 
 	// Forward-compatible TLV v2 registry (unknown types are cleanly skipped).
@@ -25,7 +25,7 @@ const (
 	tlvDownBps        uint64 = 0x03 // varint: optional server->client wire cap / Brutal rate (B/s)
 	tlvBrutalLossComp uint64 = 0x04 // 1B: 0/1
 	tlvFECMode        uint64 = 0x05 // 1B: 0=auto, 1=off
-	tlvFECMaxOverhead uint64 = 0x06 // 1B: 0..100 (0 = priority default)
+	tlvFECMaxOverhead uint64 = 0x06 // 1B: 0..200 (0 = priority default)
 	tlvMaxMTU         uint64 = 0x07 // varint: optional DPLPMTUD ceiling (1200..1452)
 	tlvHintDownBps    uint64 = 0x08 // varint: Careful Resume remembered downlink safe rate (B/s)
 	tlvHintMinRTTUs   uint64 = 0x09 // varint: Careful Resume remembered minRTT (us)
@@ -44,7 +44,7 @@ type clientProfile struct {
 	DownBps        uint64
 	BrutalLossComp bool
 	FECMode        string // "auto" | "off"
-	FECMaxOverhead uint8  // 0..100
+	FECMaxOverhead uint8  // 0..200
 	MaxMTU         uint16 // 0 or 1200..1452 (informational / ceiling, never hard-rejected)
 	HintDownBps    uint64
 	HintMinRTT     time.Duration
@@ -126,7 +126,7 @@ func encodeClientProfile(p clientProfile) []byte {
 	}
 	buf = appendTLVByte(buf, tlvFECMode, fecB)
 	if p.FECMaxOverhead > 0 {
-		buf = appendTLVByte(buf, tlvFECMaxOverhead, min(p.FECMaxOverhead, 100))
+		buf = appendTLVByte(buf, tlvFECMaxOverhead, min(p.FECMaxOverhead, 200))
 	}
 	if p.MaxMTU > 0 {
 		buf = appendTLVVarint(buf, tlvMaxMTU, uint64(p.MaxMTU))
@@ -217,7 +217,7 @@ func decodeClientProfile(raw []byte) (clientProfile, error) {
 				p.FECMode = FECModeAuto
 			}
 		case tlvFECMaxOverhead:
-			if len(val) != 1 || val[0] > 100 {
+			if len(val) != 1 || val[0] > 200 {
 				return clientProfile{}, errors.New("qfastv2: invalid fecMaxOverhead TLV")
 			}
 			p.FECMaxOverhead = val[0]

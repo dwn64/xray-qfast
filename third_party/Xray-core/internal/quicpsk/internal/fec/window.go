@@ -17,9 +17,9 @@ const (
 	MaxActiveEquations = 32
 	MaxEqSpan          = 64
 	initTxMetaRingSize = 512   // initial per-track metadata ring (20 KB); grows dynamically on high BDP
-	TxMetaRingSize     = 16384 // max power-of-2; tracks in-flight symbols up to ~2 Gbps * 100ms BDP
+	TxMetaRingSize     = 65536 // max power-of-2; tracks in-flight symbols up to ~4.8 Gbps @ 150ms RTT
 	initTrackedRepairs = 256   // initial repair ring (12 KB); grows dynamically on high BDP
-	MaxTrackedRepairs  = 4096  // max in-flight repairs (~1 Gbps @ 120ms RTT * 40% FEC)
+	MaxTrackedRepairs  = 32768 // max in-flight repairs (supports >2 Gbps @ 250ms RTT with heavy FEC)
 	ringShrinkInterval = 10 * time.Second
 )
 
@@ -87,6 +87,7 @@ type TrackEncoder struct {
 
 	credit           float64
 	unrepairedCount  int
+	repairSeq        uint64
 	lastSourceSentAt time.Time
 	lastRepairSentAt time.Time
 	totalSourcesSent uint64
@@ -233,6 +234,9 @@ func (e *TrackEncoder) maybeShrinkRepairs(now time.Time) {
 
 // NextSymID returns the next symbol ID to be assigned to a source packet on this track.
 func (e *TrackEncoder) NextSymID() uint64 { return e.nextSymID }
+
+// RepairSeq returns the number of repair packets emitted so far on this track (for dual-layer scheduling).
+func (e *TrackEncoder) RepairSeq() uint64 { return e.repairSeq }
 
 // ActiveWindowLen returns the number of symbols currently in the open encoding span.
 func (e *TrackEncoder) ActiveWindowLen() int {
@@ -473,6 +477,7 @@ func (e *TrackEncoder) BuildRepairStrict(
 	}
 
 	e.unrepairedCount = 0
+	e.repairSeq++
 	e.lastRepairSentAt = now
 	return RepairPacket{
 		Track:    e.track,

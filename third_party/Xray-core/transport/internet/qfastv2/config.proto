@@ -8,7 +8,7 @@ option java_multiple_files = true;
 
 message FECConfig {
   string mode = 1;         // "auto" (default), "off"
-  uint32 max_overhead = 2; // max redundancy percent (0=priority default, 1..100)
+  uint32 max_overhead = 2; // max redundancy percent (0=priority default, 1..200)
 }
 
 message Config {

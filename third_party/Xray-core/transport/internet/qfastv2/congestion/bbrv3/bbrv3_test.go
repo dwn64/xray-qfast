@@ -1181,18 +1181,21 @@ func TestHighBDPZeroLossMidRoundStartupExitPreservesBW(t *testing.T) {
 	s.lastRoundDeliv = 73_500_000  // single stretched mid-round ACK (588 Mbps)
 	s.mu.Unlock()
 
-	// At 160ms RTT, 2*highQ = 80ms. At 85ms queue (> 80ms) with ZERO drops, must enter Drain
-	// BEFORE overflowing a 1-BDP FIFO, WITHOUT slashing maxBWBps (936 Mbps) toward a single
-	// stretched 588 Mbps ACK sample.
-	rtt.latest = 245 * time.Millisecond
-	rtt.srtt = 245 * time.Millisecond
-	s.OnOWDFeedback(85)
+	// At 160ms RTT, queue > 2*highQ with ZERO drops must enter Drain BEFORE overflowing a
+	// 1-BDP FIFO, WITHOUT slashing maxBWBps (936 Mbps) toward a single stretched 588 Mbps ACK sample.
+	s.mu.Lock()
+	_, highQ := s.queueThresholdsLocked(s.minRTT)
+	s.mu.Unlock()
+	triggerQ := highQ*2 + 5
+	rtt.latest = s.minRTT + time.Duration(triggerQ)*time.Millisecond
+	rtt.srtt = rtt.latest
+	s.OnOWDFeedback(triggerQ)
 	s.OnPacketSent(t0, 1400, 10, 1400, true)
-	s.OnCongestionEventEx(20_000_000, t0.Add(245*time.Millisecond),
+	s.OnCongestionEventEx(20_000_000, t0.Add(rtt.latest),
 		[]congestion.AckedPacketInfo{{PacketNumber: 10, BytesAcked: 1400}}, nil)
 	snap := s.Snapshot()
 	if snap.State != "drain" {
-		t.Fatalf("expected Drain at 85ms queue (> 2*highQ=80ms), got state=%s", snap.State)
+		t.Fatalf("expected Drain at %dms queue (> 2*highQ=%dms), got state=%s", triggerQ, highQ*2, snap.State)
 	}
 	if snap.MaxBWBps < 115_000_000 {
 		t.Fatalf("zero-loss mid-round Startup exit slashed MaxBWBps from 117MB/s to %d B/s", snap.MaxBWBps)

@@ -158,10 +158,10 @@ func (c *Config) EffectiveFECMode() string {
 	return FECModeAuto
 }
 
-// EffectiveFECMaxOverhead returns the optional max FEC overhead percentage (0 = priority default).
+// EffectiveFECMaxOverhead returns the optional max FEC overhead percentage (0 = priority default, 1..200).
 func (c *Config) EffectiveFECMaxOverhead() int {
 	if c != nil && c.Fec != nil && c.Fec.MaxOverhead > 0 {
-		return int(min(c.Fec.MaxOverhead, 100))
+		return int(min(c.Fec.MaxOverhead, 200))
 	}
 	return 0
 }

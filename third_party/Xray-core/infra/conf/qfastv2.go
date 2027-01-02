@@ -96,7 +96,7 @@ func (c *QFastV2ServerConfig) Build() (proto.Message, error) {
 // QFastV2FECConfig holds optional QFAST V2 native In-QUIC FEC tuning parameters in JSON config.
 type QFastV2FECConfig struct {
 	Mode        string `json:"mode"`        // "auto" (default), "off"
-	MaxOverhead uint32 `json:"maxOverhead"` // optional cap percent (0 = priority default, 1..100)
+	MaxOverhead uint32 `json:"maxOverhead"` // optional cap percent (0 = priority default, 1..200)
 }
 
 // QFastV2TransportConfig holds streamSettings.qfastv2Settings JSON options.
@@ -199,8 +199,8 @@ func (f *QFastV2FECConfig) build() (*qfastv2tr.FECConfig, error) {
 	if err := checkQFastV2Opt("fec.mode", f.Mode, mode, "", qfastv2tr.FECModeAuto, qfastv2tr.FECModeOff); err != nil {
 		return nil, err
 	}
-	if f.MaxOverhead > 100 {
-		return nil, errors.New("qfastv2: fec.maxOverhead must be within 0..100, got ", f.MaxOverhead)
+	if f.MaxOverhead > 200 {
+		return nil, errors.New("qfastv2: fec.maxOverhead must be within 0..200, got ", f.MaxOverhead)
 	}
 	return &qfastv2tr.FECConfig{
 		Mode:        mode,

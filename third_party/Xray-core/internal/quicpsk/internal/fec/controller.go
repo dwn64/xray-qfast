@@ -17,7 +17,7 @@ const (
 type ControllerConfig struct {
 	Enabled        bool
 	Priority       Priority
-	MaxOverheadPct int // 0 = priority default (60/80 for zero-retx, 35/50 for bandwidth)
+	MaxOverheadPct int // 0 = priority default (80..200% stream / 100..200% dgram for zero-retx; 45..150% stream / 65..150% dgram for bandwidth)
 }
 
 const (
@@ -77,6 +77,8 @@ func (w *lossWindow) totals(now time.Time) (acked, lost, runs int) {
 
 // Controller computes monotonic, closed-form sliding-window FEC redundancy rates for
 // TrackStream and TrackDatagram from true wire packet outcomes (including repair packets).
+// Supports rate-aware aggressive scaling up to 1:2 (200% redundancy / 3x packets) on low-speed
+// or heavy-loss links, while decaying cleanly to 0% on lossless paths for full GSO throughput.
 type Controller struct {
 	cfg ControllerConfig
 
@@ -90,6 +92,12 @@ type Controller struct {
 	cleanStreak      uint64
 	totalObserved    uint64
 	nonCongObserved  uint64
+
+	// Rate-awareness for dynamic low-speed / small-file aggressive FEC compensation.
+	ppsWinStart time.Time
+	ppsWinPkts  int
+	ewmaWirePPS float64
+	lastSRTT    time.Duration
 }
 
 func NewController(cfg ControllerConfig) *Controller {
@@ -119,11 +127,41 @@ func (c *Controller) OnWireOutcomes(
 	}
 	c.totalObserved += uint64(acked + lost)
 
-	// Scale short window bucket duration gently with RTT (~max(240ms, 2*srtt)).
+	// Track live wire packet rate (pkt/s) over ~50ms aggregation windows so low-speed /
+	// weak links and small-file bursts can dynamically unlock up to 1:2 (200%) FEC protection.
+	if c.ppsWinStart.IsZero() {
+		c.ppsWinStart = now
+		c.ppsWinPkts = acked + lost
+	} else if dt := now.Sub(c.ppsWinStart); dt > 2*time.Second {
+		// Idle gap (>2s): start a fresh PPS sampling window instead of dividing a new burst
+		// by the entire idle duration (which would falsely classify a high-speed link as <5 pkt/s).
+		c.ppsWinStart = now
+		c.ppsWinPkts = acked + lost
+		c.ewmaWirePPS = 0
+	} else {
+		c.ppsWinPkts += acked + lost
+		if dt >= 50*time.Millisecond {
+			instPPS := float64(c.ppsWinPkts) / dt.Seconds()
+			if c.ewmaWirePPS == 0 {
+				c.ewmaWirePPS = instPPS
+			} else {
+				c.ewmaWirePPS = 0.30*instPPS + 0.70*c.ewmaWirePPS
+			}
+			c.ppsWinStart = now
+			c.ppsWinPkts = 0
+		}
+	}
+
+	// Scale short/medium windows proportionally with RTT (~max(240ms, 2*srtt) & ~max(2s, 8*srtt))
+	// without hard upper walls so high-RTT WAN/satellite paths retain multi-RTT loss memory.
 	if srtt > 0 {
-		want := max(30*time.Millisecond, min(srtt/4, 100*time.Millisecond))
+		c.lastSRTT = srtt
+		want := max(30*time.Millisecond, srtt/4)
 		c.shortWin.bucketDur = want
 		c.shortWin.maxAge = want * lossRingBuckets
+		wantMed := max(250*time.Millisecond, srtt)
+		c.medWin.bucketDur = wantMed
+		c.medWin.maxAge = wantMed * lossRingBuckets
 	}
 
 	effLost, effRuns := lost, max(lossRuns, 0)
@@ -187,7 +225,8 @@ func (c *Controller) OnWireOutcomes(
 		if lost == 0 {
 			c.cleanStreak += uint64(acked)
 		}
-		if c.ewmaBurst > 1.0 && !c.lastLossAt.IsZero() && now.Sub(c.lastLossAt) >= 2*time.Second {
+		burstDecayDur := max(2*time.Second, c.lastSRTT*8)
+		if c.ewmaBurst > 1.0 && !c.lastLossAt.IsZero() && now.Sub(c.lastLossAt) >= burstDecayDur {
 			// Only decay burst-length memory after 2+ seconds of completely clean traffic;
 			// never decay it between normal 1-2% bursts (which have ~50 clean packets between bursts).
 			c.ewmaBurst = max(1.0, c.ewmaBurst-0.05)
@@ -254,9 +293,10 @@ func (c *Controller) estimatedLossForTrack(track uint8, now time.Time) (pEst, me
 		// decay immediately to 0% so full GSO resumes without a 400ms stall.
 		return 0, 1.0
 	}
-	if sl == 0 && c.cleanStreak >= 768 && (c.lastLossAt.IsZero() || now.Sub(c.lastLossAt) >= 400*time.Millisecond) {
-		// >=768 consecutive clean packets over >=400ms with zero short-window loss confirms zero
-		// active physical loss (e.g. post-policer lock): decay cleanly to 0% overhead.
+	quietWin := max(400*time.Millisecond, c.lastSRTT*2)
+	if sl == 0 && c.cleanStreak >= 768 && (c.lastLossAt.IsZero() || now.Sub(c.lastLossAt) >= quietWin) {
+		// >=768 consecutive clean packets over >=max(400ms, 2*srtt) with zero short-window loss
+		// confirms zero active physical loss (e.g. post-policer lock): decay cleanly to 0% overhead.
 		return 0, 1.0
 	}
 	if c.cleanStreak >= 2048 && sa >= 4096 && sl*1000 < sa {
@@ -264,21 +304,22 @@ func (c *Controller) estimatedLossForTrack(track uint8, now time.Time) (pEst, me
 		// clean packets: decay immediately to 0% so full GSO resumes without 400ms stall.
 		return 0, 1.0
 	}
-	if sl == 0 && c.cleanStreak >= 384 && (c.lastLossAt.IsZero() || now.Sub(c.lastLossAt) >= 400*time.Millisecond) {
+	if sl == 0 && c.cleanStreak >= 384 && (c.lastLossAt.IsZero() || now.Sub(c.lastLossAt) >= quietWin) {
 		// Require >=384 consecutive clean packets (P<0.05% false trigger at 2% i.i.d. loss)
-		// and >=400ms quiet time before decaying past medWin, so low-rate 2% loss links
+		// and >=max(400ms, 2*srtt) quiet time before decaying past medWin, so low-rate 2% loss links
 		// stay protected while clean/post-policer links still decay promptly.
 		pEst = min(pMed*0.20, c.baselinePhysLoss*0.5)
 		meanBurst = 1.0
 	} else if sa >= 768 && sl*400 < sa {
 		// Overwhelmingly clean high-rate short window (<0.25% loss across >=768 packets):
-		// do not let stale 2s Startup/policer spikes in medWin + ewmaBurst hold high FEC.
+		// do not let stale Startup/policer spikes in medWin + ewmaBurst hold high FEC.
 		pEst = max(pShort, min(pMed*0.20, c.baselinePhysLoss*0.5))
 		meanBurst = 1.0
 	} else {
 		pEst = max(pShort, pMed)
 	}
-	if pEst == 0 && !c.lastLossAt.IsZero() && now.Sub(c.lastLossAt) < 1500*time.Millisecond {
+	recentHold := max(1500*time.Millisecond, c.lastSRTT*6)
+	if pEst == 0 && !c.lastLossAt.IsZero() && now.Sub(c.lastLossAt) < recentHold {
 		pEst = c.baselinePhysLoss * 0.5
 	}
 	return pEst, meanBurst
@@ -286,6 +327,8 @@ func (c *Controller) estimatedLossForTrack(track uint8, now time.Time) (pEst, me
 
 // Redundancy computes the target sliding-window redundancy ratio r, target window size W,
 // and tail repair count for the given track (TrackStream or TrackDatagram).
+// Dynamically scales up to 1:2 (r = 2.0, 3x wire packets) when speed is low or physical/shared
+// loss is severe, while staying 0% on clean steady links so full UDP_SEGMENT GSO runs unencumbered.
 func (c *Controller) Redundancy(
 	track uint8, now time.Time, sinceIdleSources uint64,
 ) (r float64, windowW int, tailCount int, coldEscort bool) {
@@ -299,31 +342,82 @@ func (c *Controller) Redundancy(
 	}
 	pEst, meanBurst := c.estimatedLossForTrack(track, now)
 
+	// Continuous low-speed factor in [0, 1]:
+	//   <= 400 pkt/s (~4.5 Mbps): 1.0 (maximum low-speed redundancy headroom up to 1:2 = 200%)
+	//   >= 1600 pkt/s (~19+ Mbps): 0.0 (lean high-speed curve; still expands up to 200% under >=20% loss)
+	lowSpeedFrac := 0.0
+	if c.ewmaWirePPS > 0 {
+		lowSpeedFrac = clampFloat((1600.0-c.ewmaWirePPS)/1200.0, 0, 1.0)
+	} else if c.totalObserved > 0 && c.totalObserved < 128 {
+		lowSpeedFrac = 0.35
+	}
+
 	var k, rMax, dgramFloor, coldFloor float64
+	earlyCold := sinceIdleSources < 16
 	if c.cfg.Priority == PriorityBandwidth {
 		if track == TrackDatagram {
-			k, rMax, dgramFloor, coldFloor = 2.2, 0.50, 0.05, 0.12
+			k, rMax, dgramFloor, coldFloor = 2.2, 0.65, 0.05, 0.12
+			if earlyCold {
+				coldFloor = 0.20
+			}
+			rMax = max(rMax, 0.65+0.85*lowSpeedFrac)
+			if pEst >= 0.15 {
+				rMax = max(rMax, clampFloat(0.65+(pEst-0.15)*4.2, 0.65, 1.50))
+			}
 		} else {
-			k, rMax, dgramFloor, coldFloor = 1.2, 0.35, 0.0, 0.10
+			k, rMax, dgramFloor, coldFloor = 1.2, 0.45, 0.0, 0.10
+			if earlyCold {
+				coldFloor = 0.18
+			}
+			k += 0.50 * lowSpeedFrac
+			rMax = max(rMax, 0.45+1.05*lowSpeedFrac)
+			if pEst >= 0.20 {
+				rMax = max(rMax, clampFloat(0.45+(pEst-0.20)*4.2, 0.45, 1.50))
+			}
 		}
 	} else {
 		if track == TrackDatagram {
-			k, rMax, dgramFloor, coldFloor = 3.0, 0.80, 0.15, 0.20
+			k, rMax, dgramFloor, coldFloor = 3.0, 1.00, 0.15, 0.20
+			if earlyCold {
+				coldFloor = 0.35
+			}
+			rMax = max(rMax, 1.00+1.00*lowSpeedFrac)
+			if pEst >= 0.15 {
+				rMax = max(rMax, clampFloat(1.00+(pEst-0.15)*4.5, 1.00, 2.00))
+			}
 		} else {
-			k, rMax, dgramFloor, coldFloor = 2.2, 0.60, 0.0, 0.18
+			k, rMax, dgramFloor, coldFloor = 2.2, 0.80, 0.0, 0.20
+			if earlyCold {
+				coldFloor = 0.35
+			}
+			k += 0.80 * lowSpeedFrac
+			rMax = max(rMax, 0.80+1.20*lowSpeedFrac)
+			if pEst >= 0.10 && meanBurst >= 2.5 {
+				rMax = max(rMax, clampFloat(0.80+(meanBurst-2.0)*0.25, 0.80, 1.35))
+			}
+			if pEst >= 0.20 {
+				rMax = max(rMax, clampFloat(0.80+(pEst-0.20)*4.8, 0.80, 2.00))
+			}
 		}
 	}
 	if c.cfg.MaxOverheadPct > 0 {
-		capR := clampFloat(float64(c.cfg.MaxOverheadPct)/100.0, 0, 1.0)
-		if track == TrackStream || capR < rMax {
-			rMax = capR
-		}
+		rMax = clampFloat(float64(c.cfg.MaxOverheadPct)/100.0, 0, 2.0)
 	}
 
 	r = solveClosedFormRedundancy(pEst, meanBurst, windowW, k, rMax)
 
+	// Under severe low-speed loss (e.g. harsh 20-40% loss at low rate), apply an explicit
+	// proactive boost floor so small files and weak links recover nearly 100% in 0-RTT.
+	if lowSpeedFrac >= 0.4 && pEst >= 0.12 {
+		boostFloor := min(rMax, pEst/(max(1.0-pEst, 0.25))*1.85*lowSpeedFrac+0.15)
+		if r < boostFloor {
+			r = min(boostFloor, rMax)
+		}
+	}
+
 	// Cold-start proactive escort covers the full 64-packet RTT #1 server flight (webpage
-	// HTML/CSS/JS first-screen) before RTT #1 ACK telemetry arrives.
+	// HTML/CSS/JS first-screen) before RTT #1 ACK telemetry arrives, with stronger initial
+	// protection on the opening 16 packets so 2-packet bursts never stall small web files.
 	if sinceIdleSources < 64 {
 		coldEscort = true
 		if r < coldFloor {
@@ -344,11 +438,56 @@ func (c *Controller) Redundancy(
 	// Tail repair count: protect final packets of webpage resources & sparse UDP bursts.
 	if r > 0 {
 		tailCount = 1
-		if pEst >= 0.03 || meanBurst >= 2.0 || (track == TrackDatagram && pEst >= 0.015) {
+		if pEst >= 0.03 || meanBurst >= 2.0 || (track == TrackDatagram && pEst >= 0.015) ||
+			(coldEscort && c.cfg.Priority == PriorityZeroRetx) {
 			tailCount = 2
+		}
+		if pEst >= 0.15 || (lowSpeedFrac >= 0.5 && pEst >= 0.08) || meanBurst >= 3.5 {
+			tailCount = 3
 		}
 	}
 	return r, windowW, tailCount, coldEscort
+}
+
+// RepairWindowForLayer implements Dual-Layer Sliding-Window FEC on top of the unified
+// GF(2^8) incremental RREF decoder (zero wire-protocol changes):
+//   - Layer 1 (Fast Local Layer, W=4..8): minimizes recovery latency for isolated and
+//     short-burst losses (especially webpage small files and real-time UDP).
+//   - Layer 2 (Deep Macro Layer, W=24..32): bridges heavy consecutive bursts (4-12+ dropped
+//     packets) and cascades cleanly with Layer 1 inside the decoder's RREF solver.
+func (c *Controller) RepairWindowForLayer(
+	track uint8, baseW int, r, meanBurst float64, repairSeq uint64, coldEscort bool,
+) int {
+	if baseW <= 8 || r <= 0 {
+		return baseW
+	}
+	// Layer 1 (Fast Local Layer) must be at least as wide as the inter-repair spacing
+	// ceil(1/r) + ceil(meanBurst) so no source packet emitted since the previous repair
+	// is skipped; only split into dual layers when Layer 1 is meaningfully tighter than baseW.
+	if !coldEscort && r < 0.18 {
+		return baseW
+	}
+	b := max(meanBurst, 1.0)
+	spacing := int(math.Ceil(1.0 / max(r, 0.05)))
+	wFast := max(spacing+int(math.Ceil(b)), int(math.Ceil(b*2.5)))
+	wFast = max(wFast, 4)
+	if wFast >= (baseW*2)/3 {
+		return baseW
+	}
+	// Adaptive Dual-Layer cadence: under heavy bursts (B >= 2.5), dedicate 75% of repairs to
+	// the wide macro layer (W=32) so 10-15 packet consecutive bursts never starve for wide
+	// MDS equations, while interleaving 25-33% fast local Layer-1 equations for instant
+	// low-latency recovery and RREF cascading.
+	fastEvery := uint64(3)
+	if b >= 3.0 {
+		fastEvery = 5
+	} else if b >= 2.5 {
+		fastEvery = 4
+	}
+	if repairSeq%fastEvery == 0 {
+		return wFast
+	}
+	return baseW
 }
 
 // solveClosedFormRedundancy computes the monotonic sliding-window repair ratio:

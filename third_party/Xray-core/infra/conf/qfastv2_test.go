@@ -73,7 +73,22 @@ func TestQFastV2PriorityAndConfigMapping(t *testing.T) {
 		}
 	}
 
-	// 5. Both "qfast" (V1) and "qfastv2" (V2) coexist as distinct transport protocols.
+	// 5. fec.maxOverhead validation: 0 (default) or [1..200] (up to 1:2 dynamic FEC); >200 rejected.
+	for _, okCap := range []uint32{0, 20, 100, 150, 200} {
+		msg, err := (&QFastV2TransportConfig{FEC: &QFastV2FECConfig{Mode: "auto", MaxOverhead: okCap}}).Build()
+		if err != nil {
+			t.Fatalf("fec.maxOverhead=%d should be accepted, got %v", okCap, err)
+		}
+		fc := msg.(*qfastv2tr.Config).BuildQFastFECConfig()
+		if fc.MaxOverheadPct != int(okCap) {
+			t.Fatalf("fec.maxOverhead=%d: got MaxOverheadPct=%d", okCap, fc.MaxOverheadPct)
+		}
+	}
+	if _, err := (&QFastV2TransportConfig{FEC: &QFastV2FECConfig{Mode: "auto", MaxOverhead: 201}}).Build(); err == nil {
+		t.Fatalf("fec.maxOverhead=201 should be rejected")
+	}
+
+	// 6. Both "qfast" (V1) and "qfastv2" (V2) coexist as distinct transport protocols.
 	if got, err := TransportProtocol("qfast").Build(); err != nil || got != "qfast" {
 		t.Fatalf("TransportProtocol(\"qfast\") = (%q, %v)", got, err)
 	}
